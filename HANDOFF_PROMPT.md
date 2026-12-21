@@ -19,13 +19,13 @@ Read-only reference trees at workspace root (NEVER modify, build, format, or cop
 
 ---
 
-## 2. Current Project State (as of 2026-12-15)
+## 2. Current Project State (as of 2026-12-21)
 - **OS Kernel v1.0 (M0–M15): `VERIFIED`** by repeated QEMU+OVMF boots (UEFI GOP + RSDP → higher-half x86_64 kernel → HAL/GDT/IDT/APIC/ACPI → MM PFN/W^X/VAD/pools → KE 32-level preemptive scheduler + context switch → OB/SE handles/DACL → NT SSDT 0–8 + `ntdll` → PE32+ loader + ring-3 dynamic `.exe` with synthetic `ntdll`/`kernel32` → IO IRPs + VirtIO-Blk + FAT32 read/write/flush → CM registry hive → `win32k` GOP compositor + PS/2 kbd/mouse → VirtIO-Net + TCP/IP/DHCP/ARP → persistent graphical desktop).
-- **RustyFiles 1:1 Obsidian Glass GUI Overhaul (2026-12-15): `BUILT_UNBOOTED`**
-  - **527 host unit tests passing** (0 failed).
-  - Bare-metal `ntoskrnl` (`targets/x86_64-nt-os.json`, `4,569,288 B`), `uefi-bootloader` (`x86_64-unknown-uefi`, `64,000 B`), `target/esp.img` (67 MB), and `target/blk-test.img` (16 MB FAT32) all build cleanly.
-  - All 4 reference views (Explorer List View, Wallpapers 4×3 Thumbnail Grid + Details Pane, Settings + Floating Toast, Desktop Shell: Start Menu + Spotlight + Control Center + Dock & Tray) were rendered directly through the real kernel `win32k::fb::GopSink` at `1280×800` and pixel-verified PASS.
-  - Marked `BUILT_UNBOOTED` solely because `qemu-system-x86_64.exe` is not currently installed on this host PC (`target/OVMF_CODE.fd` is present).
+- **RustyFiles 1:1 Obsidian Glass GUI Overhaul (2026-12-15): `VERIFIED`** (live QEMU boots 2026-12-15; subsequent passes released 2026-12-15..21).
+- **GTA III (2026-12-21): playable zero-GDB** — menu → Liberty City → intro cutscene/gameplay at `state=9` via `win32k::d3d8_sw` (SSDT 41). Smoothness polish landed 2026-12-21 (commit `f1330d8`): backface culling, frame-bound texture-eviction protection, vertex lighting; remaining: perspective-correct Z. Utility apps done: **Task Manager**, **Event Viewer**, **Device Manager** (all 2026-12-21).
+  - **579 host unit tests passing** (0 failed).
+  - Bare-metal `ntoskrnl` (`targets/x86_64-nt-os.json`) and `uefi-bootloader` (`x86_64-unknown-uefi`) build cleanly; `esp.img` + `blk-test.img` (800 MiB SPC=8, GTA III staged) pack cleanly.
+  - QEMU 11.1.0 is installed and used for live boots (canonical `tools/boot_test.py`; GTA III runs with `-display sdl`, `GTA3GO.TXT` on the FAT32 image).
 
 ---
 
@@ -101,7 +101,7 @@ The user explicitly replaced the previous UI because an earlier AI kept recreati
 This Windows host uses **MinGW64 `gcc.exe`** (no MSVC `link.exe`), so ALWAYS use `+nightly-x86_64-pc-windows-gnu` (already installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`):
 
 ```powershell
-# 1. Run all 527 host unit tests
+# 1. Run all 579 host unit tests
 cargo +nightly-x86_64-pc-windows-gnu test
 
 # 2. Render 4 pixel-exact 1280x800 GopSink visual QA snapshots & convert to PNG
@@ -132,7 +132,7 @@ py -3 tools\boot_test.py --seconds 40
 ---
 
 ## 6. Suggested Next Priorities
-1. **Live QEMU Boot Verification**: Once QEMU is installed, build `--release` `ntoskrnl` → repack `target/esp.img` → run `boot_test.py` + interactive SDL boot → verify zero regressions and upgrade the 2026-12-15 GUI entry in `STATE.md` from `BUILT_UNBOOTED` to `VERIFIED`.
+1. **Keep `STATE.md`/`ROADMAP.md` current**: QEMU 11.1.0 is installed and the GUI overhaul is `VERIFIED` (live boots 2026-12-15..21). Phase 2 is under way: GTA III playable (`state=9`); the next target is **GTA: San Andreas** (Direct3D9 + expanded audio/threading/streaming). Keep boot verification green after each change.
 2. **Polish remaining in-kernel app interiors onto `win32k::rf_*`**: Bring Terminal, System Monitor, Notepad, and Calculator interiors up to the exact same obsidian glass + Inter/JetBrains Mono + `rf_gfx` standard (zero legacy `ntui`/`5×7` visuals).
 3. **Advance Windows 11 App / Game Compatibility Roadmap** (from `STATE.md` Backlog): real Win32 PE/DLL loader & API coverage (`kernel32`/`user32`/`gdi32`/NT syscalls), per-process VM/demand paging (`S6`), FAT32 LFN + cluster freeing (`S11b`), VirtIO-GPU hardware-accelerated display path, and full N-process scheduling (`S7`).
 ```
