@@ -2089,17 +2089,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let (base, size) = match regions.alloc(base_in, req.size, req.alloc_type, req.protect) {
                 Ok(v) => v,
                 Err(s) => {
-                    if nt::entry::compat_budget_remaining() < u64::MAX {
-                        serial::write_str("GTA3ALLOC: regions.alloc fail size=");
-                        serial::write_u64_hex(req.size);
-                        serial::write_str(" type=");
-                        serial::write_u64_hex(req.alloc_type as u64);
-                        serial::write_str(" prot=");
-                        serial::write_u64_hex(req.protect as u64);
-                        serial::write_str(" st=");
-                        serial::write_u64_hex(s.to_u32() as u64);
-                        serial::write_str("\n");
-                    }
                     return s;
                 }
             };
@@ -2150,13 +2139,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         }
                     }
                     let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
-                }
-                if nt::entry::compat_budget_remaining() < u64::MAX {
-                    serial::write_str("GTA3ALLOC: commit fail size=");
-                    serial::write_u64_hex(req.size);
-                    serial::write_str(" st=");
-                    serial::write_u64_hex(s.to_u32() as u64);
-                    serial::write_str("\n");
                 }
                 return s;
             }
@@ -2210,11 +2192,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
     fn terminate_process(&mut self, process_handle: u64, exit_status: i32) -> ntabi::NtStatus {
         if process_handle != CURRENT_PROCESS {
             return ntabi::NtStatus::ACCESS_DENIED;
-        }
-        if nt::entry::compat_budget_remaining() < u64::MAX {
-            serial::write_str("GTA3EXIT: status=");
-            serial::write_u64_hex(exit_status as u32 as u64);
-            serial::write_str("\n");
         }
         let _ = exit_status;
         PROCESS_TERMINATED.store(true, core::sync::atomic::Ordering::Release);
@@ -2389,15 +2366,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND) => Ok(false),
                 Err(s) => Err(s),
             })?;
-            if nt::entry::compat_budget_remaining() < u64::MAX {
-                serial::write_str("GTA3FILE: ");
-                serial::write_str(name);
-                serial::write_str(" disp=");
-                serial::write_u64_dec(disposition as u64);
-                serial::write_str(" exists=");
-                serial::write_u64_dec(if exists { 1 } else { 0 });
-                serial::write_str("\n");
-            }
             let needs_create = match disposition {
                 1 => {
                     // CREATE_NEW
@@ -7011,6 +6979,7 @@ fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
                 0
             }
             op::CLEAR => {
+                st.clear_frame_flags();
                 st.clear(color, zbuf, args[1] as u32, args[2] as u32, args[3] as u32);
                 0
             }

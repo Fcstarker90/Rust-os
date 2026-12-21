@@ -62,6 +62,15 @@ pub const D3DRS_CULLMODE: u32 = 22;
 pub const D3DRS_ALPHAREF: u32 = 24;
 pub const D3DRS_ALPHABLENDENABLE: u32 = 27;
 pub const D3DRS_TEXTUREFACTOR: u32 = 60;
+/// D3DRS_LIGHTING: enable per-vertex lighting (default off).
+pub const D3DRS_LIGHTING: u32 = 130;
+/// D3DRS_AMBIENT: ambient light color (0xAARRGGBB, default black).
+pub const D3DRS_AMBIENT: u32 = 139;
+
+/// D3DCULL values.
+pub const D3DCULL_NONE: u32 = 1;
+pub const D3DCULL_CW: u32 = 2;
+pub const D3DCULL_CCW: u32 = 3;
 
 /// D3D8 blend factors.
 pub const D3DBLEND_ZERO: u32 = 1;
@@ -233,6 +242,10 @@ struct TexSlot {
     pool_len: usize,
     has_alpha: bool,
     last_used: u32,
+    /// Set when bound or drawn this frame; protected from LRU eviction until
+    /// the next CLEAR/PRESENT frame boundary. Prevents cold cutscene
+    /// textures from being evicted mid-frame under pool thrash.
+    frame_used: bool,
 }
 
 impl TexSlot {
@@ -248,6 +261,7 @@ impl TexSlot {
             pool_len: 0,
             has_alpha: false,
             last_used: 0,
+            frame_used: false,
         }
     }
 }
@@ -357,13 +371,17 @@ struct ScreenVert {
     iu: i64,    // Q16.16 u/w (perspective-corrected interpolation)
     iv: i64,    // Q16.16 v/w
     invw: i64,  // Q16.16 1/w
-    color: u32, // 0xAARRGGBB
+    color: u32, // 0xAARRGGBB vertex diffuse
+    nx: i64,    // Q16.16 normal x (for vertex lighting)
+    ny: i64,    // Q16.16 normal y
+    nz: i64,    // Q16.16 normal z
 }
 
 #[derive(Clone, Copy)]
 struct FvfLayout {
     is_rhw: bool,
     has_pos: bool,
+    normal_off: Option<usize>,
     diffuse_off: Option<usize>,
     uv_off: Option<usize>,
 }
@@ -377,9 +395,13 @@ fn decode_fvf(fvf: u32) -> FvfLayout {
         D3DFVF_XYZRHW => 16,
         _ => 0,
     };
-    if fvf & D3DFVF_NORMAL != 0 {
+    let normal_off = if fvf & D3DFVF_NORMAL != 0 {
+        let o = off;
         off += 12;
-    }
+        Some(o)
+    } else {
+        None
+    };
     if fvf & D3DFVF_PSIZE != 0 {
         off += 4;
     }
@@ -398,6 +420,7 @@ fn decode_fvf(fvf: u32) -> FvfLayout {
     FvfLayout {
         is_rhw,
         has_pos,
+        normal_off,
         diffuse_off,
         uv_off,
     }
@@ -516,6 +539,10 @@ pub struct D3d8State {
     src_blend: u32,
     dst_blend: u32,
     cull_mode: u32,
+    lighting_enabled: bool,
+    ambient: u32,
+    /// Directional light direction in view space (Q16.16, normalized-ish).
+    light_dir: [i64; 3],
     pub present_count: u32,
     pub draw_count: u32,
     pub tri_count: u32,
@@ -561,10 +588,22 @@ impl D3d8State {
             alpha_ref: 0,
             src_blend: D3DBLEND_SRCALPHA,
             dst_blend: D3DBLEND_INVSRCALPHA,
-            cull_mode: 3, // D3DCULL_CCW
+            cull_mode: D3DCULL_NONE,
+            lighting_enabled: false,
+            ambient: 0xFF40_40_40,
+            // Default directional light from above-front: (0, -1, -1) normalized-ish in Q16.
+            light_dir: [0, -(Q16_ONE / 2), -(Q16_ONE / 2)],
             present_count: 0,
             draw_count: 0,
             tri_count: 0,
+        }
+    }
+
+    /// Reset per-frame texture usage flags so that only textures bound or
+    /// drawn during the current frame are protected from LRU eviction.
+    pub fn clear_frame_flags(&mut self) {
+        for t in &mut self.textures {
+            t.frame_used = false;
         }
     }
 
@@ -611,7 +650,9 @@ impl D3d8State {
         let mut best: Option<usize> = None;
         let mut best_tick = u32::MAX;
         for (i, t) in self.textures.iter().enumerate() {
-            if t.used && t.pool_len > 0 && (i + 1) as usize != cur && t.last_used < best_tick {
+            // Never evict a texture that is actively bound/drawn this frame
+            // (font/splash/menu are re-bound every frame and must stay).
+            if t.used && t.pool_len > 0 && (i + 1) as usize != cur && !t.frame_used && t.last_used < best_tick {
                 best_tick = t.last_used;
                 best = Some(i);
             }
@@ -624,11 +665,13 @@ impl D3d8State {
     }
 
     fn evict_lru_buffer(&mut self, ib: bool) -> Option<usize> {
+        // Never evict the currently bound stream/index buffer.
+        let cur = if ib { self.cur_ib } else { self.cur_vb };
         let slots: &mut [BufSlot; MAX_BUFFERS] = if ib { &mut self.ibs } else { &mut self.vbs };
         let mut best: Option<usize> = None;
         let mut best_tick = u32::MAX;
         for (i, b) in slots.iter().enumerate() {
-            if b.used && b.size > 0 && b.last_used < best_tick {
+            if b.used && b.size > 0 && (i + 1) as usize != cur && b.last_used < best_tick {
                 best_tick = b.last_used;
                 best = Some(i);
             }
@@ -687,7 +730,10 @@ impl D3d8State {
             if self.evict_lru_texture().is_some() {
                 continue;
             }
-            if dw <= 16 || dh <= 16 {
+            // Shrink to a minimal mip before ever failing: a 0 handle makes
+            // the guest stub return E_OUTOFMEMORY without writing *ppTex,
+            // and RenderWare then dereferences a NULL raster.
+            if dw <= 4 || dh <= 4 {
                 return 0;
             }
             dw /= 2;
@@ -709,6 +755,7 @@ impl D3d8State {
                 D3DFMT_A8R8G8B8 | D3DFMT_A1R5G5B5 | D3DFMT_A4R4G4B4 | D3DFMT_DXT3 | D3DFMT_DXT5
             ),
             last_used: tick,
+            frame_used: false,
         };
         (idx + 1) as u32
     }
@@ -1056,6 +1103,7 @@ impl D3d8State {
             if tex_handle > 0 && (tex_handle as usize) <= MAX_TEXTURES {
                 let tick = self.touch();
                 self.textures[(tex_handle - 1) as usize].last_used = tick;
+                self.textures[(tex_handle - 1) as usize].frame_used = true;
             }
         }
     }
@@ -1090,6 +1138,8 @@ impl D3d8State {
             D3DRS_SRCBLEND => self.src_blend = value,
             D3DRS_DESTBLEND => self.dst_blend = value,
             D3DRS_CULLMODE => self.cull_mode = value,
+            D3DRS_LIGHTING => self.lighting_enabled = value != 0,
+            D3DRS_AMBIENT => self.ambient = value,
             _ => {}
         }
     }
@@ -1123,6 +1173,15 @@ impl D3d8State {
             }
             _ => (0, 0),
         };
+        // Decode vertex normal (3 Q16 floats) for lighting; default (0,0,1).
+        let (nx, ny, nz) = match lay.normal_off {
+            Some(o) if base + o + 12 <= vdata.len() => (
+                f32_at_q16(vdata, base + o),
+                f32_at_q16(vdata, base + o + 4),
+                f32_at_q16(vdata, base + o + 8),
+            ),
+            _ => (0, 0, Q16_ONE),
+        };
         if lay.is_rhw {
             let x = f32_at_q16(vdata, base);
             let y = f32_at_q16(vdata, base + 4);
@@ -1148,6 +1207,9 @@ impl D3d8State {
                 iv: v,
                 invw: Q16_ONE,
                 color,
+                nx,
+                ny,
+                nz,
             })
         } else {
             let x = f32_at_q16(vdata, base);
@@ -1194,6 +1256,9 @@ impl D3d8State {
                 iv: (vc as i128 * invw as i128 >> 16) as i64,
                 invw,
                 color,
+                nx,
+                ny,
+                nz,
             })
         }
     }
@@ -1416,12 +1481,41 @@ impl D3d8State {
         if area == 0 {
             return;
         }
+        // Original screen-space winding before reorder: area > 0 = CCW,
+        // area < 0 = CW.
+        let area_is_ccw = area > 0;
         let (a, b, c) = if area < 0 {
             area = -area;
             (v0, v2, v1)
         } else {
             (v0, v1, v2)
         };
+
+        // Backface culling (D3DRS_CULLMODE): skip triangles facing away
+        // from the camera to save fill-rate.
+        match self.cull_mode {
+            D3DCULL_NONE => {}
+            D3DCULL_CW => {
+                if !area_is_ccw {
+                    return;
+                }
+            }
+            D3DCULL_CCW => {
+                if area_is_ccw {
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        // Mark the bound texture as frame-used so LRU eviction won't
+        // discard a texture that is actively being rasterized this frame,
+        // preventing cold cutscene textures from being evicted mid-frame
+        // under pool thrash.
+        if self.cur_tex > 0 && self.cur_tex <= MAX_TEXTURES {
+            self.textures[self.cur_tex - 1].frame_used = true;
+        }
+
         let (ax, ay) = (a.x >> 16, a.y >> 16);
         let (bx, by) = (b.x >> 16, b.y >> 16);
         let (cx, cy) = (c.x >> 16, c.y >> 16);
@@ -1483,6 +1577,35 @@ impl D3d8State {
             (c.color >> 8) & 0xFF,
             c.color & 0xFF,
         ];
+        // Vertex lighting (D3DRS_LIGHTING): lit = ambient + max(0, N·L) * light,
+        // then modulated by the vertex diffuse color. Pure integer; no FP.
+        let (la, lb, lc) = if self.lighting_enabled {
+            let ambient = [
+                ((self.ambient >> 16) & 0xFF) as i64,
+                ((self.ambient >> 8) & 0xFF) as i64,
+                (self.ambient & 0xFF) as i64,
+            ];
+            let light_rgb = [255i64, 255, 255]; // default white directional light
+            let (ldx, ldy, ldz) = (self.light_dir[0], self.light_dir[1], self.light_dir[2]);
+            let dot = |nx: i64, ny: i64, nz: i64| {
+                let d = (nx as i128 * ldx as i128 + ny as i128 * ldy as i128 + nz as i128 * ldz as i128) >> 32;
+                d.clamp(0, Q16_ONE as i128) as i64
+            };
+            let ia = dot(a.nx, a.ny, a.nz);
+            let ib = dot(b.nx, b.ny, b.nz);
+            let ic = dot(c.nx, c.ny, c.nz);
+            let lit = |v: &[u32; 4], int: i64| -> [u32; 4] {
+                [
+                    ((v[0] as i64 * (ambient[0] + int * light_rgb[0] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
+                    ((v[1] as i64 * (ambient[1] + int * light_rgb[1] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
+                    ((v[2] as i64 * (ambient[2] + int * light_rgb[2] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
+                    v[3],
+                ]
+            };
+            (lit(&ca, ia), lit(&cb, ib), lit(&cc, ic))
+        } else {
+            (ca, cb, cc)
+        };
         if self.alpha_blend
             && self.src_blend == D3DBLEND_SRCALPHA
             && self.dst_blend == D3DBLEND_INVSRCALPHA
@@ -1574,9 +1697,9 @@ impl D3d8State {
         if !flat_color {
             for ch in 0..4 {
                 let (va, vb_, vc) = (
-                    (ca[ch] as i64) << 16,
-                    (cb[ch] as i64) << 16,
-                    (cc[ch] as i64) << 16,
+                    (la[ch] as i64) << 16,
+                    (lb[ch] as i64) << 16,
+                    (lc[ch] as i64) << 16,
                 );
                 col_row[ch] = interp3(area_i, w0_row, w1_row, w2_row, va, vb_, vc);
                 dcol_dx[ch] = interp3(area_i, sw0_dx, sw1_dx, sw2_dx, va, vb_, vc);
@@ -1603,7 +1726,7 @@ impl D3d8State {
                     };
                     if !use_z || z16 <= z_buf[idx] {
                         let (mut sa, mut sr, mut sg, mut sb) = if flat_color {
-                            (ca[0], ca[1], ca[2], ca[3])
+                            (la[0], la[1], la[2], la[3])
                         } else {
                             (
                                 (col_cur[0] >> 16).clamp(0, 255) as u32,
@@ -2191,6 +2314,37 @@ mod tests {
             let expect = 0xFF00_0000 | (dx * 2);
             assert_eq!(tex_pool[base + dx as usize], expect, "dx={dx}");
         }
+    }
+
+    #[test]
+    fn create_texture_never_fails_under_pressure() {
+        // Regression: returning handle 0 under streaming pressure made the
+        // guest CreateTexture stub fail without writing *ppTex; RenderWare
+        // then dereferenced a NULL raster (#PF NULL+0xd at 0x5abd80).
+        let mut st = D3d8State::new();
+        let mut tex_pool = vec![0u32; 4096];
+        for i in 0..600 {
+            let t = st.create_texture(tex_pool.len(), 64, 64, D3DFMT_A8R8G8B8);
+            assert_ne!(t, 0, "create {i} must succeed via eviction/shrink");
+        }
+    }
+
+    #[test]
+    fn bound_vb_is_never_evicted() {
+        let mut st = D3d8State::new();
+        let mut vb_pool = vec![0u8; 256];
+        let a = st.create_vb(vb_pool.len(), 64);
+        assert_ne!(a, 0);
+        st.upload_vb(&mut vb_pool, a, 0, &[0xAA; 64]);
+        st.set_stream(0, a, 20);
+        for _ in 0..50 {
+            let t = st.create_vb(vb_pool.len(), 64);
+            assert_ne!(t, 0);
+            st.upload_vb(&mut vb_pool, t, 0, &[0xBB; 64]);
+        }
+        let slot = st.vbs[(a - 1) as usize];
+        assert!(slot.used, "bound VB must survive eviction pressure");
+        assert!(vb_pool[slot.pool_off..slot.pool_off + 64].iter().all(|&b| b == 0xAA));
     }
 
     #[test]
