@@ -112,5 +112,7 @@ launches it in compat mode.
 
 ## License
 
-No license has been selected yet; all rights are reserved by the author unless
-otherwise noted in individual files.
+This project is licensed under the **GNU General Public License v3.0** —
+see [LICENSE](LICENSE) for the full text. You may use, study, share, and
+modify the software under the terms of the GPLv3; distributed copies and
+derivative works must remain under the same license.
