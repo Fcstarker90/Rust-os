@@ -1,0 +1,11 @@
+﻿[package]
+name = "ke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kernel core: IRQL-aware synchronization, DPC/APC queues, priority scheduler, context switch (M4)."
+
+[dependencies]
+hal = { path = "../hal" }
+ntabi.workspace = true

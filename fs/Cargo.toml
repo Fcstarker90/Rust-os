@@ -1,0 +1,10 @@
+﻿[package]
+name = "fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Filesystems: block-device trait, MBR/GPT partitions, FAT32 (M8)."
+
+[dependencies]
+ntabi.workspace = true

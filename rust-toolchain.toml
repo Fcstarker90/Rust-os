@@ -1,0 +1,6 @@
+# Nightly is required for -Z build-std, custom target JSON, and no_std bins.
+# rustup auto-installs the channel and components below on first cargo use.
+[toolchain]
+channel = "nightly"
+components = ["rust-src"]
+profile = "minimal"

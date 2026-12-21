@@ -1,0 +1,9 @@
+[package]
+name = "ntgfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "2D alpha-blending / compositing engine: blend, rects, gradients, downscale blur, stepped shadows (Mica/Acrylic-inspired semantics, original code)."
+
+[dependencies]

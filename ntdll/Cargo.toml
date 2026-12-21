@@ -1,0 +1,10 @@
+[package]
+name = "ntdll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "User-mode ntdll: syscall stubs (Nt*/Zw*) over the SSDT dispatch (M6)."
+
+[dependencies]
+ntabi.workspace = true

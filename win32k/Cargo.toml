@@ -1,0 +1,11 @@
+﻿[package]
+name = "win32k"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Window manager kernel: GOP framebuffer, console font, windows/message queues, GDI blits (M11)."
+
+[dependencies]
+ntabi.workspace = true
+ntfont = { path = "../crates/ntfont" }

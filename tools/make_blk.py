@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Generate target/blk-test.img: 16 MiB FAT32 (superfloppy) volume
+mirroring fs::format_fat32 layout exactly (spc=1, reserved=32,
+2 FATs, root cluster 2), with HELLO.TXT seeded at cluster 3.
+
+Usage: py -3 tools\\make_blk.py [path] [--gta3 DIR | --no-gta3]
+  (default target/blk-test.img)
+Boot harness (boot_test.py) regenerates it when missing.
+
+GTA III staging (default ON when <repo>/Grand-Theft-Auto-III/gta3.exe
+exists): copies gta3.exe (2.4 MiB) to C:\\GTA3.EXE, models/gta3.img
+(170 MiB) to C:\\GTA3.IMG and models/gta3.dir to C:\\GTA3.DIR (the
+kernel file service is basename-flat: directory components are
+stripped, so models\\ prefixes resolve to the root copies), plus the
+small root configs gta3.ini/keys.dat when present — so the Desktop
+GTA III launcher stat finds them, Explorer lists them, and the compat
+launcher's CreateFile("models\\gta3.img") succeeds. The volume
+auto-bumps to 256 MiB at SPC=8 (OVMF's FAT driver crashes on SPC=1
+volumes >= 128 MiB on this QEMU/OVMF — verified). The remaining
+771 MiB game tree (audio/text/txd data) is not staged. Pass
+--no-gta3 for the plain 16 MiB HELLO.TXT + BLOOM1.BMP image,
+--no-gta3-img to skip the 170 MiB image, --size-mib N / --spc N to
+override volume geometry. Boot-time GTA3 auto-launch additionally
+requires --gta3-go (stages the GTA3GO.TXT gate marker).
+"""
+import os
+import struct
+import sys
+
+SECTOR = 512
+TOTAL_SECTORS = 32768  # 16 MiB
+SPC = 1
+RESERVED = 32
+NFATS = 2
+HELLO = b"hello from virtio-blk FAT32\n"
+# DOS datetime for seeded entries: 2026-12-14 09:41:12.
+DOS_DATE = ((2026 - 1980) << 9) | (12 << 5) | 14
+DOS_TIME = (9 << 11) | (41 << 5) | 6
+
+
+def make_bmp(w=160, h=100):
+    """24bpp bottom-up BMP: smooth red/green diagonal gradient."""
+    data = bytearray()
+    for y in range(h):
+        for x in range(w):
+            r = (x * 255) // w
+            g = (y * 255) // h
+            b = 255 - (x * 255) // w
+            data += bytes([b, g, r])
+    hdr = bytearray()
+    hdr += b"BM" + struct.pack("<IHHI", 54 + len(data), 0, 0, 54)
+    hdr += struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(data), 2835, 2835, 0, 0)
+    return bytes(hdr) + bytes(data)
+
+
+BLOOM_BMP = make_bmp()
+
+
+def fat_size(total):
+    fs = 1
+    while True:
+        data = total - (RESERVED + NFATS * fs)
+        need = -(-((data + 2) * 4) // SECTOR)
+        if need == fs:
+            return fs
+        fs = need
+
+
+def name83(stem, ext):
+    """8.3 directory-entry name field (11 bytes, space-padded)."""
+    return (stem.upper().ljust(8) + ext.upper().ljust(3)).encode("ascii")
+
+
+def dir_entry(name11, first_cluster, size, attr=0x20):
+    e = bytearray(32)
+    e[0:11] = name11
+    e[11] = attr  # archive (0x20) or directory (0x10)
+    struct.pack_into("<H", e, 20, (first_cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", e, 26, first_cluster & 0xFFFF)
+    struct.pack_into("<I", e, 28, size)
+    struct.pack_into("<H", e, 14, DOS_TIME)
+    struct.pack_into("<H", e, 16, DOS_DATE)
+    struct.pack_into("<H", e, 22, DOS_TIME)
+    struct.pack_into("<H", e, 24, DOS_DATE)
+    return e
+
+
+def _83_split(component):
+    """(STEM, EXT) uppercased if the component fits 8.3, else None."""
+    if "." in component:
+        stem, ext = component.rsplit(".", 1)
+        if "." in stem:
+            return None
+    else:
+        stem, ext = component, ""
+    if not (1 <= len(stem) <= 8) or len(ext) > 3:
+        return None
+    allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-$~")
+    if any(c not in allowed for c in (stem + ext).upper()):
+        return None
+    return (stem.upper(), ext.upper())
+
+
+def build_tree(gta3_dir):
+    """Mirror the game folder as nested (name83, is_dir, host, kids)
+    tuples. Components that cannot be represented in 8.3 (long names
+    like "GTA3 Ultimate Trainer v3.exe") are skipped with their
+    subtree. Returns (children, skipped_count, total_bytes)."""
+    skipped = [0]
+    total = [0]
+
+    def walk(host_dir):
+        children = []
+        for entry in sorted(os.listdir(host_dir)):
+            host = os.path.join(host_dir, entry)
+            parsed = _83_split(entry)
+            if parsed is None:
+                skipped[0] += 1
+                continue
+            nm = name83(parsed[0], parsed[1])
+            if os.path.isdir(host):
+                children.append((nm, True, host, walk(host)))
+            elif os.path.isfile(host):
+                total[0] += os.path.getsize(host)
+                children.append((nm, False, host, None))
+        return children
+
+    return walk(gta3_dir), skipped[0], total[0]
+
+
+def tree_clusters(children, spc):
+    """Data clusters needed for a children list (dirs incl. dot entries)."""
+    total = 0
+    for _nm, is_dir, host, kids in children:
+        if is_dir:
+            total += -(-((2 + len(kids)) * 32) // (spc * SECTOR))
+            total += tree_clusters(kids, spc)
+        else:
+            total += -(-os.path.getsize(host) // (spc * SECTOR))
+    return total
+
+
+def _priority(rel):
+    """Staging priority for a game-relative path (lower = earlier)."""
+    parts = [c.lower() for c in rel]
+    if parts == ["gta3.exe"]:
+        return 0
+    if parts in (["models", "gta3.img"], ["models", "gta3.dir"]):
+        return 1
+    if len(parts) == 1 and parts[0] in ("gta3.ini", "keys.dat"):
+        return 2
+    if parts[0] == "data":
+        return 3
+    if parts[0] == "text":
+        return 4
+    if parts[0] == "models":
+        return 5
+    return 6
+
+
+def _flatten(children, prefix=()):
+    """[(rel_tuple, host, size)] for every file in a built tree."""
+    out = []
+    for nm, is_dir, host, kids in children:
+        stem = nm[0:8].decode("ascii").strip()
+        ext = nm[8:11].decode("ascii").strip()
+        disp = stem + ("." + ext if ext else "")
+        rel = prefix + (disp,)
+        if is_dir:
+            out += _flatten(kids, rel)
+        else:
+            out.append((rel, host, os.path.getsize(host)))
+    return out
+
+
+def select_tree(gta3_dir, spc, budget_clusters):
+    """Build the game tree pruned to `budget_clusters` data clusters:
+    priority order (EXE, IMG, configs, data, text, models, rest by
+    size). Returns (game_children, skipped_by_size, total_bytes)."""
+    full, _skipped83, _tb = build_tree(gta3_dir)
+    files = _flatten(full)
+    files.sort(key=lambda t: (_priority(t[0]), t[2]))
+    included = []
+    skipped_size = 0
+    total_bytes = 0
+    for rel, host, size in files:
+        trial = included + [(rel, host, size)]
+        # wrapped DESKTOP/GTA3 overhead: 2 dir clusters approx via tree
+        wrapped = {"DESKTOP": {"GTA3": {}}}
+        for r, h, _s in trial:
+            node = wrapped["DESKTOP"]["GTA3"]
+            for c in r[:-1]:
+                node = node.setdefault(c, {})
+            node[r[-1]] = h
+        def to_children(d):
+            out = []
+            for nm, v in d.items():
+                if isinstance(v, dict):
+                    out.append((name83(nm.split(".")[0], nm.split(".")[1] if "." in nm else ""),
+                                True, gta3_dir, to_children(v)))
+                else:
+                    stem, _, ext = nm.partition(".")
+                    out.append((name83(stem, ext), False, v, None))
+            return out
+        need = tree_clusters(to_children(wrapped["DESKTOP"]), spc)
+        if need <= budget_clusters:
+            included = trial
+            total_bytes += size
+        else:
+            skipped_size += 1
+    wrapped = {}
+    for rel, host, _s in included:
+        node = wrapped
+        for c in rel[:-1]:
+            node = node.setdefault(c, {})
+        node[rel[-1]] = host
+    def to_children(d):
+        out = []
+        for nm, v in d.items():
+            if isinstance(v, dict):
+                stem, _, ext = nm.partition(".")
+                out.append((name83(stem, ext), True, gta3_dir, to_children(v)))
+            else:
+                stem, _, ext = nm.partition(".")
+                out.append((name83(stem, ext), False, v, None))
+        return out
+    return to_children(wrapped), skipped_size, total_bytes
+
+
+def solve_total(needed_clusters, spc, min_mib):
+    """Volume sectors holding `needed_clusters` data clusters."""
+    total = max(min_mib * 2048, RESERVED + needed_clusters * spc + 8192)
+    for _ in range(4):
+        fs = fat_size(total)
+        total = max(min_mib * 2048, RESERVED + 2 * fs + needed_clusters * spc)
+    return -(-total // 2048) * 2048  # round up to whole MiB
+
+def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
+    # --- staging plan (tree + geometry) before touching the image ---
+    game_children = None
+    _sel_skipped = 0
+    if gta3_dir:
+        # Always prune by priority to the volume budget (default cap
+        # 256 MiB — the largest volume this OVMF boots reliably).
+        _bspc = spc if spc is not None else 8
+        _btotal = (size_mib or 256) * 2048
+        _bfs = fat_size(_btotal)
+        _budget = _btotal - (RESERVED + NFATS * _bfs)
+        _budget_clusters = _budget // _bspc - 16  # slack for dirs/root
+        game_children, _sel_skipped, _tb = select_tree(gta3_dir, _bspc, _budget_clusters)
+    if spc is None:
+        spc = 8 if gta3_dir else 1
+    bmp_clusters = -(-len(BLOOM_BMP) // (spc * SECTOR))
+    needed = 2 + bmp_clusters + (1 if go_marker else 0)
+    if game_children is not None:
+        wrapped = [(name83("DESKTOP", ""), True, gta3_dir,
+                    [(name83("GTA3", ""), True, gta3_dir, game_children)])]
+        needed += tree_clusters(wrapped, spc)
+    if size_mib is None:
+        total_sectors = solve_total(needed, spc, 256 if gta3_dir else 16)
+    else:
+        total_sectors = size_mib * 2048
+    img = bytearray(total_sectors * SECTOR)
+    fs = fat_size(total_sectors)
+    data_clusters_avail = (total_sectors - (RESERVED + NFATS * fs)) // spc
+    assert needed <= data_clusters_avail, (
+        f"staged tree needs {needed} clusters, volume has {data_clusters_avail} "
+        f"({total_sectors} sectors, spc={spc}) - raise --size-mib")
+
+    root_cluster = 2
+    # Boot sector (mirror format_fat32).
+    boot = bytearray(SECTOR)
+    boot[0:3] = b"\xeb\x58\x90"
+    boot[3:11] = b"NTOS    "
+    struct.pack_into("<H", boot, 11, SECTOR)
+    boot[13] = spc
+    struct.pack_into("<H", boot, 14, RESERVED)
+    boot[16] = NFATS
+    boot[21] = 0xF8
+    struct.pack_into("<H", boot, 24, 63)
+    struct.pack_into("<H", boot, 26, 255)
+    struct.pack_into("<I", boot, 32, total_sectors)
+    struct.pack_into("<I", boot, 36, fs)
+    struct.pack_into("<I", boot, 44, root_cluster)
+    struct.pack_into("<H", boot, 48, 1)   # FSInfo sector
+    struct.pack_into("<H", boot, 50, 6)   # backup boot sector
+    boot[66] = 0x29
+    boot[82:90] = b"FAT32   "
+    boot[510] = 0x55
+    boot[511] = 0xAA
+    img[0:SECTOR] = boot
+    img[6 * SECTOR:7 * SECTOR] = boot
+    # FSInfo (sector 1) + backup (sector 7).
+    fsinfo = bytearray(SECTOR)
+    struct.pack_into("<I", fsinfo, 0, 0x41615252)
+    struct.pack_into("<I", fsinfo, 484, 0x61417272)
+    struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
+    struct.pack_into("<I", fsinfo, 492, 3)
+    struct.pack_into("<I", fsinfo, 508, 0xAA550000)
+    img[SECTOR:2 * SECTOR] = fsinfo
+    img[7 * SECTOR:8 * SECTOR] = fsinfo
+    # FATs: media entries + root EOC; cluster 3 (HELLO.TXT) EOC.
+    def fat_put(cluster, value):
+        for f in range(NFATS):
+            base = (RESERVED + f * fs) * SECTOR
+            struct.pack_into("<I", img, base + cluster * 4, value)
+    fat_put(0, 0x0FFFFFF8)
+    fat_put(1, 0x0FFFFFFF)
+    fat_put(2, 0x0FFFFFFF)
+    fat_put(3, 0x0FFFFFFF)
+    # Data region: cluster2 (root dir) at reserved+2*fs, cluster3 next.
+    data_start = RESERVED + NFATS * fs
+    root_off = (data_start + (root_cluster - 2) * spc) * SECTOR
+    file_off = (data_start + (3 - 2) * spc) * SECTOR
+    # Root dir entry for HELLO.TXT (8.3).
+    e = bytearray(32)
+    e[0:11] = b"HELLO   TXT"
+    e[11] = 0x20  # archive
+    struct.pack_into("<H", e, 20, 0)   # cluster high
+    struct.pack_into("<H", e, 26, 3)   # cluster low
+    struct.pack_into("<I", e, 28, len(HELLO))
+    struct.pack_into("<H", e, 14, DOS_TIME)  # creation time
+    struct.pack_into("<H", e, 16, DOS_DATE)  # creation date
+    struct.pack_into("<H", e, 22, DOS_TIME)  # write time
+    struct.pack_into("<H", e, 24, DOS_DATE)  # write date
+    img[root_off:root_off + 32] = e
+    img[file_off:file_off + len(HELLO)] = HELLO
+    # BLOOM1.BMP at clusters 4.. (Explorer BMP-preview sample).
+    bmp_first = 4
+    bmp_clusters = -(-len(BLOOM_BMP) // (spc * SECTOR))
+    for i in range(bmp_clusters):
+        c = bmp_first + i
+        fat_put(c, c + 1 if i + 1 < bmp_clusters else 0x0FFFFFFF)
+        off = (data_start + (c - 2) * spc) * SECTOR
+        chunk = BLOOM_BMP[i * spc * SECTOR:(i + 1) * spc * SECTOR]
+        img[off:off + len(chunk)] = chunk
+    e2 = bytearray(32)
+    e2[0:11] = b"BLOOM1  BMP"
+    e2[11] = 0x20
+    struct.pack_into("<H", e2, 20, 0)
+    struct.pack_into("<H", e2, 26, bmp_first)
+    struct.pack_into("<I", e2, 28, len(BLOOM_BMP))
+    struct.pack_into("<H", e2, 14, DOS_TIME)
+    struct.pack_into("<H", e2, 16, DOS_DATE)
+    struct.pack_into("<H", e2, 22, DOS_TIME)
+    struct.pack_into("<H", e2, 24, DOS_DATE)
+    img[root_off + 32:root_off + 64] = e2
+    # GTA III full-tree staging under DESKTOP\GTA3 (when detected).
+    next_cluster = [bmp_first + bmp_clusters]
+    dir_slot = 2
+
+    def alloc_chain(ncl):
+        first = next_cluster[0]
+        for i in range(ncl):
+            fat_put(first + i, first + i + 1 if i + 1 < ncl else 0x0FFFFFFF)
+        next_cluster[0] += ncl
+        return first
+
+    def cluster_off(c):
+        return (data_start + (c - 2) * spc) * SECTOR
+
+    def alloc_file(host):
+        size = os.path.getsize(host)
+        if size == 0:
+            return 0
+        ncl = -(-size // (spc * SECTOR))
+        first = alloc_chain(ncl)
+        with open(host, "rb") as fh:
+            for i in range(ncl):
+                chunk = fh.read(spc * SECTOR)
+                img[cluster_off(first + i):cluster_off(first + i) + len(chunk)] = chunk
+        return first
+
+    def alloc_blob(blob):
+        ncl = max(1, -(-len(blob) // (spc * SECTOR)))
+        first = alloc_chain(ncl)
+        for i in range(ncl):
+            chunk = blob[i * spc * SECTOR:(i + 1) * spc * SECTOR]
+            img[cluster_off(first + i):cluster_off(first + i) + len(chunk)] = chunk
+        return first
+
+    def dot_entry(kind, cluster):
+        nm = (b"." + b" " * 10) if kind == "." else (b".." + b" " * 9)
+        return dir_entry(nm, cluster, 0, attr=0x10)
+
+    def alloc_dir(children, parent_cluster):
+        n_entries = 2 + len(children)
+        ncl = -(-(n_entries * 32) // (spc * SECTOR))
+        first = alloc_chain(ncl)
+        entries = [dot_entry(".", first),
+                   dot_entry("..", parent_cluster if parent_cluster else 0)]
+        for nm, is_dir, host, kids in children:
+            if is_dir:
+                fc = alloc_dir(kids, first)
+                entries.append(dir_entry(nm, fc, 0, attr=0x10))
+            else:
+                fc = alloc_file(host)
+                entries.append(dir_entry(nm, fc, os.path.getsize(host)))
+        blob = b"".join(entries)
+        for i in range(ncl):
+            chunk = blob[i * spc * SECTOR:(i + 1) * spc * SECTOR]
+            img[cluster_off(first + i):cluster_off(first + i) + len(chunk)] = chunk
+        return first
+
+    if go_marker:
+        # Boot-attempt gate marker at the C: root (synthesized blob).
+        fc = alloc_blob(b"go\n")
+        e3 = dir_entry(name83("GTA3GO", "TXT"), fc, 3)
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e3
+        dir_slot += 1
+    if game_children is not None:
+        desktop_first = alloc_dir(
+            [(name83("GTA3", ""), True, gta3_dir, game_children)], 0)
+        e4 = dir_entry(name83("DESKTOP", ""), desktop_first, 0, attr=0x10)
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e4
+        dir_slot += 1
+    next_cluster = next_cluster[0]
+    # FSInfo free-cluster count (sector 488+4): total data clusters - used.
+    total_data_clusters = (total_sectors - data_start) // spc
+    used = next_cluster - 2  # clusters 2..next_cluster-1 allocated
+    free_count = total_data_clusters - used
+    struct.pack_into("<I", img, SECTOR + 492, free_count)
+    struct.pack_into("<I", img, 7 * SECTOR + 492, free_count)
+    with open(path, "wb") as fh:
+        fh.write(img)
+    return path
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    p = args[0] if args else "target/blk-test.img"
+    gta3_dir = None
+    if "--no-gta3" not in sys.argv:
+        if "--gta3" in sys.argv:
+            gta3_dir = sys.argv[sys.argv.index("--gta3") + 1]
+        else:
+            cand = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "Grand-Theft-Auto-III",
+            )
+            if os.path.isfile(os.path.join(cand, "gta3.exe")):
+                gta3_dir = cand
+    go_marker = "--gta3-go" in sys.argv
+    # Geometry defaults: SPC=8 + full-tree staging when the game
+    # folder is detected (OVMF's FAT driver crashes on SPC=1 volumes
+    # >=128 MiB on this QEMU/OVMF — verified; SPC=8 boots cleanly).
+    # --size-mib / --spc override; --no-gta3 skips staging entirely.
+    spc = int(sys.argv[sys.argv.index("--spc") + 1]) if "--spc" in sys.argv else None
+    size_mib = int(sys.argv[sys.argv.index("--size-mib") + 1]) if "--size-mib" in sys.argv else None
+    write_image(p, gta3_dir, go_marker, size_mib, spc)
+    extra = ""
+    if gta3_dir:
+        _kids, skipped_n, total_b = build_tree(gta3_dir)
+        vol_mib = os.path.getsize(p) // (1024 * 1024)
+        mode = f"{size_mib} MiB capped subset" if size_mib is not None else "full folder"
+        extra = (f" + DESKTOP/GTA3 {mode} staged "
+                 f"(tree {total_b} bytes, {skipped_n} non-8.3 skipped, volume {vol_mib} MiB)")
+    print(f"wrote {p}: FAT32 superfloppy, HELLO.TXT + BLOOM1.BMP{extra}")

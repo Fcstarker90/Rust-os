@@ -1,0 +1,2091 @@
+//! System Service Descriptor Table + syscall handlers (M6).
+//!
+//! Indices are frozen in `ABI_MAP.md` §1. Handlers are thin adapters:
+//! they extract args from the [`SysRequest`] (already materialized by
+//! the entry stub), copy any user buffers/structs **once** through
+//! the probe layer, then call the [`SysServices`] implementation the
+//! kernel binds. Unknown slots (empty or ≥ table size) return
+//! `STATUS_INVALID_SYSTEM_SERVICE`.
+
+use crate::probe::UserMemory;
+use crate::probe::{copy_from_user, copy_to_user, probe_range, read_user_value};
+use ntabi::{KernelResult, NtStatus};
+
+/// Maximum SSDT slots.
+pub const SSDT_SIZE: usize = 64;
+
+/// Frozen syscall numbers (ABI_MAP.md §1).
+pub mod number {
+    pub const ALLOCATE_VIRTUAL_MEMORY: u64 = 0;
+    pub const WRITE_FILE: u64 = 1;
+    pub const CLOSE: u64 = 2;
+    pub const FREE_VIRTUAL_MEMORY: u64 = 3;
+    pub const TERMINATE_PROCESS: u64 = 4;
+    pub const OPEN_KEY: u64 = 5;
+    pub const QUERY_VALUE_KEY: u64 = 6;
+    pub const SET_VALUE_KEY: u64 = 7;
+    pub const READ_FILE: u64 = 8;
+    pub const QUERY_TICK_COUNT: u64 = 9;
+    pub const CREATE_FILE: u64 = 10;
+    pub const GET_FILE_SIZE: u64 = 11;
+    pub const SET_FILE_POINTER: u64 = 12;
+    pub const GET_PROC_ADDRESS: u64 = 13;
+    pub const QUERY_PERFORMANCE_COUNTER: u64 = 14;
+    pub const DELETE_FILE: u64 = 15;
+    pub const GET_DISK_FREE_SPACE: u64 = 16;
+    pub const GET_LOCAL_TIME: u64 = 17;
+    pub const CREATE_WINDOW: u64 = 18;
+    pub const DESTROY_WINDOW: u64 = 19;
+    pub const SHOW_WINDOW: u64 = 20;
+    pub const SET_WINDOW_POS: u64 = 21;
+    pub const GET_WINDOW_RECT: u64 = 22;
+    pub const POST_MESSAGE: u64 = 23;
+    pub const PEEK_MESSAGE: u64 = 24;
+    pub const TRANSLATE_MESSAGE: u64 = 25;
+    pub const UPDATE_WINDOW: u64 = 26;
+    pub const SET_CURSOR_POS: u64 = 27;
+    pub const GET_WINDOW_LONG: u64 = 28;
+    pub const SET_WINDOW_LONG: u64 = 29;
+    pub const CREATE_COMPAT_THREAD: u64 = 30;
+    pub const WAIT_COMPAT_OBJECT: u64 = 31;
+    pub const CREATE_SEMAPHORE_COMPAT: u64 = 32;
+    pub const RELEASE_SEMAPHORE_COMPAT: u64 = 33;
+    pub const EXIT_COMPAT_THREAD: u64 = 34;
+    pub const SET_CURRENT_DIRECTORY: u64 = 35;
+    pub const GET_CURRENT_DIRECTORY: u64 = 36;
+    pub const COMPAT_YIELD: u64 = 37;
+    pub const RESUME_COMPAT_THREAD: u64 = 38;
+    pub const CREATE_EVENT_COMPAT: u64 = 39;
+    pub const SET_EVENT_COMPAT: u64 = 40;
+}
+
+/// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub _pad0: u32,
+    pub root_directory: u64,
+    pub object_name: u64, // *mut UNICODE_STRING
+    pub attributes: u32,
+    pub _pad1: u32,
+    pub security_descriptor: u64,
+    pub security_quality_of_context: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ObjectAttributes>() == 48);
+const _: () = assert!(core::mem::offset_of!(ObjectAttributes, object_name) == 16);
+
+// SAFETY: plain-data value structs (no references held by value;
+// the pointers inside are copied as integers, never dereferenced
+// by these impls — dereference goes through probe copies).
+unsafe impl crate::probe::PlainData for ObjectAttributes {}
+unsafe impl crate::probe::PlainData for ntabi::UnicodeString {}
+
+/// Key-value information classes (subset, winnt.h KEY_VALUE_*).
+pub mod key_info_class {
+    pub const BASIC: u32 = 0;
+    pub const PARTIAL: u32 = 1;
+    pub const FULL: u32 = 2;
+}
+
+/// A materialized syscall request (entry stub fills this from
+/// registers + user stack; host tests fill it directly).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysRequest {
+    pub number: u64,
+    /// Args 1..=8 (win64: r10/rdx/r8/r9 then stack args 5-8).
+    pub args: [u64; 8],
+    /// True when the request arrived via the WoW64 `int 0x2E` gate
+    /// (32-bit compat caller). Out-params that are pointer-sized in
+    /// Win64 are only 4 bytes in Win32; handlers must write the low
+    /// u32 only (32-bit thunk stack slots are 4 bytes — an 8-byte
+    /// write clobbers the saved-register slot above the local).
+    /// See `wow64_marshal` in `entry.rs`.
+    pub wow64: bool,
+}
+
+impl SysRequest {
+    pub const fn new(number: u64, args: [u64; 8]) -> Self {
+        Self {
+            number,
+            args,
+            wow64: false,
+        }
+    }
+    pub fn arg(&self, index: usize) -> u64 {
+        self.args[index]
+    }
+}
+
+/// `IO_STATUS_BLOCK` (x64): Information@0, Status@8, padding@12.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoStatusBlock {
+    pub information: u64,
+    pub status: i32,
+    pub _reserved: u32,
+}
+
+impl IoStatusBlock {
+    pub const fn new(status: NtStatus, information: u64) -> Self {
+        Self {
+            information,
+            status: status.to_u32() as i32,
+            _reserved: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<IoStatusBlock>() == 16);
+const _: () = assert!(core::mem::offset_of!(IoStatusBlock, status) == 8);
+
+// IoStatusBlock is plain data for single-copy user reads/writes.
+unsafe impl crate::probe::PlainData for IoStatusBlock {}
+
+/// Kernel services the dispatcher calls into (kernel binds globals).
+pub trait SysServices {
+    fn close_handle(&mut self, handle: u64) -> NtStatus;
+    fn write_file(&mut self, handle: u64, data: &[u8]) -> NtStatus;
+    /// VM alloc/free return (base, size) via the request struct.
+    fn alloc_vm(&mut self, req: &mut VmAllocRequest) -> NtStatus;
+    fn free_vm(&mut self, process_handle: u64, base: u64, size: u64, free_type: u32) -> NtStatus;
+    fn terminate_process(&mut self, handle: u64, exit_status: i32) -> NtStatus;
+    /// User-memory backend for probe copies in handlers.
+    fn user_mem(&mut self) -> &mut dyn UserMemory;
+    /// Open a registry key by UTF-16 name units; returns (handle, granted).
+    fn cm_open_key(&mut self, name_units: &[u16], desired_access: u32) -> KernelResult<(u64, u32)>;
+    /// Query a value into kernel scratch `out`; returns (status, required_len).
+    fn cm_query_value(
+        &mut self,
+        handle: u64,
+        name_units: Option<&[u16]>,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> (NtStatus, usize);
+    /// Set a registry value (data already copied once by the handler).
+    fn cm_set_value(&mut self, handle: u64, name_units: &[u16], ty: u32, data: &[u8]) -> NtStatus;
+    /// Read up to `buf.len()` bytes (non-blocking v1 semantics);
+    /// returns (status, bytes_filled).
+    fn read_file(&mut self, handle: u64, buf: &mut [u8]) -> (NtStatus, usize);
+    /// Monotonic tick count in milliseconds (SSDT 9 backing;
+    /// kernel: LAPIC tick counter × its millisecond period).
+    fn tick_count_ms(&mut self) -> u64;
+    /// Create/open a root FAT32 file by ANSI path bytes (SSDT 10);
+    /// returns the handle value. `write_access` gates create/
+    /// truncate dispositions.
+    fn create_file(
+        &mut self,
+        path: &[u8],
+        disposition: u32,
+        write_access: bool,
+    ) -> KernelResult<u64>;
+    /// Size of an open file handle (SSDT 11).
+    fn get_file_size(&mut self, handle: u64) -> KernelResult<u64>;
+    /// Move an open file's offset; returns the new absolute
+    /// position (SSDT 12). `method`: 0=SET, 1=CURRENT, 2=END.
+    fn set_file_pointer(&mut self, handle: u64, dist: i64, method: u32) -> KernelResult<u64>;
+    /// Delete a root FAT32 file by ANSI path bytes (SSDT 15).
+    fn delete_file(&mut self, path: &[u8]) -> NtStatus;
+    /// Resolve `name` in the export table of the mapped module
+    /// at `module` (SSDT 13); returns its VA.
+    fn get_proc_address(&mut self, module: u64, name: &[u8]) -> KernelResult<u64>;
+    /// `(sectors_per_cluster, bytes_per_sector, free_clusters,
+    /// total_clusters)` for the active volume (SSDT 16).
+    fn disk_free_space(&mut self) -> KernelResult<(u32, u32, u32, u32)>;
+    /// Local wall-clock parts `(year, month, day, hour, minute,
+    /// second)` from the RTC (SSDT 17 backing; ms resolution is
+    /// 1s at the CMOS source — handler reports 0 ms).
+    fn local_time_parts(&mut self) -> (u16, u16, u16, u16, u16, u16);
+    /// Create a top-level window (SSDT 18). `class` may be an
+    /// ATOM value (<0x10000, resolved via the kernel class
+    /// registry) or a class-name string; the handler passes the
+    /// raw u64 through `class_or_atom` (name bytes when >= 0x10000
+    /// via `class_name`). Returns the HWND value.
+    fn create_window(
+        &mut self,
+        class_name: &[u8],
+        title: &[u8],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> KernelResult<u64>;
+    /// Resolve a class ATOM (1-based registration index) to its
+    /// registered name (SSDT 18 helper for atom-form classes).
+    fn class_name_for_atom(&mut self, atom: u16) -> KernelResult<[u8; 32]>;
+    /// Destroy a window: posts WM_DESTROY, drops its queued
+    /// messages, removes it from the compositor (SSDT 19).
+    fn destroy_window(&mut self, hwnd: u64) -> NtStatus;
+    /// Show/hide a window (SSDT 20); returns previous visibility.
+    fn show_window(&mut self, hwnd: u64, show: bool) -> KernelResult<bool>;
+    /// Move/resize a window, w/h <= 0 keeps current (SSDT 21).
+    fn set_window_pos(&mut self, hwnd: u64, x: i32, y: i32, w: i32, h: i32) -> NtStatus;
+    /// Window rect `(x, y, right, bottom)` (SSDT 22).
+    fn get_window_rect(&mut self, hwnd: u64) -> KernelResult<(i32, i32, i32, i32)>;
+    /// Enqueue a message (SSDT 23). hwnd 0 targets the thread
+    /// queue (WM_QUIT path).
+    fn post_message(&mut self, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> NtStatus;
+    /// Oldest queued message matching `filter` (0 = any):
+    /// `(hwnd, message, wparam, lparam)`, optionally removed.
+    /// `OBJECT_NAME_NOT_FOUND` when the queue has no match.
+    fn peek_message(&mut self, filter: u64, remove: bool) -> KernelResult<(u32, u32, u64, u64)>;
+    /// TranslateMessage core (SSDT 25): WM_KEYDOWN enqueues a
+    /// mapped WM_CHAR. Always succeeds (FALSE is a Win32-level
+    /// outcome handled in the stub).
+    fn translate_message(&mut self, hwnd: u64, msg: u32, wparam: u64) -> NtStatus;
+    /// Mark a window's rect damaged for the next compose (26).
+    fn update_window(&mut self, hwnd: u64) -> NtStatus;
+    /// Set the absolute cursor position (SSDT 27).
+    fn set_cursor_pos(&mut self, x: i32, y: i32) -> NtStatus;
+    /// Window long value by index (-16 style, -20 exstyle,
+    /// -21 userdata, -4 wndproc) (SSDT 28).
+    fn get_window_long(&mut self, hwnd: u64, index: i32) -> KernelResult<i64>;
+    /// Set a window long; returns the previous value (SSDT 29).
+    fn set_window_long(&mut self, hwnd: u64, index: i32, value: i64) -> KernelResult<i64>;
+    /// Set the process current directory from a user ANSI path
+    /// (SSDT 35). The kernel normalizes + validates existence.
+    fn set_current_directory(&mut self, path: &[u8]) -> NtStatus;
+    /// Fill `out` with the current-directory display path
+    /// (`/`-joined); returns its full length (SSDT 36).
+    fn current_directory(&mut self, out: &mut [u8]) -> usize;
+    /// Create a compat-mode thread (SSDT 30): schedules cooperatively
+    /// at wait/yield syscalls. `flags` bit 0x4 = CREATE_SUSPENDED.
+    fn create_compat_thread(
+        &mut self,
+        start: u64,
+        param: u64,
+        flags: u32,
+        out_handle: &mut u32,
+        out_tid: &mut u32,
+    ) -> NtStatus;
+    /// Wait on a compat thread/semaphore handle (SSDT 31): returns the
+    /// raw wait result (0 = WAIT_OBJECT_0, 0x102 = WAIT_TIMEOUT,
+    /// 0xFFFF_FFFF = WAIT_FAILED). May context-switch cooperatively.
+    fn wait_compat_object(&mut self, handle: u64, timeout_ms: u32) -> u32;
+    /// Create a compat semaphore (SSDT 32).
+    fn create_semaphore_compat(
+        &mut self,
+        initial: u32,
+        maximum: u32,
+        out_handle: &mut u32,
+    ) -> NtStatus;
+    /// Release a compat semaphore (SSDT 33): returns previous count
+    /// via `out_prev`; bool is the Win32 BOOL result.
+    fn release_semaphore_compat(&mut self, handle: u64, count: u32, out_prev: &mut u32) -> bool;
+    /// Exit the calling compat thread (SSDT 34): marks done and
+    /// switches to the waiter/main. Never returns.
+    fn exit_compat_thread(&mut self, code: u32) -> !;
+    /// Cooperatively yield to another runnable compat thread (SSDT 37).
+    fn compat_yield(&mut self);
+    /// Resume a suspended compat thread (SSDT 38): returns the
+    /// previous suspend count, or u32::MAX on error.
+    fn resume_compat_thread(&mut self, handle: u64) -> u32;
+    /// Create a compat event (SSDT 39).
+    fn create_event_compat(
+        &mut self,
+        manual_reset: bool,
+        initial_state: bool,
+        out_handle: &mut u32,
+    ) -> NtStatus;
+    /// Set or reset a compat event (SSDT 40): bool is the Win32 BOOL result.
+    fn set_event_compat(&mut self, handle: u64, set_not_reset: bool) -> bool;
+}
+
+/// In/out parameters for `NtAllocateVirtualMemory` (copied once from
+/// user pointers by the handler, results written back once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmAllocRequest {
+    pub process_handle: u64,
+    pub base: u64,
+    pub size: u64,
+    pub alloc_type: u32,
+    pub protect: u32,
+}
+
+/// Handler signature: request + services → status.
+pub type SyscallHandler = fn(&SysRequest, &mut dyn SysServices) -> NtStatus;
+
+/// The SSDT.
+pub struct Ssdt {
+    pub entries: [Option<SyscallHandler>; SSDT_SIZE],
+}
+
+impl Ssdt {
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; SSDT_SIZE],
+        }
+    }
+
+    pub const fn register(&mut self, number: u64, handler: SyscallHandler) {
+        if (number as usize) < SSDT_SIZE {
+            self.entries[number as usize] = Some(handler);
+        }
+    }
+}
+
+/// The built-in SSDT (indices in `number` module / ABI_MAP.md §1).
+pub const fn builtin_ssdt() -> Ssdt {
+    let mut table = Ssdt::new();
+    table.register(
+        number::ALLOCATE_VIRTUAL_MEMORY,
+        handle_allocate_virtual_memory,
+    );
+    table.register(number::WRITE_FILE, handle_write_file);
+    table.register(number::CLOSE, handle_close);
+    table.register(number::FREE_VIRTUAL_MEMORY, handle_free_virtual_memory);
+    table.register(number::TERMINATE_PROCESS, handle_terminate_process);
+    table.register(number::OPEN_KEY, handle_open_key);
+    table.register(number::QUERY_VALUE_KEY, handle_query_value_key);
+    table.register(number::SET_VALUE_KEY, handle_set_value_key);
+    table.register(number::READ_FILE, handle_read_file);
+    table.register(number::QUERY_TICK_COUNT, handle_query_tick_count);
+    table.register(number::CREATE_FILE, handle_create_file);
+    table.register(number::GET_FILE_SIZE, handle_get_file_size);
+    table.register(number::SET_FILE_POINTER, handle_set_file_pointer);
+    table.register(number::GET_PROC_ADDRESS, handle_get_proc_address);
+    table.register(
+        number::QUERY_PERFORMANCE_COUNTER,
+        handle_query_performance_counter,
+    );
+    table.register(number::DELETE_FILE, handle_delete_file);
+    table.register(number::GET_DISK_FREE_SPACE, handle_get_disk_free_space);
+    table.register(number::GET_LOCAL_TIME, handle_get_local_time);
+    table.register(number::CREATE_WINDOW, handle_create_window);
+    table.register(number::DESTROY_WINDOW, handle_destroy_window);
+    table.register(number::SHOW_WINDOW, handle_show_window);
+    table.register(number::SET_WINDOW_POS, handle_set_window_pos);
+    table.register(number::GET_WINDOW_RECT, handle_get_window_rect);
+    table.register(number::POST_MESSAGE, handle_post_message);
+    table.register(number::PEEK_MESSAGE, handle_peek_message);
+    table.register(number::TRANSLATE_MESSAGE, handle_translate_message);
+    table.register(number::UPDATE_WINDOW, handle_update_window);
+    table.register(number::SET_CURSOR_POS, handle_set_cursor_pos);
+    table.register(number::GET_WINDOW_LONG, handle_get_window_long);
+    table.register(number::SET_WINDOW_LONG, handle_set_window_long);
+    table.register(number::SET_CURRENT_DIRECTORY, handle_set_current_directory);
+    table.register(number::GET_CURRENT_DIRECTORY, handle_get_current_directory);
+    table.register(number::CREATE_COMPAT_THREAD, handle_create_compat_thread);
+    table.register(number::WAIT_COMPAT_OBJECT, handle_wait_compat_object);
+    table.register(
+        number::CREATE_SEMAPHORE_COMPAT,
+        handle_create_semaphore_compat,
+    );
+    table.register(
+        number::RELEASE_SEMAPHORE_COMPAT,
+        handle_release_semaphore_compat,
+    );
+    table.register(number::EXIT_COMPAT_THREAD, handle_exit_compat_thread);
+    table.register(number::COMPAT_YIELD, handle_compat_yield);
+    table.register(number::RESUME_COMPAT_THREAD, handle_resume_compat_thread);
+    table.register(number::CREATE_EVENT_COMPAT, handle_create_event_compat);
+    table.register(number::SET_EVENT_COMPAT, handle_set_event_compat);
+    table
+}
+
+/// Frozen builtin table instance.
+pub static SYSCALLS: Ssdt = builtin_ssdt();
+
+/// Core dispatcher (host-testable with any `SysServices`).
+pub fn dispatch(table: &Ssdt, request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let idx = request.number as usize;
+    if idx >= SSDT_SIZE {
+        return NtStatus::INVALID_SYSTEM_SERVICE;
+    }
+    match table.entries[idx] {
+        Some(handler) => handler(request, services),
+        None => NtStatus::INVALID_SYSTEM_SERVICE,
+    }
+}
+
+// --- Handlers -------------------------------------------------------
+
+/// `NtQueryTickCount` (SSDT 9, internal): monotonic millisecond
+/// tick count. If `arg0` is a non-null user pointer it receives
+/// the full u64 value (single probed write); the low 32 bits are
+/// also returned in the status register (wrapping `GetTickCount`
+/// semantics) so the synthetic kernel32 stub needs no stack slot.
+/// Backs the synthetic kernel32 `GetTickCount` export.
+fn handle_query_tick_count(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let ms = services.tick_count_ms();
+    let out_ptr = request.arg(0);
+    if out_ptr != 0 {
+        // Byte copy (alignment-1): callers may pass stack slots
+        // that are only 4-aligned (32-bit thunk frames).
+        if let Err(s) = copy_to_user(services.user_mem(), out_ptr, &ms.to_le_bytes()) {
+            return s;
+        }
+    }
+    NtStatus(ms as u32)
+}
+
+/// Copy a NUL-terminated ANSI path (≤128 bytes incl. NUL) from
+/// user memory in ONE probe copy, returning the length without
+/// the NUL. Missing NUL → `STATUS_INVALID_PARAMETER`.
+fn copy_ansi_cstr(
+    services: &mut dyn SysServices,
+    ptr: u64,
+    out: &mut [u8; 128],
+) -> KernelResult<usize> {
+    copy_from_user(services.user_mem(), ptr, out)?;
+    for (i, &b) in out.iter().enumerate() {
+        if b == 0 {
+            return Ok(i);
+        }
+    }
+    Err(NtStatus::INVALID_PARAMETER)
+}
+
+/// `NtCreateFile` (SSDT 10, internal): (path*, disposition,
+/// desired_access, out_handle*). Dispositions: 1=CREATE_NEW,
+/// 2=CREATE_ALWAYS, 3=OPEN_EXISTING, 4=OPEN_ALWAYS,
+/// 5=TRUNCATE_EXISTING. GENERIC_WRITE bit (0x40000000) in
+/// desired_access gates create/truncate.
+fn handle_create_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut path = [0u8; 128];
+    let plen = match copy_ansi_cstr(services, request.arg(0), &mut path) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    let write_access = request.arg(2) & 0x4000_0000 != 0;
+    match services.create_file(&path[..plen], request.arg(1) as u32, write_access) {
+        Ok(handle) => {
+            // HANDLE is 4 bytes for a 32-bit caller (thunk local slot);
+            // an 8-byte write would clobber the saved-EBP slot above it
+            // (GTA III cdvd-init fault at operator delete, 0x527004).
+            let buf = handle.to_le_bytes();
+            let n = if request.wow64 { 4 } else { 8 };
+            match copy_to_user(services.user_mem(), request.arg(3), &buf[..n]) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtGetFileSize` (SSDT 11, internal): (handle, _, out_size*)
+/// — out pointer rides arg2 (EDX) per the WoW64 register
+/// convention the thunk uses (arg1/ECX is unused).
+fn handle_get_file_size(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.get_file_size(request.arg(0)) {
+        Ok(size) => match copy_to_user(services.user_mem(), request.arg(2), &size.to_le_bytes()) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+/// `NtSetFilePointer` (SSDT 12, internal): (handle,
+/// dist_low u32, dist_high i32, method, out_pos* nullable).
+/// Distance recombines as sign-extended high | low.
+fn handle_set_file_pointer(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let dist =
+        ((request.arg(2) as u32 as i32 as i64) << 32) | (request.arg(1) as u32 as u64 as i64);
+    match services.set_file_pointer(request.arg(0), dist, request.arg(3) as u32) {
+        Ok(pos) => {
+            if request.arg(4) != 0 {
+                match copy_to_user(services.user_mem(), request.arg(4), &pos.to_le_bytes()) {
+                    Ok(()) => NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            } else {
+                NtStatus::SUCCESS
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtGetProcAddress` (SSDT 13, internal): (module_base,
+/// name*, out_addr*).
+fn handle_get_proc_address(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut name = [0u8; 128];
+    let nlen = match copy_ansi_cstr(services, request.arg(1), &mut name) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    match services.get_proc_address(request.arg(0), &name[..nlen]) {
+        Ok(addr) => {
+            // 32-bit callers store a 4-byte FARPROC in a 4-byte thunk
+            // local (see handle_create_file): write the low u32 only.
+            let buf = addr.to_le_bytes();
+            let n = if request.wow64 { 4 } else { 8 };
+            match copy_to_user(services.user_mem(), request.arg(2), &buf[..n]) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtQueryPerformanceCounter` (SSDT 14, internal):
+/// (counter*, frequency* nullable). Units are milliseconds
+/// (frequency 1000) — same monotonic source as SSDT 9.
+fn handle_query_performance_counter(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let ms = services.tick_count_ms();
+    if let Err(s) = copy_to_user(services.user_mem(), request.arg(0), &ms.to_le_bytes()) {
+        return s;
+    }
+    if request.arg(1) != 0 {
+        // The 32-bit QPF thunk's frequency local is 4 bytes; the
+        // 64-bit thunk's is 8. (The counter above is a caller-owned
+        // LARGE_INTEGER — 8 bytes in both ABIs — so it stays u64.)
+        let freq64 = 1000u64.to_le_bytes();
+        let freq32 = 1000u32.to_le_bytes();
+        let bytes: &[u8] = if request.wow64 { &freq32 } else { &freq64 };
+        if let Err(s) = copy_to_user(services.user_mem(), request.arg(1), bytes) {
+            return s;
+        }
+    }
+    NtStatus::SUCCESS
+}
+
+/// `NtDeleteFile` (SSDT 15, internal): (path*).
+fn handle_delete_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut path = [0u8; 128];
+    let plen = match copy_ansi_cstr(services, request.arg(0), &mut path) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    services.delete_file(&path[..plen])
+}
+
+/// `NtGetDiskFreeSpace` (SSDT 16, internal): writes 16 bytes
+/// (4×u32 LE: sectors/cluster, bytes/sector, free clusters,
+/// total clusters) to `arg0`.
+fn handle_get_disk_free_space(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.disk_free_space() {
+        Ok((spc, bps, free, total)) => {
+            let mut pack = [0u8; 16];
+            pack[0..4].copy_from_slice(&spc.to_le_bytes());
+            pack[4..8].copy_from_slice(&bps.to_le_bytes());
+            pack[8..12].copy_from_slice(&free.to_le_bytes());
+            pack[12..16].copy_from_slice(&total.to_le_bytes());
+            match copy_to_user(services.user_mem(), request.arg(0), &pack) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// Sakamoto's algorithm: day of week (0=Sunday) for a Gregorian
+/// date. Pure function for the SSDT 17 handler + host tests.
+pub fn weekday_from_ymd(y: u16, m: u16, d: u16) -> u16 {
+    const T: [u16; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y } as u32;
+    let m = m as u32;
+    let d = d as u32;
+    ((y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] as u32 + d) % 7) as u16
+}
+
+/// `NtGetLocalTime` (SSDT 17, internal): writes a 16-byte
+/// SYSTEMTIME (8×u16 LE: year, month, dow, day, hour, minute,
+/// second, milliseconds) to `arg0`. Milliseconds are 0 (CMOS
+/// 1-second source; documented resolution limit).
+fn handle_get_local_time(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let (y, mo, d, h, mi, sec) = services.local_time_parts();
+    let dow = weekday_from_ymd(y, mo, d);
+    let mut pack = [0u8; 16];
+    for (i, v) in [y, mo, dow, d, h, mi, sec, 0u16].iter().enumerate() {
+        pack[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    match copy_to_user(services.user_mem(), request.arg(0), &pack) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+/// `NtCreateWindow` (SSDT 18): (class_or_atom, title*, style,
+/// x, y, w, h, parent). Atom-form class (< 0x10000) resolves via
+/// the kernel class registry. Returns hwnd in `*out` via arg
+/// pack: handler convention writes hwnd to arg8 slot? No --
+/// internal convention: hwnd returned in RAX low bits through
+/// the status word is lossy; instead the caller passes an
+/// out-ptr as an implicit 9th stack arg is impossible, so the
+/// handler writes the hwnd to the pointer the thunk passes in
+/// the `parent` slot when parent==0... Simpler frozen internal
+/// contract: **the title pointer slot doubles as out-ptr after
+/// the title is copied** is fragile. Frozen contract instead:
+/// args = (class_or_atom, title*, style, x, y, w, h, out_hwnd*)
+/// with parent unsupported in v1 (top-level only, documented).
+fn handle_create_window(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let class_arg = request.arg(0);
+    let mut title = [0u8; 128];
+    let tlen = match copy_ansi_cstr(services, request.arg(1), &mut title) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    let mut atom_buf = [0u8; 32];
+    let mut cbuf = [0u8; 128];
+    let class_name: &[u8] = if class_arg < 0x10000 {
+        match services.class_name_for_atom(class_arg as u16) {
+            Ok(nm) => {
+                atom_buf = nm;
+                let end = nm.iter().position(|&b| b == 0).unwrap_or(32);
+                &atom_buf[..end]
+            }
+            Err(s) => return s,
+        }
+    } else {
+        match copy_ansi_cstr(services, class_arg, &mut cbuf) {
+            Ok(n) => &cbuf[..n],
+            Err(s) => return s,
+        }
+    };
+    match services.create_window(
+        class_name,
+        &title[..tlen],
+        request.arg(2) as u32,
+        request.arg(3) as u32 as i32,
+        request.arg(4) as u32 as i32,
+        request.arg(5) as u32 as i32,
+        request.arg(6) as u32 as i32,
+    ) {
+        Ok(hwnd) => match copy_to_user(services.user_mem(), request.arg(7), &hwnd.to_le_bytes()) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+/// `NtDestroyWindow` (SSDT 19): (hwnd).
+fn handle_destroy_window(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.destroy_window(request.arg(0))
+}
+
+/// `NtShowWindow` (SSDT 20): (hwnd, cmd_show, out_prev*).
+fn handle_show_window(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.show_window(request.arg(0), request.arg(1) != 0) {
+        Ok(prev) => {
+            match copy_to_user(
+                services.user_mem(),
+                request.arg(2),
+                &(prev as u64).to_le_bytes(),
+            ) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtSetWindowPos` (SSDT 21): (hwnd, x, y, w, h).
+fn handle_set_window_pos(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.set_window_pos(
+        request.arg(0),
+        request.arg(1) as u32 as i32,
+        request.arg(2) as u32 as i32,
+        request.arg(3) as u32 as i32,
+        request.arg(4) as u32 as i32,
+    )
+}
+
+/// `NtGetWindowRect` (SSDT 22): (hwnd, out_rect16*).
+fn handle_get_window_rect(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.get_window_rect(request.arg(0)) {
+        Ok((x, y, r, b)) => {
+            let mut pack = [0u8; 16];
+            pack[0..4].copy_from_slice(&x.to_le_bytes());
+            pack[4..8].copy_from_slice(&y.to_le_bytes());
+            pack[8..12].copy_from_slice(&r.to_le_bytes());
+            pack[12..16].copy_from_slice(&b.to_le_bytes());
+            match copy_to_user(services.user_mem(), request.arg(1), &pack) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtPostMessage` (SSDT 23): (hwnd, msg, wparam, lparam).
+fn handle_post_message(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.post_message(
+        request.arg(0),
+        request.arg(1) as u32,
+        request.arg(2),
+        request.arg(3),
+    )
+}
+
+/// `NtPeekMessage` (SSDT 24): (filter_hwnd, remove, is64,
+/// out_msg*). Packs MSG in the caller's layout (28B x86 /
+/// 48B x64); time/pt are zero-filled (no cursor tracking in v1).
+fn handle_peek_message(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.peek_message(request.arg(0), request.arg(1) != 0) {
+        Ok((hwnd, msg, w, l)) => {
+            let is64 = request.arg(2) != 0;
+            let mut pack = [0u8; 48];
+            if is64 {
+                pack[0..8].copy_from_slice(&(hwnd as u64).to_le_bytes());
+                pack[8..12].copy_from_slice(&msg.to_le_bytes());
+                pack[16..24].copy_from_slice(&w.to_le_bytes());
+                pack[24..32].copy_from_slice(&l.to_le_bytes());
+                match copy_to_user(services.user_mem(), request.arg(3), &pack) {
+                    Ok(()) => NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            } else {
+                pack[0..4].copy_from_slice(&hwnd.to_le_bytes());
+                pack[4..8].copy_from_slice(&msg.to_le_bytes());
+                pack[8..12].copy_from_slice(&(w as u32).to_le_bytes());
+                pack[12..16].copy_from_slice(&(l as u32).to_le_bytes());
+                match copy_to_user(services.user_mem(), request.arg(3), &pack[..28]) {
+                    Ok(()) => NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtTranslateMessage` (SSDT 25): (hwnd, message, wparam).
+fn handle_translate_message(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.translate_message(request.arg(0), request.arg(1) as u32, request.arg(2))
+}
+
+/// `NtUpdateWindow` (SSDT 26): (hwnd).
+fn handle_update_window(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.update_window(request.arg(0))
+}
+
+/// `NtSetCursorPos` (SSDT 27): (x i32, y i32).
+fn handle_set_cursor_pos(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.set_cursor_pos(request.arg(0) as u32 as i32, request.arg(1) as u32 as i32)
+}
+
+/// `NtGetWindowLong` (SSDT 28): (hwnd, index i32, out*).
+fn handle_get_window_long(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.get_window_long(request.arg(0), request.arg(1) as u32 as i32) {
+        Ok(v) => match copy_to_user(services.user_mem(), request.arg(2), &v.to_le_bytes()) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+/// `NtSetWindowLong` (SSDT 29): (hwnd, index i32, value i64,
+/// out_prev*).
+fn handle_set_window_long(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.set_window_long(
+        request.arg(0),
+        request.arg(1) as u32 as i32,
+        request.arg(2) as i64,
+    ) {
+        Ok(prev) => match copy_to_user(services.user_mem(), request.arg(3), &prev.to_le_bytes()) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+fn handle_set_current_directory(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut path = [0u8; 128];
+    let plen = match copy_ansi_cstr(services, request.arg(0), &mut path) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    services.set_current_directory(&path[..plen])
+}
+
+/// `NtGetCurrentDirectory` (SSDT 36, internal): (OutBuf*, Size) ->
+/// required length incl. NUL returned as the raw status-register
+/// value (WinAPI GetCurrentDirectoryA semantics; the services layer
+/// supplies the `/`-joined display form, formatted here as
+/// `C:\...` backslash form with drive).
+fn handle_get_current_directory(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut disp = [0u8; 96];
+    let dlen = services.current_directory(&mut disp);
+    // Format "C:\" + disp ('/'->'\') + NUL.
+    let mut buf = [0u8; 100];
+    buf[0] = b'C';
+    buf[1] = b':';
+    buf[2] = b'\\';
+    let mut w = 3usize;
+    for &b in &disp[..dlen.min(disp.len())] {
+        buf[w] = if b == b'/' { b'\\' } else { b };
+        w += 1;
+    }
+    buf[w] = 0;
+    let need = w + 1;
+    let out_ptr = request.arg(0);
+    let cap = request.arg(1) as usize;
+    if out_ptr != 0 && cap >= need {
+        if let Err(s) = copy_to_user(services.user_mem(), out_ptr, &buf[..need]) {
+            return s;
+        }
+        return NtStatus::from_u32(w as u32);
+    }
+    NtStatus::from_u32(need as u32)
+}
+
+fn handle_create_compat_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (Start, Parameter, Flags, *OutHandle, *OutTid) -> NtStatus;
+    // handle/tid written back as u32 pairs on success.
+    let mut handle: u32 = 0;
+    let mut tid: u32 = 0;
+    let st = services.create_compat_thread(
+        request.arg(0),
+        request.arg(1),
+        request.arg(2) as u32,
+        &mut handle,
+        &mut tid,
+    );
+    if !st.is_success() {
+        return st;
+    }
+    if let Err(s) = crate::probe::write_user_value(services.user_mem(), request.arg(3), handle) {
+        return s;
+    }
+    if request.arg(4) != 0 {
+        if let Err(s) = crate::probe::write_user_value(services.user_mem(), request.arg(4), tid) {
+            return s;
+        }
+    }
+    NtStatus::SUCCESS
+}
+
+fn handle_wait_compat_object(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (Handle, TimeoutMs) -> raw wait result in eax (Win32 semantics).
+    let r = services.wait_compat_object(request.arg(0), request.arg(1) as u32);
+    NtStatus::from_u32(r)
+}
+
+fn handle_create_semaphore_compat(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    // (InitialCount, MaximumCount, *OutHandle) -> NtStatus.
+    let mut handle: u32 = 0;
+    let st =
+        services.create_semaphore_compat(request.arg(0) as u32, request.arg(1) as u32, &mut handle);
+    if !st.is_success() {
+        return st;
+    }
+    match crate::probe::write_user_value(services.user_mem(), request.arg(2), handle) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_release_semaphore_compat(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    // (Handle, ReleaseCount, *PrevCount) -> BOOL in eax.
+    let mut prev: u32 = 0;
+    let ok = services.release_semaphore_compat(request.arg(0), request.arg(1) as u32, &mut prev);
+    if !ok {
+        return NtStatus::from_u32(0);
+    }
+    if request.arg(2) != 0 {
+        if let Err(s) = crate::probe::write_user_value(services.user_mem(), request.arg(2), prev) {
+            return s;
+        }
+    }
+    NtStatus::from_u32(1)
+}
+
+fn handle_exit_compat_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.exit_compat_thread(request.arg(0) as u32)
+}
+
+fn handle_compat_yield(_request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.compat_yield();
+    NtStatus::SUCCESS
+}
+
+fn handle_resume_compat_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (Handle) -> previous suspend count (or -1) in eax.
+    let r = services.resume_compat_thread(request.arg(0));
+    NtStatus::from_u32(r)
+}
+
+fn handle_create_event_compat(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (ManualReset, InitialState, *OutHandle) -> NtStatus.
+    let mut handle: u32 = 0;
+    let st = services.create_event_compat(request.arg(0) != 0, request.arg(1) != 0, &mut handle);
+    if !st.is_success() {
+        return st;
+    }
+    match crate::probe::write_user_value(services.user_mem(), request.arg(2), handle) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_set_event_compat(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (Handle, SetNotReset) -> BOOL in eax.
+    let ok = services.set_event_compat(request.arg(0), request.arg(1) != 0);
+    NtStatus::from_u32(if ok { 1 } else { 0 })
+}
+
+fn handle_close(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.close_handle(request.arg(0))
+}
+
+fn handle_terminate_process(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.terminate_process(request.arg(0), request.arg(1) as i32)
+}
+
+/// Read a u64 from a possibly only-4-byte-aligned user pointer as
+/// two u32 halves (32-bit callers' stack slots are 4-aligned, and
+/// `read_user_value::<u64>` would reject them on alignment).
+fn read_u64_loose<M: UserMemory + ?Sized>(mem: &mut M, ptr: u64) -> KernelResult<u64> {
+    let lo: u32 = read_user_value(mem, ptr)?;
+    let hi: u32 = read_user_value(mem, ptr + 4)?;
+    Ok(lo as u64 | (hi as u64) << 32)
+}
+
+/// Write a u64 to a possibly only-4-byte-aligned user pointer (see
+/// [`read_u64_loose`]).
+fn write_u64_loose<M: UserMemory + ?Sized>(mem: &mut M, ptr: u64, value: u64) -> KernelResult<()> {
+    crate::probe::write_user_value(mem, ptr, value as u32)?;
+    crate::probe::write_user_value(mem, ptr + 4, (value >> 32) as u32)
+}
+
+fn handle_allocate_virtual_memory(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    // NtAllocateVirtualMemory(ProcessHandle, *BaseAddress, ZeroBits,
+    //   *RegionSize, AllocationType, Protect)
+    let base_ptr = request.arg(1);
+    let size_ptr = request.arg(3);
+    let alloc_type = request.arg(4) as u32;
+    let protect = request.arg(5) as u32;
+    let mem = services.user_mem();
+    // Single-copy reads of the in/out pointers' targets.
+    let base_in: u64 = match read_u64_loose(mem, base_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let size_in: u64 = match read_u64_loose(mem, size_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let mut req = VmAllocRequest {
+        process_handle: request.arg(0),
+        base: base_in,
+        size: size_in,
+        alloc_type,
+        protect,
+    };
+    let status = services.alloc_vm(&mut req);
+    if status.is_success() {
+        // Write results back once (on success only, like NT).
+        if let Err(s) = write_u64_loose(services.user_mem(), base_ptr, req.base) {
+            return s;
+        }
+        if let Err(s) = write_u64_loose(services.user_mem(), size_ptr, req.size) {
+            return s;
+        }
+    }
+    status
+}
+
+fn handle_free_virtual_memory(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtFreeVirtualMemory(ProcessHandle, *BaseAddress, *RegionSize, FreeType)
+    let base_ptr = request.arg(1);
+    let size_ptr = request.arg(2);
+    let free_type = request.arg(3) as u32;
+    let mem = services.user_mem();
+    let base: u64 = match read_u64_loose(mem, base_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let size: u64 = match read_u64_loose(mem, size_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let status = services.free_vm(request.arg(0), base, size, free_type);
+    if status.is_success() && free_type & crate::vm::alloc_type::MEM_RELEASE != 0 {
+        // NT sets *RegionSize to 0 and *BaseAddress to NULL on release.
+        let _ = write_u64_loose(services.user_mem(), size_ptr, 0);
+        let _ = write_u64_loose(services.user_mem(), base_ptr, 0);
+    }
+    status
+}
+
+fn handle_write_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext,
+    //   IoStatusBlock*, Buffer, Length, ByteOffset, Key)
+    // M6 async args (Event/APC/ByteOffset/Key) are validated as
+    // ignored-but-probed-when-present in a later milestone; v1 is
+    // synchronous positional usage (documented in ABI_MAP.md).
+    let handle = request.arg(0);
+    let iosb_ptr = request.arg(4);
+    let buffer_ptr = request.arg(5);
+    let length = request.arg(6) as u32;
+    if length == 0 {
+        let status = services.write_file(handle, &[]);
+        write_iosb(services, iosb_ptr, status, 0);
+        return status;
+    }
+    // Probe the whole range up front (single validation), then stream
+    // it through a kernel-owned scratch buffer in chunks (each chunk
+    // is one snapshot copy; user mutation between chunks is visible
+    // as new data — same streaming semantics as NT scatter reads).
+    if let Err(s) = probe_range(buffer_ptr, length as u64, 1) {
+        write_iosb(services, iosb_ptr, s, 0);
+        return s;
+    }
+    let mut scratch = [0u8; 512];
+    let mut done: u32 = 0;
+    let mut status = NtStatus::SUCCESS;
+    while done < length {
+        let chunk = core::cmp::min(512, (length - done) as usize);
+        let piece = &mut scratch[..chunk];
+        if let Err(s) = copy_from_user(services.user_mem(), buffer_ptr + done as u64, piece) {
+            status = s;
+            break;
+        }
+        status = services.write_file(handle, piece);
+        if !status.is_success() {
+            break;
+        }
+        done += chunk as u32;
+    }
+    if status.is_success() {
+        write_iosb(services, iosb_ptr, status, done as u64);
+    } else {
+        write_iosb(services, iosb_ptr, status, done as u64);
+    }
+    status
+}
+
+/// Copy a user UNICODE_STRING's units into a kernel scratch array
+/// (single probe-copy of the string struct, single copy of the text).
+fn copy_name_units(
+    services: &mut dyn SysServices,
+    string_ptr: u64,
+) -> KernelResult<([u16; 128], usize)> {
+    let us: ntabi::UnicodeString = read_user_value(services.user_mem(), string_ptr)?;
+    if us.length % 2 != 0 || us.length as usize > 256 {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let units = (us.length / 2) as usize;
+    let mut scratch = [0u16; 128];
+    if units > 0 {
+        if us.buffer.is_null() {
+            return Err(NtStatus::ACCESS_VIOLATION);
+        }
+        // SAFETY (buffer view): scratch is a valid [u16;128] kernel
+        // array; the byte view covers exactly its initialized storage
+        // for the copy duration (copy_from_user fills it or errors).
+        let byte_view =
+            unsafe { core::slice::from_raw_parts_mut(scratch.as_mut_ptr() as *mut u8, units * 2) };
+        copy_from_user(services.user_mem(), us.buffer as u64, byte_view)?;
+    }
+    Ok((scratch, units))
+}
+
+fn handle_open_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtOpenKey(KeyHandle*, DesiredAccess, ObjectAttributes*)
+    let handle_out_ptr = request.arg(0);
+    let desired = request.arg(1) as u32;
+    let oa_ptr = request.arg(2);
+    let oa: ObjectAttributes = match read_user_value(services.user_mem(), oa_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    if oa.length < 48 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    if oa.object_name == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let (units, count) = match copy_name_units(services, oa.object_name) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    match services.cm_open_key(&units[..count], desired) {
+        Ok((handle, _granted)) => {
+            match crate::probe::write_user_value(services.user_mem(), handle_out_ptr, handle) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => {
+                    // The key was opened but the handle couldn't be
+                    // returned: close it (best effort) and report.
+                    let _ = services.close_handle(handle);
+                    s
+                }
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_query_value_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtQueryValueKey(KeyHandle, KeyName*, Class, Info*, Length, ResultLength*)
+    let handle = request.arg(0);
+    let name_ptr = request.arg(1);
+    let class = request.arg(2) as u32;
+    let info_ptr = request.arg(3);
+    let length = request.arg(4) as u32;
+    let result_len_ptr = request.arg(5);
+    let (units, count) = if name_ptr == 0 {
+        ([0u16; 128], 0usize)
+    } else {
+        match copy_name_units(services, name_ptr) {
+            Ok(v) => v,
+            Err(s) => return s,
+        }
+    };
+    let name_opt = if name_ptr == 0 {
+        None
+    } else {
+        Some(&units[..count])
+    };
+    let mut scratch = [0u8; 640];
+    let (status, required) = services.cm_query_value(handle, name_opt, class, &mut scratch);
+    if result_len_ptr != 0 {
+        let _ =
+            crate::probe::write_user_value(services.user_mem(), result_len_ptr, required as u32);
+    }
+    if !status.is_success() {
+        return status;
+    }
+    if (length as usize) < required {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    match copy_to_user(services.user_mem(), info_ptr, &scratch[..required]) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_set_value_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtSetValueKey(KeyHandle, ValueName*, TitleIndex, Type, Data*, DataSize)
+    let handle = request.arg(0);
+    let name_ptr = request.arg(1);
+    let ty = request.arg(3) as u32;
+    let data_ptr = request.arg(4);
+    let data_size = request.arg(5) as usize;
+    if data_size > 512 {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    let (units, count) = match copy_name_units(services, name_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let mut data = [0u8; 512];
+    if data_size > 0 {
+        if let Err(s) = copy_from_user(services.user_mem(), data_ptr, &mut data[..data_size]) {
+            return s;
+        }
+    }
+    services.cm_set_value(handle, &units[..count], ty, &data[..data_size])
+}
+
+fn handle_read_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtReadFile(FileHandle, Event, ApcRoutine, ApcContext,
+    //   IoStatusBlock*, Buffer, ByteOffset*, Length*)
+    let handle = request.arg(0);
+    let iosb_ptr = request.arg(4);
+    let buffer_ptr = request.arg(5);
+    let length_ptr = request.arg(7);
+    let want: u32 = match read_user_value(services.user_mem(), length_ptr) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    if want == 0 {
+        write_iosb(services, iosb_ptr, NtStatus::SUCCESS, 0);
+        return NtStatus::SUCCESS;
+    }
+    if let Err(s) = probe_range(buffer_ptr, want as u64, 1) {
+        write_iosb(services, iosb_ptr, s, 0);
+        return s;
+    }
+    let mut scratch = [0u8; 512];
+    let mut done: usize = 0;
+    let mut status = NtStatus::SUCCESS;
+    while done < want as usize {
+        let chunk = core::cmp::min(512, want as usize - done);
+        let (st, filled) = services.read_file(handle, &mut scratch[..chunk]);
+        status = st;
+        if filled > 0 {
+            if let Err(s) = copy_to_user(
+                services.user_mem(),
+                buffer_ptr + done as u64,
+                &scratch[..filled],
+            ) {
+                status = s;
+                break;
+            }
+            done += filled;
+        }
+        if !status.is_success() || filled == 0 {
+            break;
+        }
+    }
+    // *Length (in/out): bytes read.
+    let _ = crate::probe::write_user_value(services.user_mem(), length_ptr, done as u32);
+    write_iosb(services, iosb_ptr, status, done as u64);
+    status
+}
+
+fn write_iosb(services: &mut dyn SysServices, iosb_ptr: u64, status: NtStatus, information: u64) {
+    if iosb_ptr != 0 {
+        let _ = copy_to_user(
+            services.user_mem(),
+            iosb_ptr,
+            IoStatusBlock::new(status, information).as_bytes(),
+        );
+    }
+}
+
+impl IoStatusBlock {
+    fn as_bytes(&self) -> &[u8; 16] {
+        // SAFETY: plain-data repr(C) struct, fully initialized; the
+        // byte view is exactly its representation (no padding reads
+        // beyond the initialized _reserved field, which we zero).
+        unsafe { &*(self as *const IoStatusBlock as *const [u8; 16]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::UserMemory;
+    use std::vec::Vec;
+
+    /// Recording fake services + fake user memory (single arena).
+    struct FakeServices {
+        close_calls: Vec<u64>,
+        written: Vec<u8>,
+        alloc_result: (u64, u64),
+        alloc_status: NtStatus,
+        term_status: NtStatus,
+        mem_base: u64,
+        mem: Vec<u8>,
+        read_eof: bool,
+        cwd: [u8; 96],
+        cwd_len: usize,
+    }
+
+    impl FakeServices {
+        fn new() -> Self {
+            Self {
+                close_calls: Vec::new(),
+                written: Vec::new(),
+                alloc_result: (0x40_0000, 0x1000),
+                alloc_status: NtStatus::SUCCESS,
+                term_status: NtStatus::SUCCESS,
+                mem_base: 0x0000_0040_0000_0000,
+                mem: {
+                    let mut v = Vec::new();
+                    v.resize(64 * 1024, 0u8);
+                    v
+                },
+                read_eof: false,
+                cwd: [0u8; 96],
+                cwd_len: 0,
+            }
+        }
+        fn off(&self, addr: u64) -> usize {
+            (addr - self.mem_base) as usize
+        }
+    }
+
+    impl UserMemory for FakeServices {
+        fn read(&mut self, addr: u64, buf: &mut [u8]) -> KernelResult<()> {
+            let o = self.off(addr);
+            buf.copy_from_slice(&self.mem[o..o + buf.len()]);
+            Ok(())
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) -> KernelResult<()> {
+            let o = self.off(addr);
+            self.mem[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    impl SysServices for FakeServices {
+        fn close_handle(&mut self, handle: u64) -> NtStatus {
+            self.close_calls.push(handle);
+            NtStatus::SUCCESS
+        }
+        fn write_file(&mut self, handle: u64, data: &[u8]) -> NtStatus {
+            let _ = handle;
+            self.written.extend_from_slice(data);
+            NtStatus::SUCCESS
+        }
+        fn alloc_vm(&mut self, req: &mut VmAllocRequest) -> NtStatus {
+            if self.alloc_status.is_success() {
+                req.base = self.alloc_result.0;
+                req.size = self.alloc_result.1;
+            }
+            self.alloc_status
+        }
+        fn free_vm(&mut self, _p: u64, _b: u64, _s: u64, _t: u32) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn terminate_process(&mut self, _h: u64, _e: i32) -> NtStatus {
+            self.term_status
+        }
+        fn user_mem(&mut self) -> &mut dyn UserMemory {
+            self
+        }
+        fn cm_open_key(&mut self, _name: &[u16], _desired: u32) -> KernelResult<(u64, u32)> {
+            if self.alloc_status.is_success() {
+                Ok((0xABC4, 0xC000_0000))
+            } else {
+                Err(self.alloc_status)
+            }
+        }
+        fn cm_query_value(
+            &mut self,
+            _h: u64,
+            _name: Option<&[u16]>,
+            _class: u32,
+            out: &mut [u8],
+        ) -> (NtStatus, usize) {
+            out[..4].copy_from_slice(&[9, 9, 9, 9]);
+            (NtStatus::SUCCESS, 4)
+        }
+        fn cm_set_value(&mut self, _h: u64, _name: &[u16], ty: u32, data: &[u8]) -> NtStatus {
+            self.written = data.to_vec();
+            let _ = ty;
+            NtStatus::SUCCESS
+        }
+        fn read_file(&mut self, _h: u64, buf: &mut [u8]) -> (NtStatus, usize) {
+            if self.read_eof {
+                return (NtStatus::SUCCESS, 0);
+            }
+            let n = buf.len().min(3);
+            buf[..n].copy_from_slice(&[b'a', b'b', b'c'][..n]);
+            (NtStatus::SUCCESS, n)
+        }
+        fn tick_count_ms(&mut self) -> u64 {
+            12340
+        }
+        fn create_file(&mut self, _path: &[u8], _disp: u32, _w: bool) -> KernelResult<u64> {
+            Ok(0x1004)
+        }
+        fn get_file_size(&mut self, _h: u64) -> KernelResult<u64> {
+            Ok(42)
+        }
+        fn set_file_pointer(&mut self, _h: u64, _d: i64, _m: u32) -> KernelResult<u64> {
+            Ok(7)
+        }
+        fn delete_file(&mut self, _path: &[u8]) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn get_proc_address(&mut self, _m: u64, name: &[u8]) -> KernelResult<u64> {
+            if name == b"ExitProcess" {
+                Ok(0x401000)
+            } else {
+                Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+            }
+        }
+        fn disk_free_space(&mut self) -> KernelResult<(u32, u32, u32, u32)> {
+            Ok((8, 512, 100, 200))
+        }
+        fn local_time_parts(&mut self) -> (u16, u16, u16, u16, u16, u16) {
+            (2026, 12, 15, 12, 30, 45)
+        }
+        fn create_window(
+            &mut self,
+            _c: &[u8],
+            _t: &[u8],
+            _s: u32,
+            _x: i32,
+            _y: i32,
+            _w: i32,
+            _h: i32,
+        ) -> KernelResult<u64> {
+            Ok(0x2000)
+        }
+        fn class_name_for_atom(&mut self, atom: u16) -> KernelResult<[u8; 32]> {
+            if atom == 1 {
+                let mut b = [0u8; 32];
+                b[..4].copy_from_slice(b"Test");
+                Ok(b)
+            } else {
+                Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+            }
+        }
+        fn destroy_window(&mut self, _h: u64) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn show_window(&mut self, _h: u64, _s: bool) -> KernelResult<bool> {
+            Ok(false)
+        }
+        fn set_window_pos(&mut self, _h: u64, _x: i32, _y: i32, _w: i32, _hh: i32) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn get_window_rect(&mut self, _h: u64) -> KernelResult<(i32, i32, i32, i32)> {
+            Ok((10, 20, 410, 320))
+        }
+        fn post_message(&mut self, _h: u64, _m: u32, _w: u64, _l: u64) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn peek_message(&mut self, _f: u64, _r: bool) -> KernelResult<(u32, u32, u64, u64)> {
+            Ok((0x2000, 0x401, 7, 9))
+        }
+        fn translate_message(&mut self, _h: u64, _m: u32, _w: u64) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn update_window(&mut self, _h: u64) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn set_cursor_pos(&mut self, _x: i32, _y: i32) -> NtStatus {
+            NtStatus::SUCCESS
+        }
+        fn get_window_long(&mut self, _h: u64, _i: i32) -> KernelResult<i64> {
+            Ok(0x1234)
+        }
+        fn set_window_long(&mut self, _h: u64, _i: i32, _v: i64) -> KernelResult<i64> {
+            Ok(0x99)
+        }
+        fn set_current_directory(&mut self, path: &[u8]) -> NtStatus {
+            if path.len() > 96 {
+                return NtStatus::INVALID_PARAMETER;
+            }
+            self.cwd[..path.len()].copy_from_slice(path);
+            self.cwd_len = path.len();
+            NtStatus::SUCCESS
+        }
+        fn current_directory(&mut self, out: &mut [u8]) -> usize {
+            let n = self.cwd_len.min(out.len());
+            out[..n].copy_from_slice(&self.cwd[..n]);
+            self.cwd_len
+        }
+        fn create_compat_thread(
+            &mut self,
+            _start: u64,
+            _param: u64,
+            _flags: u32,
+            out_handle: &mut u32,
+            out_tid: &mut u32,
+        ) -> NtStatus {
+            *out_handle = 0x3000;
+            *out_tid = 1;
+            NtStatus::SUCCESS
+        }
+        fn wait_compat_object(&mut self, _h: u64, _t: u32) -> u32 {
+            0 // WAIT_OBJECT_0
+        }
+        fn create_semaphore_compat(&mut self, _i: u32, _m: u32, out_handle: &mut u32) -> NtStatus {
+            *out_handle = 0x2000;
+            NtStatus::SUCCESS
+        }
+        fn release_semaphore_compat(&mut self, _h: u64, _c: u32, out_prev: &mut u32) -> bool {
+            *out_prev = 0;
+            true
+        }
+        fn exit_compat_thread(&mut self, _code: u32) -> ! {
+            loop {}
+        }
+        fn compat_yield(&mut self) {}
+        fn resume_compat_thread(&mut self, _h: u64) -> u32 {
+            0
+        }
+        fn create_event_compat(
+            &mut self,
+            _manual: bool,
+            _init: bool,
+            out_handle: &mut u32,
+        ) -> NtStatus {
+            *out_handle = 0x2400;
+            NtStatus::SUCCESS
+        }
+        fn set_event_compat(&mut self, _h: u64, _set: bool) -> bool {
+            true
+        }
+    }
+
+    fn req(n: u64, args: [u64; 8]) -> SysRequest {
+        SysRequest::new(n, args)
+    }
+
+    #[test]
+    fn dispatch_query_tick_count_writes_ms() {
+        let mut svc = FakeServices::new();
+        let out_ptr = svc.mem_base + 0x500;
+        let st = dispatch(
+            &SYSCALLS,
+            &req(number::QUERY_TICK_COUNT, [out_ptr, 0, 0, 0, 0, 0, 0, 0]),
+            &mut svc,
+        );
+        assert_eq!(st.to_u32(), 12340); // low 32 bits returned in RAX
+        let o = (out_ptr - svc.mem_base) as usize;
+        assert_eq!(
+            u64::from_le_bytes(svc.mem[o..o + 8].try_into().unwrap()),
+            12340
+        );
+        // Kernel-half pointer fails closed at the probe layer.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::QUERY_TICK_COUNT,
+                [0xFFFF_FFFF_8000_0000, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert!(st.is_error());
+    }
+
+    #[test]
+    fn dispatch_file_and_misc_services() {
+        let mut svc = FakeServices::new();
+        let base = svc.mem_base;
+        let rd64 = |svc: &FakeServices, off: u64| -> u64 {
+            let o = off as usize;
+            u64::from_le_bytes(svc.mem[o..o + 8].try_into().unwrap())
+        };
+        // NtCreateFile: path "DATA.BIN" at base+0x100, handle out +0x200.
+        svc.mem[0x100..0x108].copy_from_slice(b"DATA.BIN");
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::CREATE_FILE,
+                [base + 0x100, 3, 0x8000_0000, base + 0x200, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(rd64(&svc, 0x200), 0x1004);
+        // NtGetFileSize writes 42 (out pointer in arg2/EDX slot).
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::GET_FILE_SIZE,
+                [0x1004, 0, base + 0x208, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(rd64(&svc, 0x208), 42);
+        // NtSetFilePointer: distLow=5 distHigh=-1 (sign-extended
+        // -2^32+5 total) method SET, out written with 7.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::SET_FILE_POINTER,
+                [0x1004, 5, 0xFFFF_FFFF, 0, base + 0x210, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(rd64(&svc, 0x210), 7);
+        // NtQueryPerformanceCounter writes counter + frequency.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::QUERY_PERFORMANCE_COUNTER,
+                [base + 0x218, base + 0x220, 0, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(rd64(&svc, 0x218), 12340);
+        assert_eq!(rd64(&svc, 0x220), 1000);
+        // NtGetDiskFreeSpace packs 4x u32.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::GET_DISK_FREE_SPACE,
+                [base + 0x228, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let o = 0x228usize;
+        let u32at =
+            |i: usize| u32::from_le_bytes(svc.mem[o + i * 4..o + i * 4 + 4].try_into().unwrap());
+        assert_eq!((u32at(0), u32at(1), u32at(2), u32at(3)), (8, 512, 100, 200));
+        // NtGetProcAddress: hit + miss.
+        svc.mem[0x300..0x300 + 12].copy_from_slice(b"ExitProcess\0");
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::GET_PROC_ADDRESS,
+                [0x400000, base + 0x300, base + 0x310, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(rd64(&svc, 0x310), 0x401000);
+        svc.mem[0x320..0x320 + 8].copy_from_slice(b"Missing\0");
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::GET_PROC_ADDRESS,
+                [0x400000, base + 0x320, base + 0x310, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::OBJECT_NAME_NOT_FOUND);
+        // NtDeleteFile success.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(number::DELETE_FILE, [base + 0x100, 0, 0, 0, 0, 0, 0, 0]),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+    }
+
+    #[test]
+    fn dispatch_wow64_out_params_write_u32_only() {
+        // Regression (GTA III cdvd init): the 32-bit CreateFileA thunk
+        // keeps the out HANDLE in a 4-byte stack local directly below
+        // the saved-EBP slot. The handler's 8-byte write zeroed that
+        // slot, so the thunk returned EBP=0 to its caller and the
+        // later operator delete(NULL) faulted at GTA3 0x527004. A
+        // wow64 request must write only the low u32 (sentinel intact).
+        let mut svc = FakeServices::new();
+        let base = svc.mem_base;
+        svc.mem[0x100..0x108].copy_from_slice(b"DATA.BIN");
+        svc.mem[0x204..0x208].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let mut r = req(
+            number::CREATE_FILE,
+            [base + 0x100, 3, 0x8000_0000, base + 0x200, 0, 0, 0, 0],
+        );
+        r.wow64 = true;
+        let st = dispatch(&SYSCALLS, &r, &mut svc);
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(svc.mem[0x200..0x204].try_into().unwrap()),
+            0x1004
+        );
+        assert_eq!(
+            u32::from_le_bytes(svc.mem[0x204..0x208].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "wow64 HANDLE write must not touch the following dword"
+        );
+        // QPF frequency local is likewise 4 bytes in the 32-bit thunk
+        // (counter at +0x300 is a caller LARGE_INTEGER; freq at +0x310).
+        let mut r = req(
+            number::QUERY_PERFORMANCE_COUNTER,
+            [base + 0x300, base + 0x310, 0, 0, 0, 0, 0, 0],
+        );
+        svc.mem[0x314..0x318].copy_from_slice(&0x0BAD_F00Du32.to_le_bytes());
+        r.wow64 = true;
+        let st = dispatch(&SYSCALLS, &r, &mut svc);
+        assert_eq!(st, NtStatus::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(svc.mem[0x300..0x308].try_into().unwrap()),
+            12340,
+            "counter stays a full u64 LARGE_INTEGER"
+        );
+        assert_eq!(
+            u32::from_le_bytes(svc.mem[0x310..0x314].try_into().unwrap()),
+            1000
+        );
+        assert_eq!(
+            u32::from_le_bytes(svc.mem[0x314..0x318].try_into().unwrap()),
+            0x0BAD_F00D,
+            "wow64 frequency write must not touch the following dword"
+        );
+    }
+
+    #[test]
+    fn dispatch_get_local_time_packs_systemtime() {
+        // 2026-12-15 was a Tuesday (dow=2).
+        assert_eq!(weekday_from_ymd(2026, 12, 15), 2);
+        assert_eq!(weekday_from_ymd(2024, 2, 29), 4); // leap day, Thursday
+        assert_eq!(weekday_from_ymd(2000, 1, 1), 6); // Saturday
+        let mut svc = FakeServices::new();
+        let out = svc.mem_base + 0x600;
+        let st = dispatch(
+            &SYSCALLS,
+            &req(number::GET_LOCAL_TIME, [out, 0, 0, 0, 0, 0, 0, 0]),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let o = 0x600usize;
+        let u16at =
+            |i: usize| u16::from_le_bytes(svc.mem[o + i * 2..o + i * 2 + 2].try_into().unwrap());
+        assert_eq!(
+            (
+                u16at(0),
+                u16at(1),
+                u16at(2),
+                u16at(3),
+                u16at(4),
+                u16at(5),
+                u16at(6),
+                u16at(7)
+            ),
+            (2026, 12, 2, 15, 12, 30, 45, 0)
+        );
+    }
+
+    #[test]
+    fn dispatch_window_services_roundtrip() {
+        let mut svc = FakeServices::new();
+        let base = svc.mem_base;
+        // Class name "Test" at +0x100 (atom 1 resolves to same).
+        svc.mem[0x100..0x104].copy_from_slice(b"Test");
+        svc.mem[0x120..0x125].copy_from_slice(b"Title");
+        // NtCreateWindow by name: (class, title, style, x, y, w, h, out*)
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::CREATE_WINDOW,
+                [
+                    base + 0x100,
+                    base + 0x120,
+                    0xC00000,
+                    10,
+                    20,
+                    400,
+                    300,
+                    base + 0x200,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let o = 0x200usize;
+        assert_eq!(
+            u64::from_le_bytes(svc.mem[o..o + 8].try_into().unwrap()),
+            0x2000
+        );
+        // NtCreateWindow by atom 1.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::CREATE_WINDOW,
+                [1, base + 0x120, 0, 0, 0, 0, 0, base + 0x208],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::CREATE_WINDOW,
+                [77, base + 0x120, 0, 0, 0, 0, 0, base + 0x208],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::OBJECT_NAME_NOT_FOUND);
+        // NtPeekMessage x86 pack (28B): hwnd,msg,w,l at 0,4,8,12.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(number::PEEK_MESSAGE, [0, 1, 0, base + 0x300, 0, 0, 0, 0]),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let o = 0x300usize;
+        let u32at =
+            |i: usize| u32::from_le_bytes(svc.mem[o + i * 4..o + i * 4 + 4].try_into().unwrap());
+        assert_eq!(
+            (u32at(0), u32at(1), u32at(2), u32at(3)),
+            (0x2000, 0x401, 7, 9)
+        );
+        // NtGetWindowLong writes prev-style value via out slot.
+        let st = dispatch(
+            &SYSCALLS,
+            &req(
+                number::GET_WINDOW_LONG,
+                [0x2000, (-16i32) as u32 as u64, base + 0x320, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        let o = 0x320usize;
+        assert_eq!(
+            i64::from_le_bytes(svc.mem[o..o + 8].try_into().unwrap()),
+            0x1234
+        );
+    }
+
+    #[test]
+    fn dispatch_unknown_and_unregistered() {
+        let mut svc = FakeServices::new();
+        assert_eq!(
+            dispatch(&SYSCALLS, &req(999, [0; 8]), &mut svc),
+            NtStatus::INVALID_SYSTEM_SERVICE
+        );
+        assert_eq!(
+            dispatch(&SYSCALLS, &req(63, [0; 8]), &mut svc),
+            NtStatus::INVALID_SYSTEM_SERVICE
+        );
+    }
+
+    #[test]
+    fn dispatch_close_and_terminate() {
+        let mut svc = FakeServices::new();
+        assert_eq!(
+            dispatch(
+                &SYSCALLS,
+                &req(number::CLOSE, [0x1234, 0, 0, 0, 0, 0, 0, 0]),
+                &mut svc
+            ),
+            NtStatus::SUCCESS
+        );
+        assert_eq!(svc.close_calls, Vec::from([0x1234u64]));
+        assert_eq!(
+            dispatch(
+                &SYSCALLS,
+                &req(number::TERMINATE_PROCESS, [u64::MAX, 7, 0, 0, 0, 0, 0, 0]),
+                &mut svc
+            ),
+            NtStatus::SUCCESS
+        );
+    }
+
+    #[test]
+    fn dispatch_write_file_copies_once_and_fills_iosb() {
+        let mut svc = FakeServices::new();
+        let buf = svc.mem_base + 0x100;
+        let iosb = svc.mem_base + 0x200;
+        svc.mem[0x100..0x105].copy_from_slice(b"hello");
+        let status = dispatch(
+            &SYSCALLS,
+            &req(number::WRITE_FILE, [9, 0, 0, 0, iosb, buf, 5, 0]),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        assert_eq!(svc.written, b"hello");
+        let off = svc.off(iosb);
+        let info = u64::from_le_bytes(svc.mem[off..off + 8].try_into().unwrap());
+        let st = i32::from_le_bytes(svc.mem[off + 8..off + 12].try_into().unwrap());
+        assert_eq!(info, 5);
+        assert_eq!(st, 0);
+        // Kernel buffer pointer must be rejected before any write.
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::WRITE_FILE,
+                [9, 0, 0, 0, iosb, 0xFFFF_8000_0000_0000, 4, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::ACCESS_VIOLATION);
+        assert_eq!(svc.written, b"hello"); // unchanged
+    }
+
+    #[test]
+    fn dispatch_alloc_vm_inout_pointers() {
+        let mut svc = FakeServices::new();
+        let base_ptr = svc.mem_base + 0x400;
+        let size_ptr = svc.mem_base + 0x408;
+        svc.mem[0x400..0x408].copy_from_slice(&0u64.to_le_bytes());
+        svc.mem[0x408..0x410].copy_from_slice(&0x2000u64.to_le_bytes());
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::ALLOCATE_VIRTUAL_MEMORY,
+                [u64::MAX, base_ptr, 0, size_ptr, 0x2000, 0x04, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        let base_out = u64::from_le_bytes(svc.mem[0x400..0x408].try_into().unwrap());
+        let size_out = u64::from_le_bytes(svc.mem[0x408..0x410].try_into().unwrap());
+        assert_eq!(base_out, 0x40_0000);
+        assert_eq!(size_out, 0x1000);
+        // Kernel pointer for base rejected at read.
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::ALLOCATE_VIRTUAL_MEMORY,
+                [
+                    u64::MAX,
+                    0xFFFF_8000_0000_0000,
+                    0,
+                    size_ptr,
+                    0x2000,
+                    0x04,
+                    0,
+                    0,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::ACCESS_VIOLATION);
+    }
+
+    fn put_unicode(svc: &mut FakeServices, str_off: u64, data_off: u64, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        svc.mem[(data_off as usize)..(data_off as usize) + units.len() * 2]
+            .copy_from_slice(bytemuck_units(&units));
+        let o = str_off as usize;
+        svc.mem[o..o + 2].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+        svc.mem[o + 2..o + 4].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+        svc.mem[o + 8..o + 16].copy_from_slice(&(svc.mem_base + data_off).to_le_bytes());
+    }
+
+    fn bytemuck_units(units: &[u16]) -> &[u8] {
+        // SAFETY (test helper): u16 slice byte view of equal length.
+        unsafe { core::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) }
+    }
+
+    #[test]
+    fn dispatch_open_query_set_key() {
+        let mut svc = FakeServices::new();
+        // Name "\Machine" at data 0x1000, UNICODE_STRING at 0x900.
+        put_unicode(&mut svc, 0x900, 0x1000, "\\Machine");
+        // ObjectAttributes at 0x800: length 48, object_name @+16.
+        svc.mem[0x800..0x804].copy_from_slice(&48u32.to_le_bytes());
+        svc.mem[0x810..0x818].copy_from_slice(&(svc.mem_base + 0x900).to_le_bytes());
+        let handle_out = svc.mem_base + 0xA00;
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::OPEN_KEY,
+                [handle_out, 0xC000_0000, svc.mem_base + 0x800, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        let handle = u64::from_le_bytes(svc.mem[0xA00..0xA08].try_into().unwrap());
+        assert_eq!(handle, 0xABC4);
+
+        // Open failure propagates (fake alloc_status repurposed as error).
+        svc.alloc_status = NtStatus::OBJECT_NAME_NOT_FOUND;
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::OPEN_KEY,
+                [handle_out, 0xC000_0000, svc.mem_base + 0x800, 0, 0, 0, 0, 0],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::OBJECT_NAME_NOT_FOUND);
+        svc.alloc_status = NtStatus::SUCCESS;
+
+        // Query with a too-small user buffer: BUFFER_TOO_SMALL +
+        // ResultLength written (4).
+        put_unicode(&mut svc, 0x910, 0x1100, "InstallPath");
+        let info_ptr = svc.mem_base + 0x1200;
+        let result_len_ptr = svc.mem_base + 0x1300;
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::QUERY_VALUE_KEY,
+                [
+                    handle,
+                    svc.mem_base + 0x910,
+                    1,
+                    info_ptr,
+                    2,
+                    result_len_ptr,
+                    0,
+                    0,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::BUFFER_TOO_SMALL);
+        let rl = u32::from_le_bytes(svc.mem[0x1300..0x1304].try_into().unwrap());
+        assert_eq!(rl, 4);
+        // With adequate buffer it succeeds.
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::QUERY_VALUE_KEY,
+                [
+                    handle,
+                    svc.mem_base + 0x910,
+                    1,
+                    info_ptr,
+                    64,
+                    result_len_ptr,
+                    0,
+                    0,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        assert_eq!(&svc.mem[0x1200..0x1204], &[9u8, 9, 9, 9]);
+
+        // SetValueKey copies data once into the service.
+        put_unicode(&mut svc, 0x920, 0x1400, "NewVal");
+        svc.mem[0x1500..0x1504].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::SET_VALUE_KEY,
+                [
+                    handle,
+                    svc.mem_base + 0x920,
+                    0,
+                    4,
+                    svc.mem_base + 0x1500,
+                    4,
+                    0,
+                    0,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        assert_eq!(svc.written, 0x1234_5678u32.to_le_bytes());
+
+        // NtReadFile: Length in/out pointer semantics.
+        let len_ptr = svc.mem_base + 0x1600;
+        svc.mem[0x1600..0x1604].copy_from_slice(&5u32.to_le_bytes());
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::READ_FILE,
+                [
+                    handle,
+                    0,
+                    0,
+                    0,
+                    svc.mem_base + 0x1700,
+                    svc.mem_base + 0x1800,
+                    0,
+                    len_ptr,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        assert_eq!(&svc.mem[0x1800..0x1805], b"abcab"); // fake refills each call
+        let remaining = u32::from_le_bytes(svc.mem[0x1600..0x1604].try_into().unwrap());
+        assert_eq!(remaining, 5); // Length out = bytes read (loop to want)
+
+        // EOF contract (M13.4 blocking console read): device
+        // timeout (SUCCESS/0) surfaces as SUCCESS with *Length=0
+        // and IOSB Information=0 — callers treat 0 bytes as EOF,
+        // never an error status or a partial-buffer corruption.
+        svc.read_eof = true;
+        svc.mem[0x1700..0x1710].copy_from_slice(&[0xFF; 16]); // poison IOSB
+        let status = dispatch(
+            &SYSCALLS,
+            &req(
+                number::READ_FILE,
+                [
+                    handle,
+                    0,
+                    0,
+                    0,
+                    svc.mem_base + 0x1700,
+                    svc.mem_base + 0x1800,
+                    0,
+                    len_ptr,
+                ],
+            ),
+            &mut svc,
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        let remaining = u32::from_le_bytes(svc.mem[0x1600..0x1604].try_into().unwrap());
+        assert_eq!(remaining, 0);
+        let info = u64::from_le_bytes(svc.mem[0x1700..0x1708].try_into().unwrap());
+        assert_eq!(info, 0); // IoStatusBlock.Information = 0
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "gdi32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Win32 gdi32 layer: clipped rectangle/text drawing over win32k framebuffer (M11)."
+
+[dependencies]
+kernelbase = { path = "../kernelbase" }
+ntabi.workspace = true
+win32k = { path = "../../win32k" }

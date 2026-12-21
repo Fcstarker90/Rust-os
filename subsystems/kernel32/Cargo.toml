@@ -1,0 +1,12 @@
+[package]
+name = "kernel32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Win32 kernel32 layer: console handles, CreateFileW/ReadFile/WriteFile/CloseHandle, ExitProcess (M10)."
+
+[dependencies]
+kernelbase = { path = "../kernelbase" }
+ntdll = { path = "../../ntdll" }
+ntabi.workspace = true

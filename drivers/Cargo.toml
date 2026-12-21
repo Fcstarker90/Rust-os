@@ -1,0 +1,12 @@
+[package]
+name = "drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "In-tree drivers: RAM-disk block device + IRP adapter, VirtIO-Blk stub (M8)."
+
+[dependencies]
+fs = { path = "../fs" }
+io = { path = "../io" }
+ntabi.workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "ntoskrnl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "NT-compatible kernel binary (Phase 0 scaffold: debugcon hello only)."
+
+[[bin]]
+name = "ntoskrnl"
+path = "src/main.rs"
+
+[dependencies]
+bootinfo.workspace = true
+hal = { path = "../hal" }
+mm = { path = "../mm" }
+ke = { path = "../ke" }
+ps = { path = "../ps" }
+ob = { path = "../ob" }
+se = { path = "../se" }
+ntabi.workspace = true
+nt = { path = "../nt" }
+ldr = { path = "../ldr" }
+io = { path = "../io" }
+fs = { path = "../fs" }
+drivers = { path = "../drivers" }
+cm = { path = "../cm" }
+win32k = { path = "../win32k" }
+ntgfx = { path = "../crates/ntgfx" }
+ntfont = { path = "../crates/ntfont" }
+ntui = { path = "../crates/ntui" }
+net = { path = "../net" }

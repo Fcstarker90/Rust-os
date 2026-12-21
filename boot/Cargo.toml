@@ -1,0 +1,15 @@
+[package]
+name = "uefi-bootloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "UEFI bootloader (Phase 0 scaffold: efi_main stub loop). See STATE.md stub S1."
+
+[[bin]]
+name = "uefi-bootloader"
+path = "src/main.rs"
+
+[dependencies]
+bootinfo.workspace = true
+hal = { path = "../hal" }

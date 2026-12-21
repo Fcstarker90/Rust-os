@@ -1,0 +1,11 @@
+﻿[package]
+name = "hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hardware Abstraction Layer: CPU tables, IRQL, interrupts, ACPI, APIC, PCIe, COM1 (M2)."
+
+[dependencies]
+ntabi.workspace = true
+mm = { path = "../mm" }

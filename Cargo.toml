@@ -1,0 +1,85 @@
+# NT-compatible OS in Rust — workspace root.
+# Reference trees (Win11Src-main/, Windows-11-main/, tiny os/) are NOT members.
+[workspace]
+resolver = "2"
+members = [
+    "crates/bootinfo",
+    "crates/ntabi",
+    "crates/ntgfx",
+    "crates/ntfont",
+    "crates/ntui",
+    "hal",
+    "mm",
+    "ke",
+    "ps",
+    "ob",
+    "nt",
+    "io",
+    "fs",
+    "cm",
+    "ldr",
+    "se",
+    "win32k",
+    "net",
+    "ntdll",
+    "drivers",
+    "subsystems/kernelbase",
+    "subsystems/kernel32",
+    "win32k",
+    "subsystems/user32",
+    "subsystems/gdi32",
+    "net",
+    "kernel",
+    "boot",
+]
+# Host-buildable crates only: bare `cargo build` / `cargo test` must work on
+# the dev host. The kernel and bootloader bins are target-only and are built
+# with explicit `--target` (see AGENTS.md).
+default-members = [
+    "crates/bootinfo",
+    "crates/ntabi",
+    "crates/ntgfx",
+    "crates/ntfont",
+    "crates/ntui",
+    "hal",
+    "mm",
+    "ke",
+    "ps",
+    "ob",
+    "nt",
+    "io",
+    "fs",
+    "cm",
+    "ldr",
+    "se",
+    "win32k",
+    "net",
+    "ntdll",
+    "drivers",
+    "subsystems/kernelbase",
+    "subsystems/kernel32",
+    "win32k",
+    "subsystems/user32",
+    "subsystems/gdi32",
+    "net",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+bootinfo = { path = "crates/bootinfo" }
+ntabi = { path = "crates/ntabi" }
+
+# Kernel profiles forbid unwinding. Host crate tests use the dev profile via
+# `cargo test`, which must keep libtest's unwind support, so panic=abort is
+# set on release here and, for the kernel binary, by the target JSON
+# ("panic-strategy": "abort"). Do not move abort into [profile.dev] without
+# re-verifying `cargo test`.
+[profile.release]
+panic = "abort"
+debug = true
+strip = "none"

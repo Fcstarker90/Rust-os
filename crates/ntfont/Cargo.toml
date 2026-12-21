@@ -1,0 +1,9 @@
+[package]
+name = "ntfont"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+description = "Stroke (vector-line) 6x8 font for NT OS UI/debug text (ntfont)."
+
+[dependencies]

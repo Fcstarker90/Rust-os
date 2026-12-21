@@ -1,0 +1,11 @@
+﻿[package]
+name = "ldr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PE32+ executable loader: parser, load plan, relocations, imports/exports, TLS (M7)."
+
+[dependencies]
+mm = { path = "../mm" }
+ntabi.workspace = true

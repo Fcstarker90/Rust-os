@@ -1,0 +1,12 @@
+﻿[package]
+name = "nt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native API: user-pointer probing/copying, SSDT dispatch, VM region service, syscall entry (M6)."
+
+[dependencies]
+hal = { path = "../hal" }
+ke = { path = "../ke" }
+ntabi.workspace = true

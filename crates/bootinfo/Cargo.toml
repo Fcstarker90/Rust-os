@@ -1,0 +1,10 @@
+[package]
+name = "bootinfo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bootloader-to-kernel handoff contract (BootInfo v1). See ABI_MAP.md section 3.1."
+
+[dependencies]
+ntabi.workspace = true

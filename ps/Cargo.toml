@@ -1,0 +1,11 @@
+﻿[package]
+name = "ps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Process/thread management: control blocks, TEB/PEB user views, kernel thread creation (M4)."
+
+[dependencies]
+ke = { path = "../ke" }
+ntabi.workspace = true

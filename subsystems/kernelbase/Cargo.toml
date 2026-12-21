@@ -1,0 +1,11 @@
+[package]
+name = "kernelbase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Win32 kernelbase layer: NTSTATUS->Win32 error mapping, last-error, VirtualAlloc/Free (M10)."
+
+[dependencies]
+ntdll = { path = "../../ntdll" }
+ntabi.workspace = true

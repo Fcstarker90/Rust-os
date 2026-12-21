@@ -1,0 +1,10 @@
+/target/
+# Reference trees are read-only inputs, never build artifacts of this repo.
+/Win11Src-main/
+/Windows-11-main/
+/tiny os/
+/rustyfiles-main/
+# Game data (copyrighted assets, staged into blk images at build time).
+/Grand-Theft-Auto-III/
+
+__pycache__/

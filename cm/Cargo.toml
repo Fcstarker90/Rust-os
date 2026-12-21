@@ -1,0 +1,11 @@
+﻿[package]
+name = "cm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Configuration Manager: regf hive parser, in-memory registry tree, synthetic hive builder (M9)."
+
+[dependencies]
+ntabi.workspace = true
+se = { path = "../se" }

@@ -1,0 +1,16 @@
+# No default build target: host crates must keep building/testing on the dev
+# host. Kernel and bootloader are always invoked with an explicit --target
+# (see aliases below and AGENTS.md). Paths in aliases are relative to the
+# workspace root; run cargo from the repo root.
+
+# Higher-half kernel link script, applied only to bare-metal x86_64 builds
+# (the custom x86_64-nt-os target has target_os = "none"; the UEFI target
+# and host builds are unaffected). The path is relative to the workspace
+# root, from where cargo must be invoked.
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))']
+rustflags = ["-C", "link-arg=-Tkernel/link.ld"]
+
+[alias]
+test-host = "test"
+build-kernel = "build -Z build-std=core -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl"
+build-bootloader = "build --target x86_64-unknown-uefi -p uefi-bootloader"

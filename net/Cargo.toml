@@ -1,0 +1,10 @@
+﻿[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Networking: Ethernet/ARP/IPv4/UDP/TCP stack over a link trait, AFD/Winsock-shaped socket layer (M12)."
+
+[dependencies]
+ntabi.workspace = true

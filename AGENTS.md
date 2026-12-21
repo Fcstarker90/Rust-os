@@ -1,0 +1,214 @@
+# AGENTS.md — Agent Operating Rules & Repo Guide
+
+Rust reimplementation of a Windows NT-compatible OS. Original C/C++ sources in
+this workspace (`Win11Src-main/`, `Windows-11-main/`, `tiny os/`) and the UI
+design reference (`rustyfiles-main/`) are **read-only architectural/ABI/design
+references only** — never build, patch, or delete them, and never copy code
+line-by-line. Extract semantics, layouts, state machines, IRQL/locking rules,
+and visual design tokens, then implement idiomatic safe Rust.
+
+> Provenance caution: `Win11Src-main/README.md` states that tree is a mix of
+> resource-extracted files, XP/Server-2003 sources, and leaked NT 10.0 SDK
+> parts. Treat it as a reference to cross-check, not ground truth. Record the
+> exact reference file path for every ABI type in `ABI_MAP.md`.
+
+## Read First, Every Session
+
+1. `STATE.md` — phase, completed work, active stubs, next task.
+2. `ABI_MAP.md` — syscall SSDT indices, `NTSTATUS` codes, `#[repr(C)]` layouts.
+   **Check before defining any ABI type** to avoid duplicate/conflicting layouts.
+3. This file.
+
+Update all three at the end of every finished module (checklist at bottom).
+A module is not complete until the tracking files are updated.
+
+## Autonomous Execution (standing directive)
+
+Do not stop to ask which reference directory or milestone is next. Work the
+loop in `ROADMAP.md`: pick the first milestone not `BUILT_UNBOOTED`/`VERIFIED`
+→ audit reference → implement → build + host-test + layout-assert → update
+`ABI_MAP.md`/`STATE.md`/`ROADMAP.md` (+ this file if commands/layout changed)
+→ next milestone.
+
+Reference discovery order (all trees read-only, never modify):
+
+1. `Win11Src-main/NT/public` (SDK/DDK headers), `Win11Src-main/NT/mincore`,
+   and — found by the Phase-0 scan — `Win11Src-main/NT/minkernel`
+   (`boot/`, `ntos/init`, `uart/`) for kernel/boot/serial material.
+   `Win11Src-main` is a mixed XP/NT10 tree: where XP-era definitions conflict
+   with x86_64 NT 10.0/Win64 ABI, **x86_64 wins** and the discrepancy is
+   documented in `ABI_MAP.md`.
+2. `tiny os/sources` — note: on disk this is a component-store dump with no
+   `.c`/`.h` sources (binaries/manifests only); treat accordingly.
+3. `Windows-11-main/` (MS-DOS-era + extracts; limited modern NT value).
+4. Auto-fallback: ripgrep/glob all three trees; log the exact file used in
+   `ABI_MAP.md`. Tree-wide searches may time out — narrow by subdirectory.
+
+Missing QEMU is **non-blocking**: verify by target builds (documented flags;
+`compiler-builtins-mem` for the kernel target only, never the UEFI target),
+compile-time layout assertions, and host `cargo test`. Mark such milestones
+`BUILT_UNBOOTED` in `STATE.md`/`ROADMAP.md` with the exact QEMU command
+recorded for later. Pause only for: a toolchain/environment fix that needs
+the user, an ABI conflict unresolvable by standard x86_64 NT 10.0 rules, or a
+natural turn checkpoint (leave all trackers fully current for `"continue"`).
+
+## Repo Layout
+
+Reference (read-only, do not modify): `Win11Src-main/`, `Windows-11-main/`,
+`tiny os/`, `rustyfiles-main/` (canonical 1:1 UI/UX visual design reference).
+
+Ours (Cargo workspace at root):
+
+| Path | Crate(s) | Role |
+|---|---|---|
+| `boot/` | `uefi-bootloader` | UEFI app: memory map, RSDP, GOP, `BootInfo` handoff (Phase 1) |
+| `crates/bootinfo/` | `bootinfo` | Shared bootloader↔kernel `#[repr(C)] BootInfo` contract |
+| `crates/ntabi/` | `ntabi` | `NTSTATUS`, `UNICODE_STRING`, `LARGE_INTEGER`, `KernelResult` |
+| `crates/ntgfx/` | `ntgfx` | Pure `#![no_std]` 2D pixel helpers (alpha blend, rounded/blur/shadow primitives) |
+| `crates/ntfont/` | `ntfont` | Pre-baked Windows 11 Segoe UI (`segoeui.ttf`/`seguisb.ttf`) + Consolas AA glyph atlases (`gen_atlas.py`, 13 `.bin` atlases, zero-alloc `BlendSink`) |
+| `crates/ntui/` | `ntui` | Pure widget primitives (Button/Toggle/Progress/Tabs/ScrollBar/TextInput) |
+| `kernel/` | `ntoskrnl` | Kernel binary (`#![no_std]`, `#![no_main]`, panic → BugCheck, persistent RustyFiles desktop shell) |
+| `hal/` | `hal` | GDT/IDT/MSRs/APIC/IOAPIC/ACPI/PCIe/UART, IRQL abstraction |
+| `mm/` | `mm` | PFN allocator, VMM/VADs, pools (`ExAllocatePool*` equivalents) |
+| `ke/` | `ke` | Scheduler, context switch, DPC/APC, sync primitives |
+| `ps/` | `ps` | `EPROCESS`/`ETHREAD`/`KTHREAD`/TEB/PEB equivalents |
+| `ob/` | `ob` | Object headers, types, handle tables, `\Device` namespace |
+| `nt/` | `nt` | Syscall dispatcher, SSDT, `ProbeForRead/Write` equivalents |
+| `ntdll/` | `ntdll` | User-mode `Nt*`/`Zw*` syscall stubs (SSDT 0–8) |
+| `io/` | `io` | IRP lifecycle, driver/device objects, I/O stacks |
+| `drivers/` | `drivers` | PS/2 kbd/mouse, RAM-disk, VirtIO-Blk, VirtIO-Net, NVMe probe |
+| `fs/` | `fs` | VFS/IFS; MBR/GPT + FAT32 read/write |
+| `cm/` | `cm` | Registry hives (binary parse + in-memory tree) |
+| `ldr/` | `ldr` | PE32/PE32+ loader: sections, reloc, IAT/EAT, TLS, synthetic system DLLs |
+| `se/` | `se` | SIDs, tokens, ACLs, access checks |
+| `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, and **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`) |
+| `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` | Win32 API subsystem crates over `ntdll`/`win32k` |
+| `net/` | `net` | Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP stack behind AFD/Winsock |
+| `targets/` | — | Custom target JSON (`x86_64-nt-os.json`) |
+| `tools/` | — | `make_esp.py`, `make_blk.py`, `boot_test.py`, `gdb_trace.py`, `net_peer.py` |
+
+## Toolchain & Build Commands
+
+Rust **Nightly** is pinned in `rust-toolchain.toml` (components: `rust-src`).
+All commands run from repo root.
+
+```powershell
+# NOTE: On Windows hosts with MinGW64 (no MSVC link.exe), use `+nightly-x86_64-pc-windows-gnu`
+# (installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`). Replace with `+nightly` on MSVC hosts.
+
+# Host-testable pure crates (all 527 tests)
+cargo +nightly-x86_64-pc-windows-gnu test
+
+# Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)
+# (-Zjson-target-spec: current nightly gates .json targets behind it;
+#  compiler-builtins-mem: provides memcpy/memset/memcmp that core references)
+cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl
+
+# UEFI bootloader (prebuilt core for this target; do NOT add -Zbuild-std here —
+#   rebuilding core with compiler-builtins-mem pulls libm f128 refs that fail to link)
+rustup target add x86_64-unknown-uefi   # once per toolchain
+cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader
+
+# Rebuild offline font/icon atlases (only when changing fonts or icons; requires Python Pillow)
+py -3 crates\ntfont\gen_atlas.py
+py -3 win32k\gen_icons.py
+
+# Render 4 pixel-exact 1280x800 GopSink visual QA snapshots (List, Grid+Details, Settings+Toast, Desktop Shell)
+$env:RF_RENDER_DIR = "target\rf_snapshots"
+cargo +nightly-x86_64-pc-windows-gnu test -p win32k rf_visual_snapshots -- --nocapture
+
+# Format / lint (host crates always; do not format reference trees)
+cargo +nightly-x86_64-pc-windows-gnu fmt --all
+cargo +nightly-x86_64-pc-windows-gnu clippy -p bootinfo -p ntabi
+```
+
+Notes:
+
+- No default target in `.cargo/config.toml` — host crates must keep building
+  on the host. Kernel/bootloader always take an explicit `--target`.
+- `rust-toolchain.toml` auto-installs nightly + `rust-src` on first cargo use.
+  On MinGW64 hosts without MSVC `link.exe`, use `nightly-x86_64-pc-windows-gnu`
+  (`rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src rustfmt --target x86_64-unknown-uefi`).
+- **Boot test**: QEMU 11.1.0 + bundled OVMF (`share\edk2-x86_64-code.fd` →
+  `target/OVMF_CODE.fd`, single read-only pflash). Canonical flow:
+  `py -3 tools\make_esp.py target\esp.img target\x86_64-unknown-uefi\debug\uefi-bootloader.efi target\x86_64-nt-os\debug\ntoskrnl`,
+  then headless `py -3 tools\boot_test.py --seconds 40` (serial TCP →
+  `target/boot-serial.log`, `-d int,cpu_reset` → `target/qemu-debug.log`) or
+  interactive GUI with `-display sdl`; `tools/gdb_trace.py` for GDB-stub
+  triage. Exact QEMU argv frozen in `STATE.md` Verification Log. Never claim
+  a boot you did not run.
+
+## RustyFiles 1:1 GUI Design System (Hard UI Rules)
+
+All desktop shell, Explorer, Settings, and app visuals **MUST** use the
+RustyFiles 1:1 Obsidian Glass design system (`win32k/src/rf_*.rs` + `ntfont`).
+**Never** regress to legacy opaque rectangles, blue bloom wallpaper, harsh blue
+selection fills, 5×7 bitmap text, or raw binary 16×16 dot-array icons:
+
+- **Palette & glass (`win32k/src/rf_theme.rs`, `rf_gfx.rs`)**: Neutral obsidian
+  dark glass (`window_tint = #0C0C0D`, `content_tint = #080809`, `popup_tint = #101012`,
+  `dock_tint = #141416`, zero purple/blue cast), Lavender accent (`#B88CFF`) +
+  Ferry orange (`#FF6B1A`). Every window/popup/dock paints via direct
+  read-modify-write alpha blending (`fill_glass_surface`, `fill_rounded_rect_blend`,
+  `stroke_rounded_rect_specular`, `fill_glass_pill_lens`, `drop_shadow_blend`)
+  over the 3-pass Gaussian-blurred `Obsidian Silk` wallpaper — **never** cover
+  glass with opaque `fill_rect` panels.
+- **Typography (`crates/ntfont`)**: Use Segoe UI Regular (`12/13/14/16/20/24`)
+  and true Semibold (`seguisb.ttf`, `12/13/14/16/20`, never bold `segoeuib.ttf`)
+  via `rf_gfx::draw_text_aa_clipped` / `draw_text_vcenter` / `draw_text_ellipsis`
+  and `draw_middot` for `·` separators (never ASCII `-`).
+- **Icons (`win32k/gen_icons.py`, `rf_icons.rs`)**: Add new icons to the
+  8×-supersampled Python generator (`rf_mono16.bin`, `rf_color20.bin`,
+  `rf_apps32.bin`) — never hand-code crude pixel arrays in Rust.
+- **Visual verification gate**: After any UI change, run
+  `RF_RENDER_DIR=... cargo +nightly-x86_64-pc-windows-gnu test -p win32k rf_visual_snapshots`,
+  convert the 4 `1280×800` PPMs to PNG, and **visually inspect them** against
+  `rustyfiles-main/` design tokens before finishing. Keep legacy `win32k::{theme,
+  wallpaper,explorer,settings}` APIs intact so legacy unit tests stay green.
+
+## Rust Safety & IRQL Rules (Hard Rules)
+
+- `#![no_std]`, `#![no_main]` (bins), `panic = "abort"` for kernel profiles.
+  Kernel panics route to a structured BugCheck (`KeBugCheckEx` equivalent):
+  registers + stack + stop code to serial and framebuffer. No unwinding.
+- `unsafe` only at: MMIO/port I/O, `asm!`, page-table manipulation, context
+  switch, FFI/ABI boundaries, allocator internals. **Every** `unsafe` block/
+  fn carries a `// SAFETY:` comment proving memory safety, aliasing,
+  alignment, and IRQL constraints.
+- IRQL levels: `PASSIVE_LEVEL(0) < APC_LEVEL(1) < DISPATCH_LEVEL(2) < DIRQL < HIGH_LEVEL(31)`.
+  Never allocate paged pool or take a sleeping lock at ≥ `DISPATCH_LEVEL`.
+  Zero hidden allocations in IRQ/DPC paths.
+- User pointers: never dereference directly. Go through `nt` probe/copy
+  helpers (no TOCTOU — probe once, copy to kernel buffer, operate on the copy).
+- ABI types shared with user mode, hardware, or PE images:
+  `#[repr(C)]` (or `packed` only where the C layout is truly packed), exact
+  sizes/alignment, `extern "win64"`/`extern "system"` at FFI boundaries, and
+  compile-time asserts (`size_of`, `align_of`, `offset_of!`). Register each
+  type in `ABI_MAP.md` with size/offsets + reference `.h`/`.c` path.
+- Idiomatic translation: `goto cleanup` → `Result<T, NtStatus>` + RAII;
+  ptr+len → slices at internal boundaries; manual refcount → handle wrappers;
+  macros → `const fn`/`bitflags!`/generics.
+- Unimplemented dependency → return `STATUS_NOT_IMPLEMENTED`, serial-log the
+  call, add a row to `STATE.md` Active Stubs. **Never fake success** for
+  security or memory checks.
+
+## Reference Translation Protocol
+
+1. Read `STATE.md` + `ABI_MAP.md`; confirm target subsystem + reference files.
+2. Audit reference first: structs, constants, flags, IRQL, lock order, errors.
+3. Define crate layout, safe public API, `#[repr(C)]` types, `Result` types.
+4. Implement completely — no `// ...`, no `todo!()` in core logic except a
+   tracked cross-subsystem stub (logged in `STATE.md`, serial-logged).
+5. Verify: exact build command, QEMU command if bootable, tests/assertions.
+6. Update tracking files (below) before calling the module done.
+
+## End-of-Module Checklist (Mandatory)
+
+- [ ] `ABI_MAP.md`: append new syscalls (SSDT index/signature/crate),
+      `NTSTATUS` codes (value/meaning), `#[repr(C)]` types (Rust def,
+      size, align, offsets, C reference file).
+- [ ] `STATE.md`: milestone/crate status, verification evidence (commands +
+      actual results), active stubs (`STATUS_NOT_IMPLEMENTED` + path + blocker),
+      next task.
+- [ ] `AGENTS.md`: only if layout, target flags, toolchain, or commands changed.
+- [ ] `cargo test` (host crates) and the target build command actually run.

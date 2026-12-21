@@ -1,0 +1,13 @@
+[package]
+name = "ntui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Win11-fluent-lite widget library over ntgfx/ntfont: buttons, toggles, progress bars, tabs, scrollbars, text input."
+
+# Explicit version/edition (not workspace inheritance) so this crate can be
+# built/tested standalone via --manifest-path before the root workspace
+# lists it as a member; identical values to workspace.package either way.
+[dependencies]
+ntgfx = { path = "../ntgfx" }
+ntfont = { path = "../ntfont" }

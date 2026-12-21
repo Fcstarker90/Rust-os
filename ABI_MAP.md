@@ -1,0 +1,476 @@
+# ABI_MAP.md — Canonical Binary & Syscall Contract
+
+Single source of truth for every binary-compatible surface. **Check here
+before defining any ABI type.** Append immediately when a module finishes;
+never silently change a frozen layout — bump the version/magic instead.
+
+Conventions:
+
+- All multi-byte structs are little-endian x86_64 layout (`#[repr(C)]`,
+  natural alignment, tail padding to `align_of`).
+- `NTSTATUS` is a `#[repr(transparent)]` newtype over `u32`; severity is
+  bits 31–30 (`00` success, `01` informational, `10` warning, `11` error).
+  `NT_SUCCESS(x)` ≡ `x < 0x8000_0000`.
+- Every struct below lists: Rust definition location, `size_of`, `align_of`,
+  key field offsets, and the C reference header/file it was taken from.
+  `— (to be pinned)` means the reference audit for that type has not run yet;
+  do not treat the layout as externally verified until it is pinned.
+
+---
+
+## 1. Syscalls (SSDT)
+
+Indices below are **frozen** (M6). Convention: `rax`=number, args 1–4 in
+`r10,rdx,r8,r9`, args 5–8 on user stack at `[rsp+32..]`, status in `rax`,
+return via `sysretq` (RCX=user RIP, R11=user RFLAGS restored by stub).
+User pointers are probed then copied **once** (see `nt/src/probe.rs`).
+
+| SSDT # | Name | Signature (simplified Rust) | Crate |
+|---|---|---|---|
+| 0 | `NtAllocateVirtualMemory` | `(ProcessHandle: u64, BaseAddress: *mut u64, ZeroBits: u64, RegionSize: *mut u64, AllocationType: u32, Protect: u32) -> NtStatus` — MEM_RESERVE implemented; MEM_COMMIT → `STATUS_NOT_IMPLEMENTED` (S9) | `nt/` handler, `ntdll/` stub |
+| 1 | `NtWriteFile` | `(FileHandle: u64, Event: u64, ApcRoutine: u64, ApcContext: u64, IoStatusBlock: *mut IoStatusBlock, Buffer: *const u8, Length: u32, ByteOffset: u64) -> NtStatus` — synchronous subset (async slots unused v1, S9d) | `nt/`, `ntdll/` |
+| 2 | `NtClose` | `(Handle: u64) -> NtStatus` | `nt/`, `ntdll/` (+`ZwClose`) |
+| 3 | `NtFreeVirtualMemory` | `(ProcessHandle: u64, BaseAddress: *mut u64, RegionSize: *mut u64, FreeType: u32) -> NtStatus` — MEM_RELEASE implemented; MEM_DECOMMIT → `STATUS_NOT_IMPLEMENTED` | `nt/`, `ntdll/` |
+| 4 | `NtTerminateProcess` | `(ProcessHandle: u64, ExitStatus: i32) -> NtStatus` — current-process only (`(HANDLE)-1`), records termination (S9e) | `nt/`, `ntdll/` |
+| 5 | `NtOpenKey` | `(KeyHandle: *mut u64, DesiredAccess: u32, ObjectAttributes: *const ObjectAttributes) -> NtStatus` — DACL-evaluated (M9); granted mask stored on handle | `nt/`, kernel CM service |
+| 6 | `NtQueryValueKey` | `(KeyHandle: u64, KeyName: *const UNICODE_STRING, Class: u32, Info: *mut u8, Length: u32, ResultLength: *mut u32) -> NtStatus` — classes 0=Basic,1=Partial,2=Full; too-small buffer → `STATUS_BUFFER_TOO_SMALL` + ResultLength written | `nt/`, kernel CM service |
+| 7 | `NtSetValueKey` | `(KeyHandle: u64, ValueName: *const UNICODE_STRING, TitleIndex: u32, Type: u32, Data: *const u8, DataSize: u32) -> NtStatus` — requires GENERIC_WRITE grant on handle; in-memory tree only (S12) | `nt/`, kernel CM service |
+| 8 | `NtReadFile` | `(FileHandle: u64, Event: u64, ApcRoutine: u64, ApcContext: u64, IoStatusBlock: *mut IoStatusBlock, Buffer: *mut u8, ByteOffset: *const u64, Length: *mut u32) -> NtStatus` — Length is in/out (capacity in, bytes read out); non-blocking v1 semantics | `nt/`, `ntdll/` |
+| 9 | `NtQueryTickCount` | `(OutMs: *mut u64) -> NtStatus` — internal (2026-12-15): monotonic ms tick count; if `OutMs` non-null, full u64 written (one probed write); low 32 bits also returned in status register (wrapping GetTickCount semantics). Kernel: LAPIC tick × 10 ms. Backs synthetic kernel32 `GetTickCount` | `nt/`, `ntdll/` (+`ZwQueryTickCount`) |
+| 10 | `NtCreateFile` | `(Path: *const u8 ANSI cstr, Disposition: u32, DesiredAccess: u32, OutHandle: *mut u64) -> NtStatus` — internal: root FAT32 8.3 file (dispositions 1=new-only, 2=create-always, 3=open-existing, 4=open-always, 5=truncate-existing; GENERIC_WRITE bit gates create/truncate). Handle = OB File object in process table | `nt/`, kernel services |
+| 11 | `NtGetFileSize` | `(Handle: u64, _, OutSize: *mut u64) -> NtStatus` — internal: out pointer rides arg2 (WoW64 EDX slot) | `nt/`, kernel services |
+| 12 | `NtSetFilePointer` | `(Handle: u64, DistLow: u32, DistHigh: i32, Method: u32, OutPos: *mut u64) -> NtStatus` — internal: dist = (i64)distHigh<<32 \| distLow; methods 0=SET 1=CURRENT 2=END; negative result → INVALID_PARAMETER | `nt/`, kernel services |
+| 13 | `NtGetProcAddress` | `(ModuleBase: u64, Name: *const u8 cstr, OutAddr: *mut u64) -> NtStatus` — internal: walks the mapped module's PE export dir in-process (header walk + `find_export`) | `nt/`, kernel services |
+| 14 | `NtQueryPerformanceCounter` | `(Counter: *mut u64, Frequency: *mut u64) -> NtStatus` — internal: counter = tick ms, frequency = 1000 (units are ms, honest pair) | `nt/`, kernel services |
+| 15 | `NtDeleteFile` | `(Path: *const u8 ANSI cstr) -> NtStatus` — internal: root FAT32 delete | `nt/`, kernel services |
+| 16 | `NtGetDiskFreeSpace` | `(Out16: *mut u8) -> NtStatus` — internal: writes 16B pack (sectors/cluster, bytes/sector, free clusters, total clusters) | `nt/`, kernel services |
+| 17 | `NtGetLocalTime` | `(Out: *mut u8[16]) -> NtStatus` — internal: SYSTEMTIME 8×u16 LE (year, month, dow=Sakamoto, day, hour, minute, second, ms=0 from CMOS 1s source) | `nt/`, kernel services |
+| 18 | `NtCreateWindow` | `(ClassNameOrAtom: u64, Title: *const u8 cstr, Style: u32, X: i32, Y: i32, W: u32, H: u32, OutHwnd: *mut u64) -> NtStatus` — internal (USER32 milestone): creates a top-level win32k window (parent unsupported v1); class name string probed+copied to kernel-owned storage; **out writes 8 bytes** (u64) regardless of caller bitness. Backs synthetic user32 `CreateWindowExA` (stub resolves atom/name → classptr + wndproc map first) | `nt/`, kernel services |
+| 19 | `NtDestroyWindow` | `(Hwnd: u64) -> NtStatus` — internal: removes window from WindowManager; missing hwnd → OBJECT_NAME_NOT_FOUND-class error | `nt/`, kernel services |
+| 20 | `NtShowWindow` | `(Hwnd: u64, Show: u32(bool), OutPrevVisible: *mut u64) -> NtStatus` — internal: returns previous visibility via out-ptr; **out writes 8 bytes** | `nt/`, kernel services |
+| 21 | `NtSetWindowPos` | `(Hwnd: u64, X: i32, Y: i32, W: u32, H: u32) -> NtStatus` — internal: move/resize (SWP_NOSIZE/NOMOVE flag handling lives in the user32 stub — kernel always receives concrete rect) | `nt/`, kernel services |
+| 22 | `NtGetWindowRect` | `(Hwnd: u64, OutRect: *mut u8[16]) -> NtStatus` — internal: writes 16B pack {left, top, right, bottom} i32 LE | `nt/`, kernel services |
+| 23 | `NtPostMessage` | `(Hwnd: u64, Msg: u32, WParam: u64, LParam: u64) -> NtStatus` — internal: validates hwnd exists (0 = thread message, always accepted), appends to global 128-slot FIFO queue (INSUFFICIENT_RESOURCES when full). Kernel may also post WM_CREATE/WM_SHOWWINDOW on window create | `nt/`, kernel services |
+| 24 | `NtPeekMessage` | `(FilterHwnd: u64, Remove: u32(bool), Is64: u32, OutMsg: *mut u8) -> NtStatus` — internal: scans FIFO for first message matching filter (0 = any); packs MSG in caller layout (64-bit 48B / 32-bit 28B, time/pt zero — see §3.17 synthetic-user32 contract); empty/no-match → OBJECT_NAME_NOT_FOUND (internal no-message signal; GetMessageA polls) | `nt/`, kernel services |
+| 25 | `NtTranslateMessage` | `(Hwnd: u64, Message: u32, WParam: u64) -> NtStatus` — internal: WM_KEYDOWN (0x0100) → posts WM_CHAR (0x0102) with minimal VK→char map (A–Z→a–z, digits, space, 0x08, 0x0D); always SUCCESS | `nt/`, kernel services |
+| 26 | `NtUpdateWindow` | `(Hwnd: u64) -> NtStatus` — internal: marks window damaged (pending-damage drain repaints next desktop compose) | `nt/`, kernel services |
+| 27 | `NtSetCursorPos` | `(X: i32, Y: i32) -> NtStatus` — internal: clamps to framebuffer, moves compositor cursor | `nt/`, kernel services |
+| 28 | `NtGetWindowLong` | `(Hwnd: u64, Index: i32, Out: *mut u64) -> NtStatus` — internal: −16 style, −20 exstyle, −21 userdata, −4 (WNDPROC) → 0 (proc lives in user32 stub tables), other → style; **out writes 8 bytes** (i64) | `nt/`, kernel services |
+| 29 | `NtSetWindowLong` | `(Hwnd: u64, Index: i32, Value: i64, OutPrev: *mut u64) -> NtStatus` — internal: style/long storage in kernel window record; WNDPROC (−4) → NOT_SUPPORTED (stub-side wndproc map is authoritative); **out writes 8 bytes** | `nt/`, kernel services |
+| 30 | `NtCreateCompatThread` | `(Start: u64, Parameter: u64, Flags: u32, *OutHandle: *mut u32, *OutTid: *mut u32) -> NtStatus` — internal: creates a cooperative compat-mode thread (flags bit 0x4 = CREATE_SUSPENDED); handle = 0x3000+idx*16, tid = 1000+idx. Thread runs via the compat trampoline stub (SSDT 34 exit) | `nt/`, kernel services |
+| 31 | `NtWaitCompatObject` | `(Handle: u64, TimeoutMs: u32) -> u32 raw wait result` — internal: thread handles join cooperatively (switch until done/suspended/timeout-cap); semaphore handles 0x2000+idx*16 decrement on signal; event handles 0x2400+idx*16 (auto/manual reset). Returns WAIT_OBJECT_0(0)/WAIT_TIMEOUT(0x102)/WAIT_FAILED(0xFFFFFFFF) as status-register value | `nt/`, kernel services |
+| 32 | `NtCreateCompatSemaphore` | `(Initial: u32, Maximum: u32, *OutHandle) -> NtStatus` — internal: kernel semaphore table (16 slots) | `nt/`, kernel services |
+| 33 | `NtReleaseCompatSemaphore` | `(Handle: u64, Count: u32, *PrevCount) -> BOOL` — internal: saturating add capped at maximum; returns previous count via out-ptr | `nt/`, kernel services |
+| 34 | `NtExitCompatThread` | `(ExitCode: u32) -> !` — internal: marks slot done, switches to waiter (or slot 0, or kernel main for slot 0). Never returns | `nt/`, kernel services |
+| 35 | `NtSetCurrentDirectory` | `(Path: *const u8 ANSI) -> NtStatus` — internal: normalizes via display_path (cwd-relative, `.`/`..`, drive stripped), requires existing directory; root forms clear cwd | `nt/`, kernel services |
+| 36 | `NtGetCurrentDirectory` | `(OutBuf: *mut u8, Size: u32) -> required_len_with_nul` — internal: formats `C:\` + display cwd with backslashes; copies only if capacity suffices; returns needed length as status value (WinAPI semantics) | `nt/`, kernel services |
+| 37 | `NtCompatYield` | `() -> NtStatus` — internal: cooperative yield to next runnable compat thread | `nt/`, kernel services |
+| 38 | `NtResumeCompatThread` | `(Handle: u64) -> previous suspend count or -1` — internal: unsuspends; if resumed from suspended, immediately switches to it (waiter = caller) | `nt/`, kernel services |
+
+Template for new rows:
+
+| # | `NtCreateFile` | `fn NtCreateFile(FileHandle: *mut Handle, DesiredAccess: u32, ObjectAttributes: *const ObjectAttributes, IoStatusBlock: *mut IoStatusBlock, AllocationSize: *const LargeInteger, FileAttributes: u32, ShareAccess: u32, CreateDisposition: u32, CreateOptions: u32, EaBuffer: *const u8, EaLength: u32) -> NtStatus` | `extern "win64"` | `nt/` (+ `ntdll/` stub) |
+
+## 2. NTSTATUS Codes
+
+Implemented in `crates/ntabi` (`NtStatus` consts). Values are the canonical
+`winnt.h` values; each locks in with a host unit test.
+
+| Symbol | Value | Meaning |
+|---|---|---|
+| `STATUS_SUCCESS` | `0x00000000` | Operation completed successfully |
+| `STATUS_INVALID_PARAMETER` | `0xC000000D` | A parameter is invalid (value corrected 2026-12-13 vs LiberNT/ReactOS `sdk/include/psdk/ntstatus.h:343`; was 0xC0000000) |
+| `STATUS_UNSUCCESSFUL` | `0xC0000001` | Generic failure |
+| `STATUS_NOT_IMPLEMENTED` | `0xC0000002` | Feature not implemented (stub return) |
+| `STATUS_ACCESS_VIOLATION` | `0xC0000005` | Invalid memory access (bad user pointer) |
+| `STATUS_INVALID_HANDLE` | `0xC0000008` | Invalid handle |
+| `STATUS_NO_MEMORY` | `0xC0000017` | Insufficient memory |
+| `STATUS_BUFFER_TOO_SMALL` | `0xC0000023` | Caller buffer too small |
+| `STATUS_OBJECT_NAME_NOT_FOUND` | `0xC0000034` | Object name not found in namespace |
+| `STATUS_OBJECT_NAME_COLLISION` | `0xC0000035` | Object name already exists in directory (M5) |
+| `STATUS_OBJECT_PATH_NOT_FOUND` | `0xC000003A` | Parent directory of object path does not exist (M5) |
+| `STATUS_INSUFFICIENT_RESOURCES` | `0xC000009A` | Insufficient system resources |
+| `STATUS_ACCESS_DENIED` | `0xC0000022` | Access denied by security check (M9) |
+| `STATUS_CONFLICTING_ADDRESSES` | `0xC0000018` | Virtual address range conflicts with existing mapping (M3 mapper/VAD) |
+| `STATUS_INVALID_SYSTEM_SERVICE` | `0xC000001C` | Unknown/empty SSDT entry (M6 dispatcher; value corrected 2026-12-13 vs `ntstatus.h:358`, was 0xC000001D) |
+| `STATUS_INVALID_IMAGE_FORMAT` | `0xC000007B` | Malformed/unsupported PE image or section (M7 loader; incl. RWX sections) |
+| `STATUS_END_OF_FILE` | `0xC0000011` | Read/write offset at or beyond end of device/file (M8) |
+| `STATUS_CANCELLED` | `0xC0000120` | IRP cancelled before completion (M8) |
+| `STATUS_REGISTRY_CORRUPT` | `0xC000014C` | Hive is structurally corrupt (M9 parser: any bounds/checksum/cycle violation) |
+| `STATUS_NOT_SUPPORTED` | `0xC00000BB` | Request not supported |
+| `STATUS_NO_SUCH_FILE` | `0xC000000F` | File does not exist (LiberNT cross-check) |
+| `STATUS_INVALID_DEVICE_REQUEST` | `0xC0000010` | Invalid device request (LiberNT cross-check) |
+| `STATUS_BUFFER_OVERFLOW` | `0x80000005` | Buffer overflow (warning severity; LiberNT cross-check) |
+| `STATUS_DEVICE_NOT_READY` | `0xC00000A3` | Device not ready (LiberNT cross-check) |
+| `STATUS_MEDIA_WRITE_PROTECTED` | `0xC00000A2` | Media write-protected (LiberNT cross-check) |
+| `STATUS_FILE_IS_A_DIRECTORY` | `0xC00000BA` | File is a directory (LiberNT cross-check) |
+| `STATUS_DIRECTORY_NOT_EMPTY` | `0xC0000101` | Directory not empty (LiberNT cross-check) |
+| `STATUS_NOT_A_DIRECTORY` | `0xC0000103` | Not a directory (LiberNT cross-check) |
+| `STATUS_OBJECT_PATH_SYNTAX_BAD` | `0xC000003B` | Object path syntax bad (LiberNT cross-check) |
+
+Reference: canonical `ntstatus.h` values. Audit note (2026-12-12): no
+`ntstatus.h` exists under `Win11Src-main/NT/public/sdk/inc` (verified by
+scan/glob; tree-wide search timed out on the full NT tree) — values above
+are the standard SDK constants, to be re-pinned when DDK headers surface
+in a later milestone audit. `winnt.h` itself is present at
+`Win11Src-main/NT/public/sdk/inc/winnt.h`.
+
+## 3. `#[repr(C)]` Structs & Enums
+
+### 3.1 `BootInfo` — bootloader → kernel handoff (`crates/bootinfo`)
+
+Kernel/bootloader private contract (not a Microsoft ABI); versioned by
+`magic` + `version` + `info_size` so it can evolve.
+
+**M1 handoff convention (frozen):** bootloader `ExitBootServices`, then
+`jmp` to the kernel's *physical* entry (identity-mapped) with `BootInfo*`
+in **RDI**; all pointers in the struct are physical/identity addresses.
+Kernel linked `0xFFFF_FFFF_8000_0000` (`kernel/link.ld`), loaded by delta
+from that base; kernel switches CR3 itself and continues higher-half.
+
+```rust
+#[repr(C)]
+pub struct BootInfo {
+    pub magic: u32,                      // offset 0   BOOT_INFO_MAGIC = 0x4F54_4E54 ("NTOS")
+    pub version: u32,                    // offset 4   = 1
+    pub info_size: u32,                  // offset 8   sizeof(BootInfo) at time of writing
+    pub flags: u32,                      // offset 12  reserved, 0
+    pub memory_map_ptr: u64,             // offset 16  -> MemoryRegion array (normalized)
+    pub memory_map_len: u64,             // offset 24  bytes in array
+    pub memory_map_entry_size: u64,      // offset 32  sizeof(MemoryRegion)
+    pub framebuffer_ptr: u64,            // offset 40  GOP base (physical)
+    pub framebuffer_width: u32,          // offset 48
+    pub framebuffer_height: u32,         // offset 52
+    pub framebuffer_pitch: u32,          // offset 56  bytes per row
+    pub framebuffer_bpp: u32,            // offset 60
+    pub rsdp_ptr: u64,                   // offset 64  ACPI RSDP physical addr, 0 if none
+    pub uefi_system_table_ptr: u64,      // offset 72
+    pub kernel_load_base: u64,           // offset 80  physical base kernel was loaded at
+    pub command_line_ptr: u64,           // offset 88  -> UTF-16LE, may be 0
+    pub command_line_len: u64,           // offset 96  bytes
+    pub kernel_image_size: u64,          // offset 104 bytes (ELF span, M1)
+}
+```
+
+- `size_of::<BootInfo>() == 112`, `align_of == 8` (compile-time asserted).
+- C reference: **none — original contract**, documented here as canonical.
+- Status: **frozen for M1** (v1). `kernel_image_size` was appended during M1
+  before v1 had any shipped consumer (104 → 112 only at the tail; all
+  earlier offsets unchanged). Further changes require a version bump.
+- `framebuffer_ptr` (offset 40) = `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`
+  `.FrameBufferBase` at **Mode+24** (UEFI §12.9), read via the `Mode*`
+  at protocol+24 — **not** protocol+24 itself (that is the Mode
+  pointer; misreading it handed the kernel firmware RAM instead of
+  the display LFB and the QEMU window never updated — boot-proven via
+  screendump, fixed post-v1.0 with QueryMode/SetMode selection of the
+  1280×800 direct-format mode; pure helpers `gop_framebuffer_from_
+  mode_bytes`/`gop_mode_is_desktop` in `crates/bootinfo`, host-tested).
+
+### 3.2 `MemoryRegion` — normalized memory-map entry (`crates/bootinfo`)
+
+Bootloader converts UEFI `EFI_MEMORY_DESCRIPTOR`s into this normalized form
+so the kernel never depends on UEFI descriptor sizes.
+
+```rust
+#[repr(C)]
+pub struct MemoryRegion {
+    pub start: u64,        // offset 0
+    pub end: u64,          // offset 8  exclusive
+    pub kind: MemoryRegionKind, // offset 16, repr(u32)
+    pub reserved: u32,     // offset 20, must be 0
+}
+```
+
+- `size_of == 24`, `align_of == 8`.
+- `MemoryRegionKind` (`#[repr(u32)]`, frozen): `Usable=0`, `Reserved=1`,
+  `AcpiReclaimable=2`, `AcpiNvs=3`, `Framebuffer=4`, `KernelImage=5`,
+  `BootServices=6`, `RuntimeServices=7`, `Unknown=8`.
+  UEFI `EFI_MEMORY_TYPE` → kind mapping table gets pinned in M1.
+- C reference: normalized original; source descriptors are UEFI spec
+  `EFI_MEMORY_DESCRIPTOR` (`tiny os/sources` / UEFI headers — to be pinned).
+
+### 3.3 `NtStatus` (`crates/ntabi`)
+
+```rust
+#[repr(transparent)]
+pub struct NtStatus(pub u32);
+```
+
+- `size_of == 4`, `align_of == 4`; passed/returned in `eax`/`rax` per win64 ABI.
+- Codes: see §2. Helpers: `is_error()` (severity `11`), `is_success()` ==
+  `NT_SUCCESS` semantics (`value < 0x8000_0000`).
+- C reference: `NTSTATUS` in `winnt.h` (to be pinned to exact file at audit).
+
+### 3.4 `UNICODE_STRING` (`crates/ntabi`)
+
+```rust
+#[repr(C)]
+pub struct UnicodeString {
+    pub length: u16,          // offset 0  bytes, not incl. NUL
+    pub maximum_length: u16,  // offset 2
+    pub buffer: *mut u16,     // offset 8  UTF-16LE
+}
+```
+
+- `size_of == 16`, `align_of == 8` on x86_64 (`buffer` offset 8).
+- Raw pointer is correct *at the ABI boundary*; internal code must convert
+  (after probing, in `nt/`) to `&mut [u16]` slices. No safe wrapper yet.
+- C reference: `UNICODE_STRING` in `winnt.h` (to be pinned at audit).
+
+### 3.5 `LARGE_INTEGER` (`crates/ntabi`)
+
+```rust
+#[repr(C)]
+pub struct LargeInteger {
+    pub low_part: u32,    // offset 0
+    pub high_part: i32,   // offset 4
+}
+```
+
+- `size_of == 8`, `align_of == 4`; `as_i64()`/`from_i64()` reinterpretation.
+- C reference: `LARGE_INTEGER` union,
+  `Win11Src-main/NT/public/sdk/inc/winnt.h:924`. Rust exposes the
+  `LowPart`/`HighPart` view; `QuadPart` access via `as_i64()`.
+
+### 3.6 `KernelResult<T>` (`crates/ntabi`)
+
+```rust
+pub type KernelResult<T> = Result<T, NtStatus>;
+```
+
+Not an ABI type. The one error idiom for all internal kernel APIs
+(replaces `goto cleanup`).
+
+### 3.7 ELF64 load plan (`crates/bootinfo`, M1)
+
+Internal bootloader↔plan contract (not a kernel ABI): `elf64_load_plan`
+parses an ELF64-LE image and returns `ElfLoadPlan { entry_offset,
+image_span, segments[16] }` with `ElfLoadSegment { dest_offset,
+file_offset, file_size, mem_size, flags }` (all `u64` except `flags: u32`).
+Offsets are relative to the page-aligned lowest `PT_LOAD` vaddr, so a
+higher-half image loads at any physical base by delta. `size_of` is not
+frozen (internal only, both sides same crate). Host-tested against a
+synthetic higher-half ELF. UEFI `EFI_MEMORY_TYPE` → `MemoryRegionKind`
+mapping (`map_efi_memory_type`, §3.2 kinds): Conventional/Persistent →
+Usable; Loader*/BootServices* → BootServices; RuntimeServices* →
+RuntimeServices; ACPI reclaim/NVS → AcpiReclaimable/AcpiNvs;
+Reserved/MMIO/Unusable/PalCode → Reserved; unknown → Unknown.
+
+---
+
+### 3.8 HAL CPU-table & firmware types (`hal/`, M2)
+
+Canonical ACPI/SDM layouts; no ACPI/UEFI headers exist in the local
+reference trees (verified by scan) — offsets are spec values, to be
+boot-cross-checked. All sizes compile-time asserted in `hal/src/tables.rs`.
+
+| Type | Repr | Size/Align | Key offsets | C/spec reference |
+|---|---|---|---|---|
+| `Irql` (`KIRQL`) | `#[repr(transparent)] u8` | 1/1 | value 0..31 (`PASSIVE`0 `APC`1 `DISPATCH`2 `CLOCK`13 `IPI`14 `POWER`15 `PROFILE`27 `HIGH`31) | NT `KIRQL` (UCHAR) |
+| `DescriptorRegister` (GDTR/LDTR operand) | `#[repr(C, packed)] {limit:u16, base:u64}` | 10/1 | limit@0, base@2 | SDM §3.4.1 |
+| `IdtEntry` | `#[repr(C)] {low:u64, high:u64}` | 16/8 | handler split across low[15:0]+low[63:48]+high[31:0]; selector@16; access@40 | SDM Fig. 3-11 |
+| `TaskStateSegment` | `#[repr(C)]` | 104/8 | rsp@0, ist@32, io_map_base@98 (=104) | SDM Fig. 7-11 |
+| Segment descriptor | encoded `u64` | 8 | limit split 0/48, base split 16/56, access@40, flags@52 | SDM Fig. 3-8 |
+| ACPI RSDP | parsed from bytes | — | sig@0 `"RSD PTR "`, csum@8, rev@15, RSDT@16, len@20, XSDT@24, ext-csum@32 | ACPI spec §5.2.5.1 (boot-verified vs OVMF: rev 2) |
+| ACPI RSDP config-table GUID | 16 fixed bytes | 16 | `8868e871-e4f1-11d3-bc22-0080c73c8881` in UEFI wire order (Data1/2/3 little-endian: 71 E8 68 88 F1 E4 D3 11 …); boot fix: Data2 was display-order — Data1/Data2/Data3 are all LE | UEFI spec §10.1 / ACPI §5.2.5.1 (boot-verified: RSDP found at 0xf77e014) |
+| ACPI SDT header | parsed | 36 hdr | sig@0, len@4, csum@9; XSDT entries@36 (u64 each) | ACPI spec §5.2.6 |
+| MADT (`APIC`) | parsed | — | LAPIC addr@36, flags@40, entries@44 (type0 LAPIC len8, type1 IOAPIC len16) | ACPI spec §5.2.12 |
+| MCFG | parsed | — | entries@44, 16B each: base@0, seg@8, start@10, end@11 | ACPI spec §5.2.12/PCI FW |
+| FADT (`FACP`) | parsed subset | — | rev@8, fw_ctrl@36, dsdt@40, pm1a@64, pm_tmr@76, x_fw@120*, x_dsdt@128* (*PROVISIONAL offsets — unverified vs spec; consumer prints `dsdt` only; boot-verified dsdt=0xf77a000 vs OVMF) | ACPI spec §5.2.9 |
+| PCI ECAM offset | computed `u64` | — | `(bus<<20)|(dev<<15)|(fn<<12)|reg` + per-segment MCFG base | PCI FW ECAM |
+
+`ntstatus.h`/DDK `KIRQL` headers were not found in-tree; constants above
+are the canonical NT/ACPI/SDM values (same status as §2 NTSTATUS codes).
+
+### 3.9 MM types (`mm/`, M3)
+
+| Type | Repr | Size/Align | Contract |
+|---|---|---|---|
+| `PageFlags` (PTE low bits + NX) | `#[repr(transparent)] u64` | 8/8 | P=0x1 W=0x2 U/S=0x4 HUGE=0x80 NX=1<<63. `kernel_code`=P, `kernel_data`=P\|W\|NX, `user_code`=P\|U, `user_data`=P\|W\|U\|NX. **W^X enforced**: W+exec rejected `STATUS_INVALID_PARAMETER` (no `PAGE_EXECUTE_READWRITE` anywhere) |
+| Pool block header | byte layout in arena | 16/16 | tag@0 u32, total_size@4 u32, state@8 (`POOL`/`FREE`), aux@12 (requested size / next-free offset). NT 4-byte tags; paged alloc at IRQL≥2 rejected |
+| `Vad` | `#[repr(C)]`-equivalent struct | 32/8* | start@0, end@8 (exclusive), flags@16 (`PageFlags`), tag@24 u32. Page-aligned, canonical, non-overlapping; adjacent same flags+tag coalesce |
+| `PoolType` | `#[repr(u32)]` enum | 4/4 | `NonPagedPool=0`, `PagedPool=1` (winnt.h `POOL_TYPE` values) |
+| #PF error code | hardware `u64` | — | bit0 present, bit1 write, bit2 user, bit3 reserved, bit4 ifetch (SDM §6.15); CR2 read in `hal::cpu` with `// SAFETY:` |
+
+*`Vad` is an internal Rust struct (not shared with user mode); layout
+recorded for allocator accounting consistency, not as an ABI promise.
+
+**W^X audit note (M3):** all mappings created through `mm::Mapper` and
+the kernel's higher-half early tables are W^X-clean (text RX / rodata
+R+NX / data RW+NX, split by `__kernel_rodata_start`/`__kernel_data_start`
+linker symbols). The **identity 1 GiB early window remains RWX
+transitionally** (pre-switch code/stack/tables) — an explicit audited
+exception, removed when the M6 VMM owns address-space construction.
+Canonical-address validation (48-bit sign extension) precedes every
+mapper walk and #PF decode.
+
+### 3.10 KE/PS types (`ke/`, `ps/`, `hal::interrupt`, M4)
+
+| Type | Repr | Size/Align | Contract |
+|---|---|---|---|
+| `KernelContext` | `#[repr(C)]` | 96/8 | rsp@0, rbp@8, rbx@16, rsi@24, rdi@32, r12@40, r13@48, r14@56, r15@64, rip@72, fp_state@80 (`*mut u8`, 512 B FXSAVE area or null), cr3@88 (0 = keep). Switch asm offsets 80/88 asserted |
+| Initial thread stack frame | byte layout | 72 B @ rsp | ascending r15,r14,r13,r12,rdi=arg,rsi,rbx,rbp,rip=entry; rsp 16-aligned via `align_down(top-72,16)` |
+| `Teb` (subset) | `#[repr(C)]` | 104/8 (0x68) | ExceptionList@0x00, StackBase@0x08, StackLimit@0x10, Self@0x30, ClientId pid@0x40 tid@0x48, TlsPtr@0x58, PEB@0x60 — true Win64 offsets |
+| `Peb` (subset) | `#[repr(C)]` | 40/8 (0x28) | BeingDebugged@0x02, Mutant@0x04, ImageBase@0x10, Ldr@0x18, ProcessParameters@0x20 |
+| Scheduler | policy constants | — | 32 priorities (higher wins), per-level FIFO ready queues, `QUANTUM_TICKS=6`; quantum expiry requeues at tail; higher-priority Ready preempts at next tick |
+| IRQ vectors | hardware | — | LAPIC timer = 0x20; IOAPIC stub gates 32–47 (interrupt gates, IF cleared); spurious 0xFF never EOI; EOI sent **after** handler+tick-hook dispatch |
+| Sync IRQL rules | behavioral | — | `SpinLock` raises to DISPATCH_LEVEL (restores on drop); `FastMutex`/`Event` contended waits at ≥DISPATCH_LEVEL → `STATUS_INVALID_PARAMETER` (never sleep); already-signaled/owned paths legal at any IRQL |
+
+### 3.11 OB/SE types (`ob/`, `se/`, M5)
+
+| Type | Repr | Size/Align | Contract |
+|---|---|---|---|
+| `ObjectHeader` | `#[repr(C)]` | 16/8 | pointer_count@0 i32, handle_count@4 i32, type_id@8 u32, flags@12 u32 (PERMANENT=0x10). Release below zero rejected |
+| `ObjectTypeId` | `#[repr(u32)]` | 4/4 | Directory=1, Device=2, Event=3, Process=4, Token=5 |
+| Handle value | encoding | 4 | user handle = (index+1) << 2; low bits 0; decode validates → `STATUS_INVALID_HANDLE` |
+| `Sid` wire | bytes | 8+4n (n≤15) | Revision@0 (=1), SubAuthorityCount@1, Authority@2..8 big-endian 48-bit, SubAuthorities u32 LE. S-1-1-0 Everyone, S-1-5-18 SYSTEM, S-1-5-32-544 Admins |
+| Access masks | constants | 4 | GENERIC_READ=0x80000000, WRITE=0x40000000, EXECUTE=0x20000000, ALL=0x10000000, DELETE=0x10000, READ_CONTROL=0x20000, WRITE_DAC=0x40000, WRITE_OWNER=0x80000, SYNCHRONIZE=0x100000 |
+| DACL evaluation | behavioral | — | No descriptor → `STATUS_ACCESS_DENIED`; null DACL → grant-all (NT semantics, explicit); empty DACL → deny-all; deny ACE match on any desired bit → deny; all desired bits must be allowed (all-or-nothing API) |
+| Object path | normalized buffer | ≤256 B | Absolute `\`-rooted, components 1..=64 printable ASCII (M5 subset — see STATE S8); `.`/`..` resolved, duplicate separators collapse |
+
+### 3.12 NT syscall types (`nt/`, `ntdll/`, M6)
+
+| Type | Repr | Size/Align | Contract |
+|---|---|---|---|
+| `SysRequest` | `#[repr(C)]` | 72/8 | number@0 u64, args@8 `[u64;8]` — materialized by entry stub from regs + user stack |
+| `IoStatusBlock` | `#[repr(C)]` | 16/8 | information@0 u64, status@8 i32, reserved@12 u32 (zero) |
+| User probe limit | constant | — | `USER_ADDRESS_LIMIT = 0x0000_8000_0000_0000`; canonical user = top bits zero; kernel-half always rejected; failures → `STATUS_ACCESS_VIOLATION` |
+| `IA32_STAR` value | MSR | 8 | `(0x08 << 48) \| (0x08 << 32)` (sysret base=kernel code slot 1; `[47:32]` is the **SYSCALL CS** field per SDM §5.8 — boot fix: was 0x20 kernel-data, leaving CS=0x20 after terminate switch-back → timer `iretq` #GP. SYSCALL SS = base+8 = slot 2 user data, never used: entry stub switches RSP first) |
+| `IA32_FMASK` value | MSR | 4 | `0x0004_0700` (clear TF/IF/DF/AC on entry) |
+| VM protections | constants | — | NOACCESS=0x01 RO=0x02 RW=0x04 EXEC=0x10 EXEC_READ=0x20; EXEC_READWRITE=0x40 and unknown bits rejected (W^X); 0 rejected |
+| VM alloc types | constants | — | COMMIT=0x1000 RESERVE=0x2000 DECOMMIT=0x4000 RELEASE=0x8000 |
+
+GDT slot order (M6, `sysretq`-derived): 0 null, 1 kernel code@0x08,
+2 user data@0x10, 3 user code@0x18, 4 kernel data@0x20, 5–6 TSS@0x28.
+
+### 3.13 PE32+ loader & ring-3 transition (`ldr/`, `kernel/`, M7)
+
+Reference: `IMAGE_*` structs in `Win11Src-main/NT/public/sdk/inc/winnt.h`
+(verified in-tree). All multi-byte fields little-endian.
+
+| Item | Value/offset contract |
+|---|---|
+| DOS header | MZ@0, `e_lfanew`@0x3C → NT headers |
+| NT64 headers | `PE\0\0`, Machine=0x8664, OptionalHeader magic=0x20B, size 240 (16 dirs) |
+| Optional64 key offsets | EntryPoint@16, ImageBase@24 (u64), SectionAlignment@32, FileAlignment@36, SizeOfImage@56, SizeOfHeaders@60, Subsystem@68, DllCharacteristics@70, NumberOfRvaAndSizes@108, DataDirectory@112 |
+| Directory indices | EXPORT=0, IMPORT=1, BASERELOC=5, TLS=9 |
+| Section header (40 B) | Name@0, VirtualSize@8, VirtualAddress@12, SizeOfRawData@16, PointerToRawData@20, Characteristics@36 |
+| Section → flags | EXECUTE→user RX, WRITE→user RW+NX, else user R+NX; EXECUTE+WRITE → `STATUS_INVALID_IMAGE_FORMAT` (no audited RWX exception in image path) |
+| Relocations | block: PageRVA@0 u32, Size@4 u32, entries u16 (type<<12\|offset); type ABSOLUTE=0 skip, DIR64=10 apply, others → `STATUS_INVALID_IMAGE_FORMAT` |
+| Thunks (imports) | 8-byte entries, ordinal flag `0x8000_0000_0000_0000` |
+| TLS directory64 | AddressOfCallBacks@24 u64 VA → u64 array, 0-terminated (parsed; execution S10) |
+| Ring-3 entry | `iretq` frame: SS=0x13 (user data\|3), RSP=stack top (16-aligned), RFLAGS=0x202, CS=0x1B (user code\|3), RIP=entry; FS base=TEB VA (wrmsr), GS=0 via `swapgs`; process CR3 = new PML4 with kernel half (entries 256–511) shared |
+| Hello test image | `ldr::synthetic`: base 0x140000000, entry RVA 0x1000 (.text RX), message RVA 0x2000 (.rdata R), `NtWriteFile` then `NtTerminateProcess(-1,7)` |
+
+### 3.14 IO / storage / FAT32 (`io/`, `fs/`, `drivers/`, M8)
+
+| Item | Contract |
+|---|---|
+| IRP majors | CREATE=0, CLOSE=2, READ=3, WRITE=4, DEVICE_CONTROL=14 (winnt `IRP_MJ_*`) |
+| IRP lifecycle | Queued → InProgress → Completed (exactly once); free only when Completed; cancel → `STATUS_CANCELLED`/info 0; driver returning without completing is caught by dispatcher → `STATUS_INVALID_PARAMETER` |
+| IO range checks | overflow → `STATUS_INVALID_PARAMETER`; offset ≥ size with len>0 → `STATUS_END_OF_FILE`; `clamp_read` = min(len, avail) with 0 at exact EOF |
+| MBR | sig 0x55AA@510, entries@446 (16 B): type@+4, LBA@+8 u32, sectors@+12 u32 |
+| GPT | "EFI PART"@LBA1, header CRC (field zeroed) + entries CRC32 both validated; entries ≥128 B; first/last within usable range; membership beyond 64 KiB table rejected (S11) |
+| FAT32 BPB (key offsets) | bytes/sector@11 u16, spc@13 u8, reserved@14 u16, nfats@16, root_entries@17 (=0), total16@19, fat16@22 (=0), total32@32, fat32_size@36, root_cluster@44; FAT entries u32 & 0x0FFFFFFF, EOC ≥0x0FFFFFF8; chains bounded by total_clusters (loops → `STATUS_INVALID_IMAGE_FORMAT`) |
+| FAT directory | 32 B entries: name@0 (8.3), attr@11 (LFN=0x0F skip, VOLUME=0x08 skip, DIR=0x10), cluster hi@20 u16, cluster lo@26 u16, size@28 u32 |
+| CRC32 | IEEE reflected poly 0xEDB88320, init/xorout 0xFFFFFFFF (check: `"123456789"` → 0xCBF43926) |
+| `\DosDevices` links | `ObjectBody::SymbolicLink` → absolute target, ≤8 hops, loops fail closed |
+
+### 3.15 Configuration Manager (`cm/`, M9)
+
+| Item | Contract |
+|---|---|
+| `regf` header | sig@0, seq1@4 = seq2@8, root cell@0x24 rel. (from 0x1000), hbin size@0x28, checksum@0x1FC = XOR of dwords @0..0x1FC |
+| `hbin` block | sig@0, offset@4, size@8 (multiple of 0x1000); chain must tile the declared hbin size |
+| Cell | i32 size (negative=allocated, abs incl. 4B field), 8-aligned offsets rel. to 0x1000 |
+| `nk` (80B hdr) | sig@0, flags@2, parent@20, subkey count@24, lf offset@32, value count@40, vk-list@44, sk@48, name_len@76 (bytes), name@80 UTF-16LE |
+| `lf`/`lh` | count@2 u16, entries@4 × {cell u32, hash[4]} |
+| `vk` | name_len@2, data_len@4 (0x80000000=inline≤4B), data_offset@8/inline@8, type@12, flags@16 (1=ANSI name), name@20 |
+| `sk` | prev@4, next@8, active@12, refcount@16, descriptor@20; descriptor: owner/dacl offsets rel. desc start; ACL: size@+2 u16, count@+4 u16; ACE: type@0, size@+2, mask@+4, sid@+8 |
+| `OBJECT_ATTRIBUTES` (x64) | 48B: length@0, root@8, object_name@16, attributes@24, sec_desc@32, sec_quality@40 |
+| Key info classes | 0=Basic (hdr12+name16), 1=Partial (hdr12+data), 2=Full (hdr20+name16+data); TitleIndex always 0 |
+
+### 3.16 Win32 layer & dynamic loading (`subsystems/`, `ntdll/`, M10)
+
+| Item | Contract |
+|---|---|
+| NTSTATUS→Win32 (`kernelbase::ntstatus_to_win32`) | SUCCESS=0, INVALID_PARAMETER=87, OBJECT_NAME_NOT_FOUND=2, PATH_NOT_FOUND=3, NAME_COLLISION=183, INVALID_HANDLE=6, ACCESS_DENIED=5, BUFFER_TOO_SMALL=122, END_OF_FILE=38, CANCELLED=995, NO_MEMORY/INSUFFICIENT=8, CONFLICTING_ADDRESSES=487, ACCESS_VIOLATION=998, NOT_IMPLEMENTED/NOT_SUPPORTED/INVALID_SYSTEM_SERVICE=50, INVALID_IMAGE_FORMAT=193, REGISTRY_CORRUPT=1393, unknown failure=317 (never 0) |
+| Synthetic system DLLs | `ntdll` preferred base 0x00007FF6_00000000, `kernel32` 0x00007FF6_10000000 (pinned; stubs use absolute imm64 — reloc-free by construction, S13) |
+| Loader trampoline | Per call: `mov rax,target; mov rcx,hinst; mov edx,reason; xor r8d,r8d; xor r9d,r9d; call rax` (33 B), final `mov rax,final; jmp rax` (12 B); page mapped RX after phys write |
+| ProcessParameters std handles (provisional, S13) | StandardInput@0x20, StandardOutput@0x28, StandardError@0x30 (x64 offsets, verify at first boot) |
+| MEM_COMMIT (SSDT 0) | Reserve+commit now maps pages (kernel service + `VmRegionTable::commit_range` ledger); `PAGE_NOACCESS` commit → `STATUS_NOT_IMPLEMENTED` (no x86 PROT_NONE equivalent) |
+
+### 3.17 Input / display / windowing (`win32k/`, `drivers/ps2`, M11)
+
+| Item | Contract |
+|---|---|
+| `FramebufferInfo` | base≠0, bpp=32, pitch ≥ width×4 and %4=0, pitch×height checked (overflow → `STATUS_INVALID_PARAMETER`); pixel word 0x00RRGGBB (BGRX assumed, S14) |
+| `Msg` | `#[repr(C)]` 32B: hwnd@0 u32, message@4 u32, wparam@8 u64, lparam@16 u64, time@24 u32 |
+| WM codes | DESTROY=2, PAINT=0xF, QUIT=0x12, KEYDOWN=0x100, CHAR=0x102, USER=0x400 |
+| PS/2 keyboard | Scancode set 2; make/break (0xF0), extended (0xE0); shift L/R + caps folding in decoder; port I/O 0x60/0x64 status-poll bounded (16 B/IRQ) |
+| PS/2 mouse | 3-byte packets, bit3 sync, sign-extended 9-bit deltas, Y inverted for screen space; IRQ12 cursor/buttons statics (M13.2) |
+| IRQ routing | Keyboard IRQ1 → IOAPIC pin 1 → vector 0x21; mouse IRQ12 → pin 12 → vector 0x2C (handlers registered before unmask; EOI after dispatch per M4) |
+| Kernel FB window | GOP mapped at VA `0xFFFF_9000_0000_0000` (kernel_data RW+NX pages via `mm::Mapper`) |
+| Window bounds | w/h ∈ 1..=16384, |x|,|y| ≤ 32768 (else `STATUS_INVALID_PARAMETER`); clip rects intersect in i64 |
+| `WindowFrame` + `draw_window_frame` (M13.1) | `#[repr(C)]`-equivalent struct {x,y,w,h i32; border,title_bar,client,title_fg u32}; `WINDOW_TITLE_H=18`; degenerate (w<16 or h<26) writes 0; layered fills (client→title→border→title glyphs 5×7 @+6,+5 advance 6, clipped at inner edge) all via clipped `fill_rect`/`put_pixel`; boot-verified 360×220 @48,48 on 1280×800 GOP |
+| IRQ-context switch (S7) | `ke::context_switch_from_irq(old,new)`: same asm core/FPU/CR3 contract as cooperative, but resume never `sti`s (IF stays 0 through handler `iretq`); tick-hook preemption demo boot-verified (worker switches in from IRQ, straight back, EOI after return) |
+| `hal::cpu::set_tss_stacks` + `delivery_stack_value` (S16, closed) | Writes TSS rsp[0..3]+IST[1..7]; per-process before ring-3 launch. QEMU TCG loads the delivery stack with 32-bit halves swapped (measured: stored 0xFFFF800000001701 → loaded 0x00001701_FFFF8000) — `delivery_stack_value` pre-swaps only when CPUID 0x40000000 vendor starts `TCG` (QEMU TCG); real hardware direct. Launch mask retired (12/12+ clean unmasked boots) |
+| APIC MMIO direct-map (S16) | `hal::apic::set_direct_map_base(0xFFFFA00000000000)` once after CR3 switch; `lapic_read/write` + `ioapic_read/write` translate phys→direct-map VA (identity fallback when unset). Required: process CR3s lack the identity window (EOI at identity 0xFEE000B0 #PF'd) |
+| `win32k::composite` (M13.2) | `composite(sink, wm, &dyn Fn(&Window)->WindowColors) -> (pixels, drawn)`; iterates Visible windows in slot/creation order (bottom→top, same order as `hit_test` — later wins overlap); hidden/destroyed skipped; degenerate/fully-clipped draw 0 and don't count. Boot-verified: 2 windows, 154755 px, focused window purple title |
+| `DamageSet` + `composite_damage` (M13.3) | ≤8 `ClipRect`s, FB-clipped on add, overlapping/touching merged to bounding union (repeat-until-stable), overflow collapses to one bounding rect (bounded count, coverage preserved); `composite_damage` paints only damage intersections per window in z-order. Boot: repaint 120827 px < full 154755 |
+| `Shell` pointer/drag contract (M13.3) | Cursor saturating i64 accum → clamp [0,fb); press edge → `hit_test` → `show_window(true)` focus + grab offset; drag → `move_window` with pos clamped x∈[32-w, fb_w-32], y∈[0, fb_h-8]; release ends drag; destroyed-mid-drag drops drag. Returns damaged `ClipRect` per step (empty = none) |
+| `Shell::sync_cursor` + cursor damage (M13.4) | Absolute IRQ-statics position → clamp → delta vs shell cursor → pointer rules (idempotent at rest); `cursor_damage(old,new)` = union of 12×12 footprints (empty if unmoved); `draw_cursor` white L (2×11 + 9×2, sink-clipped); `on_key` ESC(0x1B)→quit=true. Kernel loop: ≤200 iters, ≤16 keys/iter, repaint+cursor only on damage, all mutation in thread context (handlers lock-free producers) |
+| Blocking console read (M13.4) | Kernel serial-device `read_file`: bounded first-byte PIO poll (5,000,000 spins, syscall context, no locks/IRQL raise needed — FMASK has IF clear), then drain available. Timeout (0 bytes) → `STATUS_SUCCESS` + 0 bytes + IOSB.Information=0 + *Length=0 — callers treat as EOF (nt host test locks this). Invalid handle/bad pointer still fail via probe/handle resolution before any poll |
+| `LineEditor` (M13.5) | 64-byte fixed buffer, append-only; BS/DEL pop (empty = no-op), CR/LF → `Ready` (empty line allowed), ETX → `Aborted`+clear, other controls ignored, overflow bytes dropped (line intact). Host-tested incl. 200-byte flood → capped at 64 |
+| Dedicated shell thread (M13.5, S7-integrated) | `ps::Thread` on own 16 KiB stack (pinned FXSAVE, launched from init_m11 FB path); FB sink reconstructed in-thread over the outliving GOP slice; scheduler-registered (id 7, prio 8; main blocked during phase), tick-preempted by hog (id 9, prio 12, bounded tick-target spin); stop on ESC/hog-finished/cap → scheduler-consistent hand-off to main. IRQ handlers remain lock-free producers (atomics + ring) |
+| Synthetic kernel32 exports (M13.3) | 44 exports sorted (2026-12-15 Batch-A; legacy 12 keep their RVAs: CloseHandle@0x10C0, CreateFileW@0x1100, ExitProcess@0x10E0, GetCurrentProcess@0x11B0, GetCurrentProcessId@0x11C0, GetCurrentThreadId@0x11D0, GetLastError@0x11E0, GetStdHandle@0x1010, GetTickCount@0x11A0, ReadFile@0x1120, SetLastError@0x11F0, WriteFile@0x1040): file trio CreateFileA@0x1450/GetFileSize@0x14A0/SetFilePointer@0x14E0 (SSDT 10–12), DeleteFileA@0x1560 (SSDT 15), GetDiskFreeSpaceA@0x1590 (SSDT 16); memory VirtualAlloc@0x1280/VirtualFree@0x12C0/LocalAlloc@0x1300/GlobalAlloc@0x1380/LocalFree@0x1390/GlobalFree@0x13D0/HeapAlloc@0x13E0/HeapFree@0x1410/GetProcessHeap@0x1430/HeapCreate@0x1440 (SSDT 0/3); module GetModuleHandleA@0x1200/GetProcAddress@0x1240 (SSDT 13)/LoadLibraryA@0x1770 (kernel32/ntdll name match only)/FreeLibrary@0x17F0; misc GetCommandLineA@0x1800/GetStartupInfoA@0x1820/GetEnvironmentStringsA@0x1850/FreeEnvironmentStringsA@0x1860/QueryPerformanceCounter@0x1870+Frequency@0x18A0 (SSDT 14)/GetDriveTypeA@0x1610/GetCurrentDirectoryA@0x1620/SetCurrentDirectoryA@0x1640/CreateDirectoryA@0x1650 (honest FALSE)/lstrcpyA@0x1660/MultiByteToWideChar@0x16A0 (CP_ACP only)/GetVersionExA@0x1720 (6.2.9200 compat claim). Export layout funcs@0x2040/names@0x2070/ordinals@0x20A0/strings@0x20C0. The 32-bit synthetic kernel32 (`ldr::synthetic32::build_kernel32_32_image`, base 0x10000000) mirrors this surface as stdcall int-0x2E thunks (76 exports incl. `GetEnvironmentStrings` alias, Tls* over .data arrays, spinlock critical sections, honest-fail semaphore/thread/find stubs). ReadFile stub: SSDT 8, len in/out cell is a **stack local** [rsp+24] inside a 64B frame (arg area [rsp+32..64) must lie within the frame — shallower frames overwrite the return address; IOSB scratch page is ring-3 RO) |
+| Synthetic user32 exports (USER32 milestone, 2026-12-15) | 64-bit (`ldr::synthetic::build_user32_image`, base 0x7FF620000000) + 32-bit thunk (`ldr::synthetic32::build_user32_32_image`, base 0x20000000), each **39 exports** sorted, export dir funcs@0x2028/names@0x20C4/ordinals@0x2160/strings@0x21AE, dll-name string "user32.dll"@0x2580. Shared RVA layout (64-bit): AdjustWindowRect@0x1010, AdjustWindowRectEx@0x1040, ClientToScreen@0x1050, ClipCursor@0x1090, CreateWindowExA@0x10A0, DefWindowProcA@0x11E0, DestroyWindow@0x11F0, DispatchMessageA@0x1250, GetClientRect@0x12A0, GetKeyState@0x1310, GetKeyboardLayout@0x1320, GetMenu@0x1330, GetMessageA@0x1340, GetWindowLongA@0x1380, GetWindowPlacement@0x13B0, GetWindowRect@0x1430, IsIconic@0x1450, LoadCursorA@0x1460, MapVirtualKeyA@0x1470, MessageBoxA@0x1500, MessageBoxW@0x1510, PeekMessageA@0x1520, PostMessageA@0x1560, PostQuitMessage@0x1580, RegisterClassA@0x15A0, ReleaseCapture@0x1620, SendMessageA@0x1630, SetCapture@0x1680, SetCursor@0x1690, SetCursorPos@0x16A0, SetFocus@0x16C0, SetWindowLongA@0x16D0, SetWindowPos@0x1700, ShowCursor@0x17B0, ShowWindow@0x17C0, SystemParametersInfoA@0x17F0, TranslateMessage@0x1820, UpdateWindow@0x1850, WaitMessage@0x1870. **Stub-side tables** (`.data`, absolute VAs baked into stubs — bases pinned): class table 16×40B @RVA 0x3000 (wndproc@+0, name[32]@+8; RegisterClassA copies WNDCLASSA `lpfnWndProc`@+8/`lpszClassName`@+64 (64-bit) / @+4/+36 (32-bit); atom = slot+1), window map @RVA 0x3280 (64 slots; 64-bit {hwnd@+0 u64, proc@+8}, 32-bit {hwnd@+0, proc@+4}), VK→scancode table (26B) @RVA 0x3680 for MapVirtualKeyA type 0. Window/message sugar implemented **in stub asm** over those tables (RegisterClassA/CreateWindowExA/DestroyWindow-map-clear/DispatchMessageA/SendMessageA/DefWindowProcA); all kernel marshals target **SSDT 18–29** (§1). GetMessageA/WaitMessage are stub-side poll loops over NtPeekMessage (pause-spin). **MSG packing contract** (SSDT 24): 64-bit 48B {hwnd@0 u64, msg@8 u32, wParam@16, lParam@24, time@32=0, pt@40/44=0}; 32-bit 28B {hwnd@0, msg@4, wParam@8, lParam@12, time@16=0, pt@20/24=0} (is64 arg = 0/1). **8-byte out-slot wart**: kernel SSDT 18 (out_hwnd), 20 (prev-visible), 28/29 (LONG) write `u64` out-params regardless of caller bitness — 32-bit thunks must allocate 8-byte slots (a 4-byte slot overlaps the next local; boot-verified bug). GUI test exe (`build_win32_gui_test_image`, base 0x400000) boot-proves the 32-bit surface end-to-end (`WIN32-GUI-OK`). GTA III scoreboard now **103/172** (all user32 37/37 by name) |
+| Synthetic stub DLLs (2026-12-15) | 32-bit PE32 thunks (`ldr::synthetic32`), each with DllMain@0x1000 + shared COM1 name logger (@0x1010, stdcall ret 4, THRE-polled `out dx,al` to port 0x3F8) called by every export (push name-VA; call log) before an honest return. Bases/exports: `mss32.dll` @0x30000000 (56 `_AIL_*@N` exports, exact stdcall-decorated names incl. `@N`, all log+`xor eax,eax` ret N; `_AIL_startup@0` returns 0 = no-audio path), `advapi32.dll` @0x31000000 (RegCloseKey→0 ret 4; RegOpenKeyExA→2 ret 20; RegQueryValueExA→2 ret 24; ERROR_FILE_NOT_FOUND — no Reg* SSDT services yet), `ole32.dll` @0x32000000 (CoInitialize→S_OK ret 4; CoUninitialize void ret 0; CoCreateInstance→E_NOTIMPL 0x80004001 with *ppvOut=null, ret 20), `winmm.dll` @0x33000000 (timeGetTime→live NtQueryTickCount (SSDT 9 via int 0x2E) low dword, ret 0; timeBeginPeriod/timeEndPeriod→0; timeGetDevCaps→1 MMSYSERR_ERROR ret 12), `ddraw.dll` @0x34000000 (DirectDrawCreateEx→E_NOTIMPL+null out arg2, ret 16), `dinput8.dll` @0x35000000 (DirectInput8Create→E_NOTIMPL+null out arg4, ret 20), `d3d8.dll` @0x36000000 (Direct3DCreate8→E_NOTIMPL+null out arg2, ret 8). Export-dir layout per-DLL funcs@0x2028, names/ordinals/strings computed from count (mss32: names@0x2108, ordinals@0x21E8, strings@0x2258, dllname@0x2864; .rdata 0x900). GTA III scoreboard = **172/172** (reference: `target/GTA3_AUDIT.md`, imports enumerated from gta3.exe) |
+| Compat threads + display paths + D3D8/DInput8 shims (2026-12-16) | **Threads**: cooperative compat-mode threads (SSDT 30–38, §1): slots 0..3, per-thread TEB32 + 64 KiB user stack mapped in the process CR3, kernel stacks in COMPAT_KSTACKS statics; entry via `COMPAT_THREAD_STUB_BASE` 0x61000000 trampoline stub (EDI=&{proc,param} record at TEB+0x100; proc return -> NtExitCompatThread). Switches happen only at wait/yield/resume/exit syscalls; FS base MSR + TSS delivery stacks retargeted per switch (`compat_switch_to`). Kernel32_32 stubs rewired to SSDT 30–33/37/38 (relocated into extended .text tail RVAs 0x1B70–0x1C50; old slots NOPed, funcs[] repointed); EnterCriticalSection spins with SSDT37 yield. **Display paths**: `ObjectBody::File` carries a 96-byte normalized display path; kernel cwd static (SSDT 35/36); fs generic `create_file`/`delete_file`/`stamp_file_datetime` for any directory; `collect_entries` skips `.`/`..`. Desktop sidebar loads `\DESKTOP`. **Staging**: `tools/make_blk.py` mirrors the full game tree under `DESKTOP\GTA3` (8.3-filtered), priority-pruned to a 256 MiB SPC=8 volume (OVMF crashes on SPC=1 ≥128 MiB and on volumes >256 MiB here — bisected). **D3D8**: `Direct3DCreate8` returns fake IDirect3D8 singleton (vtable .data, real IUnknown refcounts, IID_IUnknown QI; CreateDevice slot 10 returns S_OK + fake IDirect3DDevice8; Present/BeginScene/EndScene/Clear/TestCooperativeLevel/GetDeviceCaps/GetAvailableTextureMem/GetDirect3D/GetAdapterCount functional; other device methods E_NOTIMPL argbyte-class stubs — slot argbytes best-effort per d3d8.h, documented risk). **DInput8**: analogous fake IDirectInput8/Device (CreateDevice S_OK, Acquire/Unacquire S_OK, rest E_NOTIMPL). GTA3 progress: DllMains run, CRT init completes, cdvd worker thread runs + waits correctly; blocked at CRT aligned-alloc returning NULL (GTA3 heap arena logic) -> delete(NULL) fault at 0x527004, cleanly aborted. GetThreadPriority ret8->ret4 stub fix (stack imbalance) |
+| GTA3 compat launch contract + alloc completion (2026-12-15) | **Launch**: `run_gta3_compat` (kernel) reads `C:\GTA3.EXE` via FAT services, maps kernel32_32/user32_32/mss32/advapi32/ole32/winmm/ddraw/dinput8/d3d8 at pinned bases + loader stub @0x60000000 + GTA3 @0x400000 (TLS callbacks parsed, count logged — GTA3's is 0), resolves imports, enters the stub in compat mode: stub calls each synthetic DllMain(base+0x1000)(hinst, 1, NULL) then tail-jumps GTA3 entry 0x5C1E70. Boot auto-launch gated on `C:\GTA3GO.TXT`; desktop click forces. **Budget watchdog**: `nt::entry::set_compat_budget(n)` — each wow64 int 0x2E decrements; at 0 the gate synthesizes NtTerminateProcess(-1, 0xDEADB0) through the shared dispatch (terminate switch-back). **Fault hook**: `hal::cpu::set_user_fault_hook` — ring-3 #PF during a budgeted launch calls the hook (kernel `compat_fault_abort`: context_switch_from_irq to MAIN_CONTEXT) instead of BugCheck; HAL also dumps the user stack on user faults. **Alloc completion**: `NtAllocateVirtualMemory` MEM_RESERVE|MEM_COMMIT lands committed and the kernel maps zeroed pages in the active CR3 (frames tracked in ALLOC_FRAME_TRACK[32], reclaimed on MEM_RELEASE which requires size=0 + reservation base); bare MEM_COMMIT succeeds iff it names an existing reservation base within its size. Alloc/free handlers read/write base+size as **u32 pairs** (wow64 stack slots are only 4-byte aligned; u64 probe reads rejected them). **kernel32_32 stub corrections**: alloc/free family rewritten (push-pair 8B base/size slots; WoW64 regs ebx=-1, ecx=&base, edx=0, esi=&size, edi=type, ebp=protect); 11 plain-ret stubs fixed to stdcall `ret N` (CloseHandle/DeleteFileA/QPC/QPF slot-fitted bool tails; tiny mov+ret stubs); `GetCurrentDirectoryA` arg order is (size, buffer); `DuplicateHandle` = same-process identity duplicate (writes source handle to out, TRUE); bring-up sync fakes: `CreateSemaphoreA`/`CreateThread` → handle 0x4400, `WaitForSingleObject[Ex]` → WAIT_OBJECT_0, `ReleaseSemaphore` → TRUE (real threads/semaphores are the next milestone). **Staging**: `tools/make_blk.py` stages GTA3.EXE+GTA3.IMG+GTA3.DIR+GTA3.INI+KEYS.DAT at the C: root (kernel file service is basename-flat) on a 256 MiB SPC=8 volume — OVMF's FAT driver crashes booting SPC=1 volumes ≥128 MiB on this QEMU/OVMF (verified by bisection); SPC=8 boots cleanly. GTA3 progress: CRT init + cdvd_stream semaphore bypass + `models\gta3.img` open/read succeed; blocked on the cdvd worker thread (stream buffer never filled → null-stream fault at GTA3 0x5AC3BB, cleanly aborted) |
+| Sequential launches (M13.3) | `run_dynamic_image` per process; VM_REGIONS reservations released on return (images+stack/PEB/TEB/params/trampoline) so the next launch can re-reserve preferred bases; frames/page-tables leak v1 |
+| PS/2 mouse IRQ12 (M13.2) | Handler vector 0x2C (IOAPIC pin 12), registered before aux enable (0xA8/0x20 cfg|0x02/0x60/0xD4+0xF4, all polls ≤100k bounded); per IRQ ≤4 `poll_byte` reads; cursor atomics clamped to FB dims (4096² pre-FB); EOI after handler via hal dispatch. IOAPIC probe fallback: version-reg sanity at 0xFEC00000 when MADT lists none (OVMF: 24 pins) |
+
+### 3.18 Networking (`net/`, `drivers/virtio_net`, M12)
+
+| Item | Contract |
+|---|---|
+| Frame cap | `MAX_FRAME = 1536` bytes; builders/parser bounds-check every field before slicing; truncated/corrupt → `STATUS_INVALID_IMAGE_FORMAT` (parse) |
+| Checksums | RFC 1071 internet checksum (verify `"123456789"`-class vectors + self-verifying headers); TCP/UDP pseudo-header incl. protocol+length; UDP zero checksum = absent (receive), always computed (send) |
+| IPv4 | version 4, IHL ≥ 5, header checksum verified, total_len ≤ buffer; fragmentation (MF/offset) → `STATUS_NOT_SUPPORTED` (no reassembly, S15) |
+| ARP | htype/ptype/hlen/plen fixed Ethernet/IPv4; cache learn on any ARP/IPv4 sender; requests for other IPs ignored |
+| TCP states | Closed/Listen/SynSent/SynReceived/Established/FinWait1/FinWait2/CloseWait/LastAck/TimeWait(10 ticks); MSS 512, one segment in flight, retransmit oldest unacked after 3 ticks, in-order receive only (out-of-order dropped) |
+| AFD errors → WSA | WouldBlock=10035, InvalidHandle=10038, NotConnected=10057, ConnectionReset=10054, AddressInUse=10048, InvalidParameter=10022, NotSupported=10045, AccessDenied=13; `sockaddr_in` = 16 B (family u16 LE=2, port BE, ip, zero[8]) |
+| VirtIO-Net | PCI vendor 0x1AF4, devices 0x1000 (legacy) / 0x1041 (transitional); discovery only (S15) |
+| VirtIO modern transport (S15 closed) | Vendor caps (id 9, cfg_type 1 common/2 notify/3 isr/4 device); common cfg offsets feature_select@0x00, msix_vector@0x10, num_queues@0x12, device_status@0x14, queue_select@0x16, queue_size@0x18, queue_enable@0x1C (readback-probed), queue_notify_off@0x1E, desc/avail/used lo/hi@0x20/0x28/0x30. Features: require VERSION_1(32), accept MAC(0). Queues: 16-deep, single-outstanding TX (desc0 reuse), RX pre-posted 16×2048B; all ring writes volatile + mfence (memory clobber) before volatile idx/notify — plain stores sink below volatile writes (boot-proven) and used loads must be volatile (compiler hoists plain loads out of reap spins). Notify: `notify_base + queue_notify_off×4` (QEMU returns index-scaled off 0/1; cap +12 reads 0x1000 = region length, stride is 4 — 0x1000-stride forms boot-disproven). BAR may sit >4GiB → kernel maps 64KiB window via Mapper at 0xFFFF910000000000 |
+| VirtIO-Blk requests (S11 closed) | PCI 0x1AF4:0x1001/0x1042; features VERSION_1|FLUSH(9); config capacity u64@device_cfg+0 (sectors). Request chain: desc0 header `{type u32, ioprio u32, sector u64}` 16B flags=NEXT → desc1 data (flags=NEXT|WRITE for IN) → desc2 status 1B flags=WRITE. Types IN=0 OUT=1 FLUSH=4 (flush chain omits data desc — malformed flush wedges queue). Status byte: 0 OK → SUCCESS, 1 IOERR → UNSUCCESSFUL, 2 UNSUPP → NOT_SUPPORTED (poisoned 0xFF pre-post). `fs::BlockDevice`: 512B sectors, ≤16 sectors/request over 8KiB bounce, `validate_sector_range` gate before any DMA. BAR window at 0xFFFF910000100000 |
+| DHCP client (`net::dhcp`) | DISCOVER/REQUEST builders (300B BOOTP, broadcast flag, opts 53/50/54/55); `parse_reply` bounds-checked (cookie/op/yiaddr/type); stack accepts any dst while unconfigured (ip==0.0.0.0) for unicast offers; paced resends in kernel (≤5) |
+| Block IRP driver (M8.2) | `BlockIrpDriver<D: BlockDevice>`: range-validated (`validate_io_range`), sector-stepped transfers via caller scratch (partial-sector read-modify-write), always exactly-once `complete_irp` (EOF→info=bytes-done, range errors→info=0). Boot: FAT32 mount + HELLO.TXT read + FSInfo-sector IRP read on virtio-blk |
+| FAT32 write path (M15, v1.0 final) | `create_root_file` (truncate-replace: old entry marked deleted, clusters leaked v1 per S11b): first-fit cluster alloc, FAT chain entries in both FATs, zero-padded tail sector, root-dir slot search; invalid names (slash/long/empty) rejected `INVALID_PARAMETER` pre-write. Flush chain is header+status only (data desc on FLUSH wedges queue — boot-proven). Stale-completion drain before submit + separate flush spin budget (host fsync latency) |
+| File Explorer (post-v1.0) | `win32k::explorer`: bounded snapshot state (`ExplorerState`, ≤32 entries, 48B display path) — selection wrap/Home/End/PgUp/PgDn, type-ahead, Enter=activate, Backspace=parent; layout `path_bar_rect`/`list_rect`/`details_rect`/`row_rect` relative to the window frame + scroll-aware `entry_at`. Key-ring codes: printable ASCII + `\r`/BS/Tab + `KEY_UP..KEY_PGDN` (0x80–0x87, mapped in kernel PS/2 drain from extended VKs). Backed by `Fat32Volume::list_dir` (≤32 entries; root forms `""`/`"/"`/`"\\"`; file-as-dir → `INVALID_PARAMETER`, missing → `OBJECT_NAME_NOT_FOUND`) + `read_file` preview (≤192B sanitized). Kernel renders only on Explorer∩Damage; failures degrade to `(no FAT32 volume)` preview, never panic |
+| Desktop compositing overhaul (post-v1.0) | Backbuffered presentation: desktop renders into a dedicated BSS backbuffer (1920×1080×32bpp cap, sliced to validated GOP total) and presents via `win32k::fb::copy_damage_to_framebuffer` (damage-union rect, row-wise copy, clamped, undersized→0). Cursor sprite (16×20 outlined arrow) composites last into the backbuffer over restored scene (old-cursor rect always in damage → no trails). Drag bounds: `Shell::with_drag_bounds` + `clamp_window_pos_in` keep whole windows inside `[0,fb_w)×[0,desktop_bottom)` (taskbar excluded), grab offset preserved. Chrome: gradient title (frame-relative strips), inner pinstripe, focus-tinted border/title (focused blue `0x1F4E9E`), title buttons 16×12 at `TITLE_BUTTON_*` offsets shared by `fb` paint + `window::{close,minimize}_button_rect` hit tests (click hides; Start reopens). Explorer layout adds `HEADER_H`/`STATUS_H` strips + scrollbar; preview via `explorer::wrap_text_into` (sanitize + word wrap, hard-split only >width words). Focus changes damage old+new windows; UI-consumed presses latch to release |
+| Layered compositor + apps (post-v1.0 overhaul) | Strict layer order into backbuffer clipped to damage: wallpaper gradient + desktop icons → windows back-to-front (frame+contents per window, Visible∩Damage gated; hidden windows paint nothing) → taskbar (gated) + Start menu → cursor last. Cursor damage footprint padded 1px (`cursor_rect` = sprite+outline bounds) — unpadded outline pixels were the 1px black-trail defect. Input: every-iteration bounded poll drains (kbd 16/mouse 48) + IRQ drains; UI-consumed presses latch to release (`ui_press_active`). Explorer layout v2: `toolbar_rect`/`toolbar_button_rect` (Back/Up/Refresh/New File), `sidebar_rect`/`sidebar_item_rect` (Quick Access/C:/RamDisk), list/details offset accordingly; source switching via `with_explorer_dev` (VirtIO-Blk static dev or RAMDISK_DATA slice). Terminal commands (`term_exec`): help/ls/cat/write/rm over `list_dir`/`read_file`/`create_root_file`/`delete_root_file` (args uppercased for 8.3), ps (scheduler states), mem (FRAME_ALLOCATOR stats), net (DHCP/ARP statics), uptime/clear/echo. Notepad: `win32k::notepad::NotepadState` (1KiB bounded), Save button rect `notepad_save_rect`, FAT32 load/save NOTEPAD.TXT |
+| Layered compositor v2 + Win11 theme (post-v1.0 overhaul) | Strict layer order into backbuffer clipped to damage: 3-stop wallpaper + desktop icons → windows back-to-front (frame + contents per window, Visible∩Damage; hidden = nothing) → taskbar (gated; centered group Start+pills, tray DISK/NET/clock facets, pill indicators) → Start menu (floating panel centered on Start, Pinned header, icon-tile rows, USER/POWER footer; hover domain includes power=4) → cursor last. Window elevation shadow (+6/+8, damage grown accordingly; menu shadow rect likewise). Cursor damage footprint padded 1px for outline. Rounded window corners (fb radius const `WINDOW_CORNER_RADIUS`, cut via `window_corner_cut` in all frame fills). Fast fills: `fill_rect_gop` row-chunk writes wired into wallpaper. Present = per-damage-rect blits (no bounding union). Contents gated per line/row by damage union. Explorer v2 layout: `toolbar_*` (Back/Up/Refresh/New File), `sidebar_*` (Quick Access/C:/RamDisk; source via `with_explorer_dev`), `entry_icon` type glyphs. Terminal `term_exec` commands over FAT32/scheduler/allocator/net statics (args uppercased 8.3). PS/2 config-read race guard `PS2_CONFIGURING` (IRQ1 drain suppressed during controller config; release-only deterministic steal). Boot images use the **release** kernel (debug also built/verified) |
+| LiberNT adoption (post-v1.0) | Semantics-only cross-checks vs `LiberNT/LiberNT@master` (ReactOS fork; raw/API fetched, GPL headers — no code copied): ntdll exports `Zw*` aliases for every `Nt*` stub (same SSDT numbers/signatures; kernel-side SSDT 5–7 now mirrored in ntdll numbers+stubs); NTSTATUS values corrected (§2) + 9 additions from `sdk/include/psdk/ntstatus.h`; namespace seed `\??`→`\DosDevices`; synthetic hive gains `Machine\SYSTEM\Select`+`ControlSet001`; `drivers::nvme` probe-only CAP decode reconciled to `stornvme/nvme.h` spec layout (ASQ 0x28/ACQ 0x30, TO@31:24, DSTRD@35:32, NSS@47:36) — no MMIO/queues yet; DOS timestamps on `RootEntry`/`ExplorerEntry` (`dos_date`/`dos_time`, `format_dos_datetime`) |
+| Win11 overhaul wave 3 (post-v1.0) | New workspace crates `crates/ntgfx` (`PixelSink` u32 `0x00RRGGBB`, `blend_over`, rounded/gradient/blur/shadow), `crates/ntfont` (6×8 stroke glyphs, `GlyphSink`, text metrics), `crates/ntui` (widgets over ntgfx+ntfont); win32k modules `wallpaper` (Bloom themes; bounded BMP subset 24/32bpp BI_RGB with spec row padding, `BmpInfo` incl. `bpp`), `settings`, `calculator` (milliunit fixed-point); `icons::Icon32` coverage masks (255/128 halo); `gdi::fill_glass_panel`/`fill_rounded_rect_clipped`; `monitor::Series`/`sparkline_bars`; `shell::note_title_click` + snap rects; explorer command bar + 5-item sidebar; startmenu `PINNED_APPS` = 6. Kernel-side: 1280×800 wallpaper cache static; early-boot PT pool 16 tables (32 MiB image cap); `WINDOW_TITLE_H` 18→24, `TITLE_BUTTON_Y` 3→6 (win32k frame geometry); LAPIC tick ≈100 Hz basis for seconds + double-click scaling; CMOS RTC (`0x70/0x71`) tray date. Follow-up fix round (same day): hide-damage covers full shadow extent (`window_gone_rect` +6/+8) so closed windows leave no stale strips; `PixelSink::fill_rect_fast` default+`GopSink` override (row-chunk fills, run-batched `draw_text`, corner-span `fill_rect_window`) + wallpaper row-memcpy for drag smoothness — internal-only, no ABI/layout changes. Polish round (same day): floating taskbar bar (690×36, `fb_h-44`, radius 12; maximized reserve 44), Start search field, Explorer proportional columns (Name/Date/Type/Size) + live search-filter state (`feed_search`/`entry_matches_query`), window corner radius 12 (cut<7, AA band <12), Bloom depth post-process (vignette+glow, integer-only). Fluent overhaul (same day): pre-rasterized Segoe/Consolas AA glyph atlas (`crates/ntfont/assets/*.bin`, PIL-generated, zero-alloc `BlendSink` runtime; stroke API retained for ntui), SDF AA rounded rects + feathered drop shadows (`gdi`), blurred Mica backdrop cache (320×200 downscale+box blur at theme load), floating glass-island dock (logo/search-pill/pills + tray islands, 12px radius), frameless neutral chrome + caption hover pills, Explorer titlebar tab pill. Fluent overhaul (same day): pre-rasterized Segoe/Consolas AA glyph atlas (`crates/ntfont/assets/*.bin`, PIL-generated from system TTFs, zero-alloc `BlendSink` runtime; stroke API retained for ntui), SDF AA rounded rects + feathered shadows (`gdi`), blurred Mica backdrop cache (320×200 downscale+box blur at theme load), floating glass-island dock (logo/search-pill/pills + tray islands, 12px radius, dynamic tray width), frameless neutral chrome (36px titlebar, 44px caption buttons) + caption hover pills, Explorer titlebar tab pill. Fluent precision pass (same day): pre-rasterized Segoe/Consolas AA atlas (`crates/ntfont/assets/*.bin`, PIL-generated, zero-alloc `BlendSink` runtime), SDF AA rounded rects + feathered shadows (`gdi`), blurred+tinted Mica caches (320×200, recomputed on theme/transparency change), glass-island dock (logo/search-pill/pills + dynamic tray island), 36px titlebars with 44px caption buttons, corner radius 8 (cut<3, AA band shade−10). No SSDT/NTSTATUS changes |
+| Win11 reference match (post-v1.0, subagent wave) | `win32k::theme` palette/geometry consts + `lerp_color`/`shade`; `win32k::icons::Icon16` glyph set (folder/file-text/file-bin/generic/apps/gear/power/wifi/disk/star/search) blitted in desktop tiles, Start tiles, taskbar pills, Explorer rows (by `entry_icon` class D/T/B/F); `win32k::startmenu` search state (query filter over pinned apps, selection wrap, Launch/Close actions, Power never from keys); `win32k::terminal::parse_command` pure parser (kernel executor unchanged); `win32k::monitor` formatters + `MetricsCache::changed_fields` dirty groups; `win32k::explorer` breadcrumb `path_segments`/`size_column_x`/`sidebar_selected_item`; DOS timestamps on `RootEntry`/`ExplorerEntry` (`dos_date`/`dos_time`, `format_dos_datetime`); window maximize state + `raise_to_top` + true z-order iteration in the compositor; Shell drag threshold (3px Manhattan engage latch) |
+| High-precision rendering pass (post-v1.0, internal only — no ABI/layout changes) | Cursor: `fb::draw_cursor` SDF polygon arrow (14×24px in a 24×34 damage box, `CURSOR_W`/`CURSOR_H`), feathered outline + offset soft shadow via new `PixelSink::get_pixel` (default `None`; `GopSink` override). Window/panel corners: circular arc coverage256 (radius 8 in `fb`, arbitrary radius in `gdi::fill_rounded_rect_clipped`), 1px AA band with coverage-proportional shade — replaces the triangular cut + flat band. `ntfont::BlendSink::bounds()` default method `(i32::MAX, i32::MAX)` enables glyph-rect clipping in `draw_text_aa` (kernel `AaSink` implements it; default sinks keep per-pixel `in_bounds`). Kernel `draw_icon32_bg` bilinear coverage sampling; `fill_mica_client` row-run pattern fills. No SSDT/NTSTATUS/struct changes |
+| RustyFiles 1:1 Obsidian Glass GUI (2026-12-15, live-QEMU VERIFIED, internal binary asset & compositor contracts — no SSDT/NTSTATUS/ABI changes) | **Font atlas (`crates/ntfont/gen_atlas.py`, `assets/*.bin`)**: 13 pre-baked AA glyph atlases (`118 KB` total, zero-alloc): Segoe UI Regular (`12/13/14/16/20/24`), true Windows 11 Semibold `seguisb.ttf` (`12/13/14/16/20`), Consolas Mono (`13/14`). **8×-supersampled icon atlases (`win32k/gen_icons.py`, `rf_icons.rs`, `win32k/assets/*.bin`, `67,200 B` total, compile-time size-tested)**: `rf_mono16.bin` = 56 × 16×16 8-bit alpha (`14,336 B`), `rf_color20.bin` = 10 × 20×20×4 RGBA8888 (`16,000 B`), `rf_apps32.bin` = 9 × 32×32×4 RGBA8888 (`36,864 B`). **Glass compositor (`win32k::rf_theme`, `rf_gfx`)**: neutral obsidian palette (`#0C0C0D`/`#080809`/`#101012`/`#141416`, accents `#B88CFF`/`#FF6B1A`), direct `PixelSink` read-modify-write alpha blending, Q8 SDF rounded fills & 1px specular borders, bilinear 3-pass Gaussian backdrop (`rf_wallpaper::blur_wallpaper_3pass` 320×200), Q12 interpolated 2-ribbon Obsidian Silk wallpaper + 12 aspect-correct gallery artworks. **Shell & Explorer (`win32k::rf_explorer`, `rf_shell`, `kernel/src/main.rs`)**: shared hit-test + render geometry for 40px tabbar, 46px nav+Omnibar, transparent sidebar (`Home/Pinned/Drives/Tags/Recycle Bin/Settings` flush with 34px status bar), Lucide command bar, 4-col List View, 4×3 Thumbnail Grid + letterboxed Details Pane (`RfExplorerUi`), Settings + vivid-orange dark-knob switch + Toast, flush Dock/Tray (`DOCK_H=46`, `TRAY_H=44`), Start Menu, Spotlight Quick Search, Control Center (`RfControlCenterState`). Reference tokens audited against `rustyfiles-main/crates/rf-app/src/{theme.rs,liquid.rs,dock/look.rs}`. Zero SSDT/NTSTATUS/ABI struct changes |
+| WoW64 compat spike (2026-12-15, boot-verified execution) + PE32 loader support + GTA III audit | **Compat execution proven live**: GDT slot 7 user compat-code descriptor (`SELECTOR_USER_COMPAT_CODE`=0x38, flags G|D|L=0), user-data slot 2 now D=1 (`FLAGS_DATA_32`, ignored in 64-bit mode); synthetic PE32 spike (`ldr::synthetic32`) enters via iretq compat CS with IOPL=3, writes COM1 markers from ring 3, calls real `NtWriteFile` through `int 0x2E`, terminates cleanly (switch-back). Int-0x2E gate (`nt::entry::wow64_int2e_entry`, DPL3): CPU pushes 5 zero-extended qwords `[EIP,CS,EFLAGS,ESP,SS]` (= iretq frame, measured on TCG); convention EAX=num, EBX/ECX/EDX/ESI/EDI/EBP=args1-6, stack args7-8 probe-copied; `wow64_marshal` (host-tested) sign-extends only TerminateProcess arg1. SSDT 9 `NtQueryTickCount` added (see §1). Synthetic kernel32 expanded 6→44 exports (64-bit) and a **32-bit thunk DLL** (`build_kernel32_32_image`, 76 exports, stdcall over int 0x2E) with a boot-proven 32-bit test exe; SSDT 10–17 file/memory/module/time services. GTA III import scoreboard = **172/172 resolved — every import by name** (host test, either DLL; USER32 milestone + stub-DLL milestone added synthetic user32/mss32/advapi32/ole32/winmm/ddraw/dinput8/d3d8). Remaining blockers: real compat threads (cdvd worker thread is the immediate wall; fake sync handles today), D3D8/DDRAW/DInput8 device implementation. PE32 DllMain sequencing + TLS parsing are done (loader stub + tls_callbacks_ex); alloc commit semantics completed (see row below) |
+| PE32 (i386) loader support + GTA III audit (2026-12-15; parse/plan/resolve only — no execution) | `ldr::pe` generalized: `PeInfo.is_64`/`machine` (AMD64↔PE32+ 0x20B, I386 0x14C↔PE32 0x10B enforced pairings; PE32 ImageBase u32@28, NumDirs@92, Dir@96), HIGHLOW (type 3) relocations alongside DIR64, `resolve_imports_ex(is_64)` (4-byte thunks, ordinal flag 0x80000000, >u32::MAX resolver addr → `STATUS_NOT_SUPPORTED`, 512-descriptor cap), `tls_callbacks_ex(is_64)` (PE32 AddressOfCallBacks u32@12). Verified against real `gta3.exe` (PE32 i386, 13 sections, 172 imports/10 DLLs, 69,344 HIGHLOW + 13 out-of-image tail fixups documented in `target/GTA3_AUDIT.md`). Kernel gate: `load_image_into` rejects `!is_64` with `STATUS_NOT_SUPPORTED` + serial log (no WoW64 in this kernel); exe resolver logs `LDR: unresolved import dll!name/#ord` on every miss. Blockers: WoW64 execution layer, 113 non-DirectX Win32 imports (vs 6 synthetic kernel32 exports), Direct3D8/DDRAW/DInput8 COM, Miles mss32, Win32 threads. No SSDT/NTSTATUS/struct changes |
+| Ring-3 preemption + watcher (M13.6) | User thread scheduler-registered (101@16) ⇄ watcher (11@17) via tick Preempt (delivery on TSS.RSP0 user kernel stack; EOI before switch). Watcher: `ke::Event` wait → scheduler.block + hand-back; tick hook signals+wakes at threshold. Invariants: (a) scheduler-update+switch pairs under `cli` (tick between them preempts off wrong stack — boot-proven wedge); (b) first-entry threads `sti` at entry (prepared-frame ret skips wrapper epilogue); (c) finished threads re-park Blocked, never `halt_forever` (prio-17 halt-spin starves user by quantum self-renewal); (d) blocking syscall polls re-enable interrupts in bounded windows (FMASK-masked forever starves tick); (e) phase resync (terminate+wake+mark main) under `cli` immediately after terminate switch-back |
+| Multi-thread ring-3 + teardown (M14) | Two ring-3 threads (101/102) share one CR3 (own kernel stacks, user stacks, TEBs; same PEB/handles); tick rotates by quantum; `arm_user_resume(id)` sets TSS.RSP0 (delivery_stack_value) + terminate-resume=next live user peer or main — recomputed in the terminate service (scheduler slot freed there; stale resume→self-switch wedge boot-proven+fixed). Watcher wait via `WaitQueue` enqueue-under-cli before block; tick dequeues (`signal_one`)+wakes (no lost wakeups). Teardown: VM regions freed, std handle closed, all logged frames freed (`FrameLog` ranges recorded at alloc incl. PT pages; overflow reported) |
+| Scheduler preemption (S7) | `mark_running`/`switch_to` keep scheduler.current synced across cooperative switches; tick Preempt switches from IRQ context **after EOI** (`hal::cpu::send_eoi` before `context_switch_from_irq`) — without it the vector stays in-service and blocks re-delivery (deadlock). Priority: higher Ready preempts next tick; quantum 6 ticks rotates equal levels; hog (prio12) monopolizes bounded by tick-target (starvation-aware) |
+
+No new SSDT syscalls in M12: AFD is an internal layer over the stack
+API (ob-backed AFD objects are future work, S15e).
+
+---
+
+## 4. Planned ABI Surfaces (not yet defined — do not invent layouts early)
+
+PE headers (`IMAGE_DOS_HEADER`…, `ldr/`), `IO_STATUS_BLOCK`, IRP
+(`io/`), `OBJECT_ATTRIBUTES`, SSDT entries (`nt/`), handle-table entries
+(`ob/`), security descriptors/SIDs (`se/`), TEB/PEB views (`ps/`).
+Each lands here — with size/offsets + reference file — in the same change
+that implements it.

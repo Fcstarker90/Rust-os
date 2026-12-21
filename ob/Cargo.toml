@@ -1,0 +1,12 @@
+﻿[package]
+name = "ob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Object Manager: refcounted object headers, namespace, per-process handle tables (M5)."
+
+[dependencies]
+ke = { path = "../ke" }
+ntabi.workspace = true
+se = { path = "../se" }

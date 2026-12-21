@@ -1,0 +1,10 @@
+﻿[package]
+name = "se"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Security Reference Monitor basics: SIDs, access tokens, DACL evaluation (M5)."
+
+[dependencies]
+ntabi.workspace = true
