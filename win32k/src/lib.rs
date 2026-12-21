@@ -16,6 +16,7 @@ extern crate std;
 
 pub mod calculator;
 pub mod d3d8_sw;
+pub mod devmgr;
 pub mod eventviewer;
 pub mod explorer;
 pub mod fb;
@@ -40,6 +41,11 @@ pub mod wallpaper;
 pub mod window;
 
 pub use calculator::{CalcError, Calculator, MAX_EXPR};
+pub use devmgr::{
+    class_name as dm_class_name, detail_rect as dm_detail_rect, draw_device_manager, fmt_bdf,
+    list_rect as dm_list_rect, refresh_rect as dm_refresh_rect, row_rect as dm_row_rect,
+    toggle_rect as dm_toggle_rect, visible_rows as dm_visible_rows, DeviceMgrState, DmDeviceInfo,
+};
 pub use eventviewer::{
     category_rect as ev_category_rect, classify as ev_classify, detail_rect as ev_detail_rect,
     draw_event_viewer, fmt_elapsed, list_rect as ev_list_rect, refresh_rect as ev_refresh_rect,
@@ -73,7 +79,7 @@ pub use shell::{
     PointerDelta, Shell,
 };
 pub use taskmgr::{
-    context_menu_item_rect, context_menu_rect, cpu_percent, draw_task_manager,
+    context_menu_item_rect, context_menu_rect, cpu_percent, devices_button_rect, draw_task_manager,
     draw_task_manager_context_menu, end_task_rect, events_button_rect, frames_mb,
     header_rect as tm_header_rect, list_rect as tm_list_rect, mem_percent, perf_graph_rect,
     row_rect as tm_row_rect, tab_rect as tm_tab_rect, thread_name, EndAction, RowKind,

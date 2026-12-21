@@ -685,6 +685,17 @@ def build_app_icons():
         d.rounded_rectangle([92, y - 7, 196 - i * 18, y + 7], radius=7, fill=(232, 236, 245, 235))
     out.append(("EVENTVIEWER", rgba_bytes(im, 32)))
 
+    # 12: Device Manager (graphite squircle + chip with pins)
+    im, d = squircle((40, 44, 52), (18, 20, 26), rim=(160, 170, 190, 80))
+    d.rounded_rectangle([84, 84, 172, 172], radius=18, fill=(184, 140, 255, 255))
+    d.rounded_rectangle([108, 108, 148, 148], radius=10, fill=(255, 107, 26, 255))
+    for px_ in (104, 128, 152):
+        seg(d, px_, 66, px_, 84, w=10, fill=(232, 236, 245, 240))
+        seg(d, px_, 172, px_, 190, w=10, fill=(232, 236, 245, 240))
+        seg(d, 66, px_, 84, px_, w=10, fill=(232, 236, 245, 240))
+        seg(d, 172, px_, 190, px_, w=10, fill=(232, 236, 245, 240))
+    out.append(("DEVMGR", rgba_bytes(im, 32)))
+
     return out
 
 

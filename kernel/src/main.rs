@@ -598,6 +598,15 @@ fn acpi_probe(rsdp_phys: u64) -> Option<hal::acpi::MadtInfo> {
                     serial::write_str("ACPI: MCFG apertures=");
                     serial::write_u64_dec(mcfg.count as u64);
                     serial::write_str("\n");
+                    // SAFETY: statics ours; boot-time single-threaded.
+                    unsafe {
+                        let dst = &mut *core::ptr::addr_of_mut!(MCFG_ENTRIES);
+                        let n = &mut *core::ptr::addr_of_mut!(MCFG_COUNT);
+                        for e in mcfg.entries[..mcfg.count.min(4)].iter() {
+                            dst[*n] = (e.base_address, e.segment_group, e.start_bus, e.end_bus);
+                            *n += 1;
+                        }
+                    }
                 }
             }
             b"FACP" => {
@@ -623,6 +632,13 @@ struct HeapArena([u8; 256 * 1024]);
 
 static mut HEAP_ARENA: HeapArena = HeapArena([0; 256 * 1024]);
 static mut FRAME_ALLOCATOR: mm::FrameAllocator = mm::FrameAllocator::new_empty();
+/// MCFG apertures captured at boot for Device Manager ECAM scans:
+/// (base_address, segment_group, start_bus, end_bus) x4 + count.
+static mut MCFG_ENTRIES: [(u64, u16, u8, u8); 4] = [(0, 0, 0, 0); 4];
+static mut MCFG_COUNT: usize = 0;
+/// Device Manager disabled-device set (packed BDFs, toggle actions).
+static mut DEVMGR_DISABLED: [u32; 32] = [0; 32];
+static mut DEVMGR_DISABLED_N: usize = 0;
 static mut KERNEL_VAD: mm::VadTree = mm::VadTree::new();
 static mut KERNEL_POOL: Option<mm::Pool<'static>> = None;
 
@@ -8955,6 +8971,73 @@ fn refresh_taskmgr_snapshot(
     }
 }
 
+/// Refresh the Device Manager inventory from a live PCIe ECAM scan
+/// over the captured MCFG apertures. ECAM reads go through the
+/// direct-map phys window (valid under any CR3 with kernel half).
+fn refresh_devmgr_snapshot(state: &mut win32k::devmgr::DeviceMgrState) {
+    let mut rows = [win32k::devmgr::DmDeviceInfo::EMPTY; win32k::devmgr::MAX_DEVICES];
+    let mut n = 0usize;
+    // SAFETY: statics ours; ECAM base from validated MCFG entries.
+    unsafe {
+        let ents = *core::ptr::addr_of!(MCFG_ENTRIES);
+        let cnt = (*core::ptr::addr_of!(MCFG_COUNT)).min(4);
+        let disabled = *core::ptr::addr_of!(DEVMGR_DISABLED);
+        let dn = *core::ptr::addr_of!(DEVMGR_DISABLED_N);
+        for &(base, seg, start, end) in &ents[..cnt] {
+            let (devs, found) = hal::pci::enumerate(seg, start, end, |addr, reg| {
+                // SAFETY: ECAM window from ACPI MCFG; dword-aligned reads.
+                unsafe { phys_read_u32(base + addr.ecam_offset(reg)) }
+            });
+            for d in &devs[..found.min(64)] {
+                if n >= rows.len() {
+                    break;
+                }
+                let bdf = ((d.address.bus as u32) << 16)
+                    | ((d.address.device as u32) << 8)
+                    | (d.address.function as u32);
+                rows[n] = win32k::devmgr::DmDeviceInfo {
+                    bdf,
+                    vendor_id: d.vendor_id,
+                    device_id: d.device_id,
+                    class: (d.class_subclass >> 8) as u8,
+                    subclass: (d.class_subclass & 0xFF) as u8,
+                    disabled: disabled[..dn].contains(&bdf),
+                };
+                n += 1;
+            }
+        }
+    }
+    state.set_devices(&rows[..n]);
+}
+
+/// Apply the selected device's Enable/Disable toggle to the kernel
+/// disabled set (serial-logged). Returns true when a toggle ran.
+fn apply_devmgr_toggle(state: &win32k::devmgr::DeviceMgrState) -> bool {
+    let Some((bdf, disable)) = state.toggle_action() else {
+        return false;
+    };
+    // SAFETY: statics ours; single-CPU desktop context.
+    unsafe {
+        let list = &mut *core::ptr::addr_of_mut!(DEVMGR_DISABLED);
+        let n = &mut *core::ptr::addr_of_mut!(DEVMGR_DISABLED_N);
+        if disable {
+            if !list[..*n].contains(&bdf) && *n < list.len() {
+                list[*n] = bdf;
+                *n += 1;
+            }
+        } else if let Some(pos) = list[..*n].iter().position(|&x| x == bdf) {
+            list.copy_within(pos + 1..*n, pos);
+            *n -= 1;
+        }
+    }
+    serial::write_str("DEVMGR: ");
+    serial::write_str(if disable { "disable" } else { "enable" });
+    serial::write_str(" bdf=0x");
+    serial::write_u64_hex(bdf as u64);
+    serial::write_str("\n");
+    true
+}
+
 /// Refresh the Event Viewer snapshot from the hal serial log ring.
 fn refresh_event_snapshot(state: &mut win32k::eventviewer::EventViewerState) {
     let mut raw = [hal::serial::LogEntry {
@@ -9250,6 +9333,17 @@ fn draw_fluent_icon<S: win32k::PixelSink>(
             f.rr(sink, &full, bg, 13, 12, 4, 12, 1, 0x00B8_8CFF);
             f.rr(sink, &full, bg, 19, 9, 4, 15, 1, 0x00B8_8CFF);
             f.rr(sink, &full, bg, 7, 25, 18, 2, 1, 0x00FF_6B1A);
+        }
+        9 => {
+            // Device Manager: chip body + pins + orange core (legacy icon set).
+            f.rr(sink, &full, bg, 11, 11, 10, 10, 2, 0x00B8_8CFF);
+            f.rr(sink, &full, bg, 14, 14, 4, 4, 1, 0x00FF_6B1A);
+            for p in [12i32, 16, 20] {
+                f.line(sink, p, 8, p, 11, 1, 0x00E6_F5FF);
+                f.line(sink, p, 21, p, 24, 1, 0x00E6_F5FF);
+                f.line(sink, 8, p, 11, p, 1, 0x00E6_F5FF);
+                f.line(sink, 21, p, 24, p, 1, 0x00E6_F5FF);
+            }
         }
         _ => {
             // Settings: silver gear teeth + disc, cyan hub.
@@ -11345,8 +11439,9 @@ fn init_desktop() -> ! {
     let settings_h = mk(wm, "Settings", 280, 62, 680, 560);
     let taskmgr_h = mk(wm, "Task Manager", 300, 70, 720, 520);
     let ev_h = mk(wm, "Event Viewer", 260, 60, 760, 540);
+    let devmgr_h = mk(wm, "Device Manager", 300, 70, 720, 520);
     let app_hwnds = [
-        console_h, info_h, explorer_h, notepad_h, calc_h, settings_h, taskmgr_h, ev_h,
+        console_h, info_h, explorer_h, notepad_h, calc_h, settings_h, taskmgr_h, ev_h, devmgr_h,
     ];
     // Clean RustyFiles boot state: File Explorer open & focused in center
     // over the Obsidian Silk wallpaper + Floating Glass Dock + System Tray.
@@ -11357,6 +11452,7 @@ fn init_desktop() -> ! {
     let _ = wm.show_window(settings_h, false);
     let _ = wm.show_window(taskmgr_h, false);
     let _ = wm.show_window(ev_h, false);
+    let _ = wm.show_window(devmgr_h, false);
     let _ = wm.show_window(explorer_h, true);
     let _ = wm.raise_to_top(explorer_h);
 
@@ -11373,6 +11469,7 @@ fn init_desktop() -> ! {
     let mut tm_ctx_open = false;
     let mut tm_ctx_x: i32 = 0;
     let mut event_viewer = win32k::eventviewer::EventViewerState::new();
+    let mut devmgr = win32k::devmgr::DeviceMgrState::new();
     let mut toast_visible = false;
     let mut toast_title: &str = "MacBook Pro wants to send you files";
     let mut toast_l1: &str = "Holiday photos and 2 items  -  1.4 GB";
@@ -11706,6 +11803,10 @@ fn init_desktop() -> ! {
                                 refresh_event_snapshot(&mut event_viewer);
                                 let _ = wm.show_window(ev_h, true);
                                 let _ = wm.raise_to_top(ev_h);
+                            } else if app_id == 9 {
+                                refresh_devmgr_snapshot(&mut devmgr);
+                                let _ = wm.show_window(devmgr_h, true);
+                                let _ = wm.raise_to_top(devmgr_h);
                             } else {
                                 let target =
                                     [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -11749,6 +11850,10 @@ fn init_desktop() -> ! {
                             refresh_event_snapshot(&mut event_viewer);
                             let _ = wm.show_window(ev_h, true);
                             let _ = wm.raise_to_top(ev_h);
+                        } else if app_id == 9 {
+                            refresh_devmgr_snapshot(&mut devmgr);
+                            let _ = wm.show_window(devmgr_h, true);
+                            let _ = wm.raise_to_top(devmgr_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -12001,7 +12106,14 @@ fn init_desktop() -> ! {
                         .filter(|_| wm.hit_test(px, py) == Some(taskmgr_h))
                         .map(win32k::shell::window_rect);
                     if let Some(twr) = twr {
-                        if point_in(win32k::taskmgr::events_button_rect(twr), px, py) {
+                        if point_in(win32k::taskmgr::devices_button_rect(twr), px, py) {
+                            refresh_devmgr_snapshot(&mut devmgr);
+                            let _ = wm.show_window(devmgr_h, true);
+                            let _ = wm.raise_to_top(devmgr_h);
+                            damage.add(twr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(win32k::taskmgr::events_button_rect(twr), px, py) {
                             refresh_event_snapshot(&mut event_viewer);
                             let _ = wm.show_window(ev_h, true);
                             let _ = wm.raise_to_top(ev_h);
@@ -12103,6 +12215,44 @@ fn init_desktop() -> ! {
                                 damage.add(evr);
                                 ui_handled = true;
                                 button_handled = true;
+                            }
+                        }
+                    }
+                }
+                if !button_handled {
+                    // Device Manager: row select / Disable-Enable toggle / Refresh (ECAM rescan).
+                    let dwr = wm
+                        .get(devmgr_h)
+                        .ok()
+                        .filter(|w| w.state == win32k::window::WindowState::Visible)
+                        .filter(|_| wm.hit_test(px, py) == Some(devmgr_h))
+                        .map(win32k::shell::window_rect);
+                    if let Some(dwr) = dwr {
+                        let vis = win32k::devmgr::visible_rows(dwr).max(1);
+                        if point_in(win32k::devmgr::refresh_rect(dwr), px, py) {
+                            refresh_devmgr_snapshot(&mut devmgr);
+                            devmgr.clamp_scroll(vis);
+                            damage.add(dwr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(win32k::devmgr::toggle_rect(dwr), px, py) {
+                            if apply_devmgr_toggle(&devmgr) {
+                                refresh_devmgr_snapshot(&mut devmgr);
+                                devmgr.clamp_scroll(vis);
+                            }
+                            damage.add(dwr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else {
+                            for vr in 0..vis {
+                                if point_in(win32k::devmgr::row_rect(dwr, vr), px, py) {
+                                    devmgr.select(devmgr.scroll + vr);
+                                    devmgr.clamp_scroll(vis);
+                                    damage.add(dwr);
+                                    ui_handled = true;
+                                    button_handled = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -12428,6 +12578,10 @@ fn init_desktop() -> ! {
                             refresh_event_snapshot(&mut event_viewer);
                             let _ = wm.show_window(ev_h, true);
                             let _ = wm.raise_to_top(ev_h);
+                        } else if id == 9 {
+                            refresh_devmgr_snapshot(&mut devmgr);
+                            let _ = wm.show_window(devmgr_h, true);
+                            let _ = wm.raise_to_top(devmgr_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -12497,6 +12651,28 @@ fn init_desktop() -> ! {
                             .select_visible(event_viewer.filtered_count().saturating_sub(1)),
                     };
                     event_viewer.clamp_scroll(vis as usize);
+                    if changed {
+                        damage.add(win32k::shell::window_rect(w));
+                    }
+                }
+                KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
+                drained += 1;
+                continue;
+            }
+            if wm.focused() == devmgr_h && matches!(c, 0x80 | 0x81 | 0x84 | 0x85 | 0x86 | 0x87) {
+                // Device Manager owns navigation keys while focused.
+                if let Ok(w) = wm.get(devmgr_h) {
+                    let vis =
+                        win32k::devmgr::visible_rows(win32k::shell::window_rect(w)).max(1) as i32;
+                    let changed = match c {
+                        0x80 => devmgr.move_selection(-1),
+                        0x81 => devmgr.move_selection(1),
+                        0x86 => devmgr.move_selection(-vis),
+                        0x87 => devmgr.move_selection(vis),
+                        0x84 => devmgr.select(0),
+                        _ => devmgr.select(devmgr.devices().len().saturating_sub(1)),
+                    };
+                    devmgr.clamp_scroll(vis as usize);
                     if changed {
                         damage.add(win32k::shell::window_rect(w));
                     }
@@ -13258,6 +13434,8 @@ fn init_desktop() -> ! {
                     Some(win32k::rf_icons::AppIcon::TaskManager)
                 } else if h == ev_h {
                     Some(win32k::rf_icons::AppIcon::EventViewer)
+                } else if h == devmgr_h {
+                    Some(win32k::rf_icons::AppIcon::DeviceManager)
                 } else {
                     None
                 };
@@ -13623,6 +13801,10 @@ fn init_desktop() -> ! {
                             &dmg_union,
                         );
                     }
+                } else if h == devmgr_h {
+                    win32k::devmgr::draw_device_manager(
+                        &mut sink, wr, &devmgr, &rf_pal, &dmg_union,
+                    );
                 } else if h == ev_h {
                     win32k::eventviewer::draw_event_viewer(
                         &mut sink,

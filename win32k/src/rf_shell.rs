@@ -1315,6 +1315,7 @@ pub fn pinned_app_icon(app_id: usize) -> AppIcon {
         6 => AppIcon::Gta3,
         7 => AppIcon::TaskManager,
         8 => AppIcon::EventViewer,
+        9 => AppIcon::DeviceManager,
         _ => AppIcon::from_index(app_id),
     }
 }

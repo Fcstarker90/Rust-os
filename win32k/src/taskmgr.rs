@@ -528,6 +528,16 @@ pub fn events_button_rect(win: ClipRect) -> ClipRect {
     }
 }
 
+/// Footer-left "Devices" launcher button (opens Device Manager).
+pub fn devices_button_rect(win: ClipRect) -> ClipRect {
+    ClipRect {
+        x: win.x + 14 + 118 + 8,
+        y: win.y + win.h - FOOTER_H + 8,
+        w: 96,
+        h: 32,
+    }
+}
+
 pub fn end_task_rect(win: ClipRect) -> ClipRect {
     ClipRect {
         x: win.x + win.w - 14 - 118,
@@ -628,9 +638,12 @@ pub fn draw_task_manager<S: PixelSink>(
             draw_performance(sink, win, state, pal, clip, face12, face13s, face20s)
         }
     }
-    // Footer-left launcher: Event Viewer (ghost button, both tabs).
+    // Footer-left launchers: Event Viewer + Devices (ghost buttons).
     let evb = events_button_rect(win);
     fill_rounded_rect_blend(sink, evb, 8, 0x00FF_FFFF, 14, clip);
+    let dvb = devices_button_rect(win);
+    fill_rounded_rect_blend(sink, dvb, 8, 0x00FF_FFFF, 14, clip);
+    draw_text_vcenter(sink, dvb.x + 16, dvb, "Devices", pal.text, face13s, clip);
     draw_text_vcenter(
         sink,
         evb.x + 12,
