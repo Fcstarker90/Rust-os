@@ -1307,6 +1307,17 @@ pub fn rf_start_rec_rect(fb_w: i32, fb_h: i32, idx: usize) -> ClipRect {
     }
 }
 
+/// Pinned-app id -> atlas icon. Ids 0..=5 track the `AppIcon`
+/// discriminants; 6 is the GTA III launcher (atlas 9) and 7 is
+/// Task Manager (atlas 10).
+pub fn pinned_app_icon(app_id: usize) -> AppIcon {
+    match app_id {
+        6 => AppIcon::Gta3,
+        7 => AppIcon::TaskManager,
+        _ => AppIcon::from_index(app_id),
+    }
+}
+
 /// Render the 1:1 Pic-5 Obsidian Glass Start Menu.
 pub fn draw_rf_start_menu<S: PixelSink>(
     sink: &mut S,
@@ -1416,12 +1427,7 @@ pub fn draw_rf_start_menu<S: PixelSink>(
             fill_rounded_rect_blend(sink, tile, RADIUS, 0x00FF_FFFF, 18, clip);
             stroke_rounded_rect_blend(sink, tile, RADIUS, 0x00FF_FFFF, 24, clip);
         }
-        // Pinned id 6 is the GTA III launcher (icon index 9 in the atlas).
-        let tile_icon = if app_id == 6 {
-            AppIcon::Gta3
-        } else {
-            AppIcon::from_index(app_id)
-        };
+        let tile_icon = pinned_app_icon(app_id);
         draw_app_icon(
             sink,
             tile.x + (tile.w - 32) / 2,
@@ -1697,7 +1703,7 @@ pub fn draw_rf_quick_search<S: PixelSink>(
             rr.x + 12,
             rr.y + 5,
             22,
-            AppIcon::from_index(app_id),
+            pinned_app_icon(app_id),
             255,
             clip,
         );

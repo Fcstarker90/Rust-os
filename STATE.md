@@ -11,7 +11,7 @@ verification = target builds + layout asserts + host tests).
 
 **Status: 🎉 v1.0 COMPLETE — M0–M15 `VERIFIED` by QEMU+OVMF boot
 (2026-12-12/13) + RustyFiles 1:1 Obsidian Glass GUI Overhaul `VERIFIED`
-(live QEMU boot 2026-12-15), 560 host tests green.** Full serial boot observed
+(live QEMU boot 2026-12-15), 568 host tests green.** Full serial boot observed
 repeatedly (3/3 final v1.0 runs): UEFI → kernel → HAL/ACPI → MM → KE
 tick/scheduler preemption → OB/SE → NT SSDT smokes → IO/FAT32 on
 RAM-disk **and** VirtIO-Blk (create/write/flush/remount-readback) →
@@ -202,6 +202,7 @@ Host facts at Phase 0 (verified on this machine, 2026-12-12):
 | 2026-12-21 | **GTA III visible + playable zero-GDB** (software D3D8 rasterizer renders menu → loading → intro cutscene/gameplay to GOP) | ✅ **New `win32k::d3d8_sw`** — pure integer (zero FP) 640×480 D3D8 rasterizer: incremental barycentric interpolation (per-triangle gradients, adds per pixel), perspective-correct `u/w,v/w,1/w` for XYZ vertices (RHW sprites skip the divide), Z-buffer, alpha test/blend, DXT1/3/5 + P8 + 16/32-bit texture decode, capped-mip texture pool (256²) with **free-list pool allocator + LRU eviction** for textures/VBs/IBs (replaces cursor-wrap that overwrote live splash/font textures; 9 host tests incl. `texture_pool_never_wraps_over_actively_drawn_texture`, `fully_offscreen_triangles_are_rejected_not_hung`, `perspective_correct_uv_beats_affine`, `upload_downscale_mapping_is_exact_nearest`). Kernel arena (`d3d8_sw_dispatch`, SSDT 41 ops 0–22): 32 MiB texture pool (fallback 16/8 MiB) + 4 MiB VB / 2 MiB IB / 4 MiB scratch, `Present` blits 4:3-letterboxed to the 1280×800 GOP and drains PS/2 into the compat DirectInput/window queues. **Bugs found+fixed en route**: (1) `DrawIndexedPrimitiveUP` stub marshalling was shifted by one slot (edx=prim_count, stack args=stride/junk) silently dropping every indexed-UP draw — rewritten (`num_verts`→edx, `prim_count`→esi, `idata`→edi, `ifmt`→ebp, stack7/8=`vdata`/`stride`) + byte-exact regression asserts in `ldr` tests; (2) fully off-screen triangles (negative screen max cast to `usize`) hung the pixel loop forever at the first 3D frame (GDB: RIP pinned in `raster_tri`, px counter ~2^64) — clamp now in signed space; (3) wild/near-plane spike vertices rejected in `fetch_vertex`; prim-count cap 2^18; fast `div255`. **Live zero-GDB QEMU verification** (800 MiB `blk-test.img`, `GTA3GO.TXT` auto-launch, monitor `sendkey ret` ×2): boot → frontend menu (pixel-correct) → Start New Game → Liberty City load (1920 houses/textures streamed, splash + progress bar) → `Creating player: 0` → **`gs=9` presents flowing** (>1080 presents logged, ~25 presents/s guest-time in cutscene) with intro-cutscene frames rendered to GOP (bank exterior, actor close-ups, newspaper prop) — screenshots visually audited. Known remaining polish: no backface culling (overdraw), linear (non-perspective) Z, texture LRU eviction can garble cold cutscene textures under thrash, lighting is vertex-diffuse only. **Final suite**: `cargo fmt --all` ✅, `cargo test` ✅ **560 passed, 0 failed**, release `ntoskrnl` + `uefi-bootloader` ✅, `esp.img` repacked. Tools now locate QEMU via `$QEMU_BIN`/PATH (no machine paths in repo) |
 
 | 2026-12-21 | **Public-repo legal remediation** (font redistribution risk eliminated) | ✅ Audit of all tracked files + full history: no reference trees, game data, executables, secrets, or `.ttf` files ever committed; icons/logo are original procedural drawings. **Risk found**: the 13 `crates/ntfont/assets/*.bin` atlases were rasterized from proprietary Segoe UI/Consolas (Microsoft font licenses forbid redistribution of derived bitmaps). **Fix**: vendored OFL variable fonts (`Inter-Variable.ttf` + `JetBrainsMono-Variable.ttf` with their OFL licenses in `crates/ntfont/vendor/`), `gen_atlas.py` now builds from them (named variations Regular/SemiBold), all 13 atlases regenerated (~136 KB); docs updated (AGENTS/HANDOFF/README/ntfont lib.rs). Old Segoe-derived atlases purged from git history (filter-branch) + force-push so they are no longer fetchable; accidentally-tracked `win32k/target/` QA snapshots untracked + gitignored. Verification: `ntfont` 28/28 + `win32k` 274/274 host tests pass; full-history scan shows no Segoe/Consolas `.bin` blobs except the new OFL ones |
+| 2026-12-21 | **Task Manager app** (Processes + Performance, Start/search/taskbar access) | ✅ **New `win32k::taskmgr`** (pure logic + Obsidian Glass rendering, host-tested): Processes tab lists desktop windows (hide = End Task) + scheduler threads (name/PID/status/priority; TerminateThread for user threads id>=100 only, system threads guarded); Performance tab shows CPU% (busy-tick sampling: `kernel_tick_hook` counts ticks with a user thread running into `TICKS_BUSY`, % = Δbusy/Δtotal), 60-sample CPU graph (reuses `monitor::Series`), physical memory used/total MB + bar (`mm::FrameStats`), and uptime. New `ke::Scheduler::snapshot()` (keyed rows, host-tested). Access: pinned Start app id 7 "Task Manager" (tile + Quick Search + keyboard Launch), taskbar/dock right-click context menu (new `draw_task_manager_context_menu`), Delete key ends selected task. New app icon #10 (`gen_icons.py` TASKMGR activity bars, atlas 10→11 icons, `AppIcon::TaskManager`, `rf_shell::pinned_app_icon`). Kernel: `refresh_taskmgr_snapshot` fed 1 Hz while visible (scheduler snapshot + `FRAME_ALLOCATOR.stats()` + tick counters); zero new SSDT indices. **Verification**: `cargo fmt --check` ✅, `cargo test` ✅ **568 passed** (560 + 8 new), debug+release `ntoskrnl` ✅, `uefi-bootloader` ✅, `rf_visual_snapshots` re-rendered + visually inspected (scene4 Start grid shows Task Manager tile; new scene5 Processes/Performance renders clean), canonical `boot_test.py --seconds 90` ✅ (GUI-OK + FILE-OK, desktop reached, no BugCheck; debug slow-compose lines at baseline under host load), pristine `blk-test.img` (no GO marker) + release `esp.img` regenerated |
 
 ## Active Stubs
 
@@ -241,7 +242,7 @@ First `STATUS_NOT_IMPLEMENTED`-returning functions landed in M6 (`nt/src/vm.rs` 
 ## Next Planned Task (resume point for `"continue"`)
 
 1. **🎉 v1.0 COMPLETE (2026-12-13): M0–M15 `VERIFIED`** + **RustyFiles 1:1
-   Obsidian Glass GUI Overhaul (`VERIFIED`, live QEMU 2026-12-15)** — **560 host
+   Obsidian Glass GUI Overhaul (`VERIFIED`, live QEMU 2026-12-15)** — **568 host
    tests passing**, `ntoskrnl` + `uefi-bootloader` + `target/esp.img` +
    `target/blk-test.img` built cleanly, 4×1280×800 `GopSink` PNG snapshots
    visually verified PASS, and live QEMU boots audited (`boot_test` clean +
@@ -268,6 +269,14 @@ First `STATUS_NOT_IMPLEMENTED`-returning functions landed in M6 (`nt/src/vm.rs` 
       texture-eviction artifacts on cold cutscene textures under pool
       thrash, vertex lighting beyond diffuse, and retiring the gated
       `GTA3ALLOC`/`GTA3EXIT`/`GTA3FILE` trace logs.
+   - **Task Manager** (`VERIFIED` host-side 2026-12-21, see Verification Log):
+     Start pinned id 7 / Quick Search / dock right-click menu; Processes
+     (End Task: hide window / terminate user thread) + Performance
+     (CPU% busy-tick graph, memory used/total, uptime). Next core-utility
+     candidates (pick on user direction): **Device Manager** (PCI device +
+     driver inventory from HAL PCIe scan), **Disk Cleanup / Properties**
+     (FAT32 volume stats, safe delete of junk files), **Event Viewer**
+     (ring-buffer kernel/serial log viewer).
 2. **Post-v1.0 Backlog** (unstarted/optional, in stub-ledger order):
    generalized N-process scheduling (per-process VM tables, resource
    wait queues); FAT32 LFN + cluster freeing (S11b); layered IRP

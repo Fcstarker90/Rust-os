@@ -17,7 +17,7 @@ pub const FILE_ICON_COUNT: usize = 10;
 
 pub const APP_ICON_SIZE: usize = 32;
 pub const APP_ICON_BYTES: usize = APP_ICON_SIZE * APP_ICON_SIZE * 4;
-pub const APP_ICON_COUNT: usize = 10;
+pub const APP_ICON_COUNT: usize = 11;
 
 static MONO_ATLAS: &[u8] = include_bytes!("../assets/rf_mono16.bin");
 static FILE_ATLAS: &[u8] = include_bytes!("../assets/rf_color20.bin");
@@ -112,6 +112,7 @@ pub enum AppIcon {
     Ferry = 7,
     Start = 8,
     Gta3 = 9,
+    TaskManager = 10,
 }
 
 impl AppIcon {
@@ -126,7 +127,8 @@ impl AppIcon {
             6 => Self::Search,
             7 => Self::Ferry,
             8 => Self::Start,
-            _ => Self::Gta3,
+            9 => Self::Gta3,
+            _ => Self::TaskManager,
         }
     }
 }

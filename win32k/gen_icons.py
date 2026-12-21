@@ -668,6 +668,16 @@ def build_app_icons():
     d.rounded_rectangle([62, 202, 194, 213], radius=5, fill=(255, 107, 26, 255))
     out.append(("GTA3", rgba_bytes(im, 32)))
 
+    # 10: Task Manager (obsidian-lavender squircle + activity bars + orange rule)
+    im, d = squircle((38, 34, 56), (16, 14, 26), rim=(184, 140, 255, 85))
+    for bx, bh in [(64, 62), (110, 96), (156, 128)]:
+        m_b = Image.new("L", (S, S), 0)
+        ImageDraw.Draw(m_b).rounded_rectangle([bx, 196 - bh, bx + 30, 196], radius=9, fill=255)
+        im = Image.alpha_composite(im, vgrad_rgba(S, (208, 172, 255), (146, 102, 240), m_b))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([56, 204, 200, 214], radius=5, fill=(255, 107, 26, 255))
+    out.append(("TASKMGR", rgba_bytes(im, 32)))
+
     return out
 
 

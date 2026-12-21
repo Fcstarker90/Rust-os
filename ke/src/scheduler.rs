@@ -158,6 +158,24 @@ impl Scheduler {
         Ok(self.slot(id)?.state)
     }
 
+    /// Copy a `(id, priority, state)` row per registered thread into
+    /// `out` (slot order), returning the count copied. Read-only
+    /// introspection for diagnostics/Task Manager snapshots; safe to
+    /// call from any context that can read the scheduler (the tick
+    /// hook may update state bytes concurrently on the same CPU —
+    /// worst case a stale state word, never memory-unsafe since all
+    /// fields are plain copies).
+    pub fn snapshot(&self, out: &mut [(u32, u8, ThreadState)]) -> usize {
+        let mut n = 0usize;
+        for t in &self.threads {
+            if t.used && n < out.len() {
+                out[n] = (t.id.0, t.priority, t.state);
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn priority_of(&self, id: ThreadId) -> KernelResult<u8> {
         Ok(self.slot(id)?.priority)
     }
@@ -586,5 +604,28 @@ mod tests {
         assert_eq!(s.priority_of(tid(2)).unwrap(), 9);
         assert_eq!(s.dispatch().unwrap(), tid(2));
         assert!(s.set_priority(tid(2), 32).is_err());
+    }
+
+    #[test]
+    fn snapshot_returns_registered_threads_only() {
+        let mut s = Scheduler::new();
+        let mut out = [(0u32, 0u8, ThreadState::Terminated); 4];
+        assert_eq!(s.snapshot(&mut out), 0);
+        s.add_thread(tid(101), 16, true).unwrap();
+        s.add_thread(tid(11), 17, false).unwrap();
+        s.add_thread(tid(1), 8, true).unwrap();
+        let n = s.snapshot(&mut out);
+        assert_eq!(n, 3);
+        // Slot order = registration order; Terminated rows are gone
+        // once terminate() frees the slot.
+        assert_eq!(out[0], (101, 16, ThreadState::Ready));
+        assert_eq!(out[1], (11, 17, ThreadState::Blocked));
+        assert_eq!(out[2].0, 1);
+        s.terminate(tid(101)).unwrap();
+        assert_eq!(s.snapshot(&mut out), 2);
+        // Truncation: a short buffer copies only what fits.
+        let mut small = [(0u32, 0u8, ThreadState::Terminated); 1];
+        assert_eq!(s.snapshot(&mut small), 1);
+        assert_eq!(small[0].0, 11);
     }
 }

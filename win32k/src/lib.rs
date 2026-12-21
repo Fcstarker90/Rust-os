@@ -32,6 +32,7 @@ pub mod rf_wallpaper;
 pub mod settings;
 pub mod shell;
 pub mod startmenu;
+pub mod taskmgr;
 pub mod terminal;
 pub mod theme;
 pub mod wallpaper;
@@ -62,6 +63,13 @@ pub use settings::{Settings, ACCENT_COLORS, WALLPAPER_NAMES};
 pub use shell::{
     clamp_cursor, clamp_window_pos, cursor_damage, cursor_rect, LineEditor, LineEvent,
     PointerDelta, Shell,
+};
+pub use taskmgr::{
+    context_menu_item_rect, context_menu_rect, cpu_percent, draw_task_manager,
+    draw_task_manager_context_menu, end_task_rect, frames_mb, header_rect as tm_header_rect,
+    list_rect as tm_list_rect, mem_percent, perf_graph_rect, row_rect as tm_row_rect,
+    tab_rect as tm_tab_rect, thread_name, EndAction, RowKind, TaskMgrState, TmState, TmTab,
+    TmThreadInfo, TmWindowInfo, HEADER_H as TM_HEADER_H, ROW_H as TM_ROW_H,
 };
 pub use wallpaper::{
     bloom_color, decode_bmp_scaled, parse_bmp_header, render_bloom, BmpInfo, WallpaperTheme,

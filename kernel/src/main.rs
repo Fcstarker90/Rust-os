@@ -936,6 +936,10 @@ static mut WORKER_SWITCH: WorkerSwitch = WorkerSwitch {
     main_context: core::ptr::null_mut(),
 };
 static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Ticks where a user thread (id >= 100) was running — Task Manager
+/// CPU% numerator (denominator is TICK_COUNT). IRQ-safe atomic bumps
+/// only, counted in the tick hook after scheduler accounting.
+static TICKS_BUSY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// S7 minimal preemption demo statics: a worker thread switched into
 /// once from the tick hook (IRQ context), then back out. Dedicated
@@ -1095,6 +1099,17 @@ extern "C" fn kernel_tick_hook() {
         let scheduler = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         scheduler.tick()
     };
+    // Task Manager CPU accounting: count this tick busy when a user
+    // thread (>= 100) is the running thread after accounting.
+    {
+        let run_id = match outcome {
+            ke::scheduler::TickOutcome::Preempt { to, .. } => to,
+            ke::scheduler::TickOutcome::Continue(id) => id.unwrap_or(ke::ThreadId::NONE),
+        };
+        if run_id != ke::ThreadId::NONE && run_id.to_u32() >= 100 {
+            TICKS_BUSY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if let ke::scheduler::TickOutcome::Preempt { from, to } = outcome {
         // SAFETY: IF=0 (interrupt gate); scheduler.current was just
         // set to `to` by tick() and every cooperative switch site
@@ -8863,6 +8878,109 @@ fn taskbar_pill_rect(fb_w: i32, fb_h: i32, idx: usize) -> win32k::ClipRect {
     }
 }
 
+/// Refresh one Task Manager snapshot from live kernel state:
+/// scheduler threads, desktop app windows, frame-allocator totals,
+/// busy/total ticks, and uptime. Read-only snapshots throughout
+/// (same pattern as the System Monitor block); the tick hook may
+/// update scheduler state concurrently — worst case a stale state
+/// word for one refresh cycle, never memory-unsafe.
+fn refresh_taskmgr_snapshot(
+    taskmgr: &mut win32k::taskmgr::TaskMgrState,
+    wm: &win32k::WindowManager,
+    app_hwnds: &[win32k::Hwnd],
+) {
+    // SAFETY: SCHEDULER/FRAME_ALLOCATOR are kernel statics; snapshot()
+    // and stats() take &self and return plain copies.
+    unsafe {
+        let sched = &*core::ptr::addr_of!(SCHEDULER);
+        let mut raw =
+            [(0u32, 0u8, ke::scheduler::ThreadState::Terminated); win32k::taskmgr::MAX_THREADS];
+        let n = sched.snapshot(&mut raw);
+        let mut infos = [win32k::taskmgr::TmThreadInfo {
+            id: 0,
+            priority: 0,
+            state: win32k::taskmgr::TmState::Terminated,
+        }; win32k::taskmgr::MAX_THREADS];
+        for (i, &(id, prio, st)) in raw[..n].iter().enumerate() {
+            let code = match st {
+                ke::scheduler::ThreadState::Ready => 0u8,
+                ke::scheduler::ThreadState::Running => 1,
+                ke::scheduler::ThreadState::Blocked => 2,
+                ke::scheduler::ThreadState::Terminated => 3,
+            };
+            infos[i] = win32k::taskmgr::TmThreadInfo {
+                id,
+                priority: prio,
+                state: win32k::taskmgr::TmState::from_code(code),
+            };
+        }
+        taskmgr.set_threads(&infos[..n]);
+        let mut wins = [win32k::taskmgr::TmWindowInfo {
+            hwnd: 0,
+            title: [0; 24],
+            title_len: 0,
+            visible: false,
+        }; win32k::taskmgr::MAX_WINDOWS];
+        let mut wn = 0usize;
+        for &h in app_hwnds.iter().take(win32k::taskmgr::MAX_WINDOWS) {
+            if let Ok(w) = wm.get(h) {
+                let tl = (w.title_len as usize).min(24);
+                let mut title = [0u8; 24];
+                title[..tl].copy_from_slice(&w.title[..tl]);
+                wins[wn] = win32k::taskmgr::TmWindowInfo {
+                    hwnd: h.get(),
+                    title,
+                    title_len: tl as u8,
+                    visible: w.state == win32k::window::WindowState::Visible,
+                };
+                wn += 1;
+            }
+        }
+        taskmgr.set_windows(&wins[..wn]);
+        let st = (&*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+        let total = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+        taskmgr.sample(
+            TICKS_BUSY.load(core::sync::atomic::Ordering::Relaxed),
+            total,
+            st.total_frames.saturating_sub(st.free_frames),
+            st.total_frames,
+            total / 100,
+        );
+    }
+}
+
+/// Apply the selected row's End Task action (shared by the button
+/// click and the Delete key). Windows hide (reopenable); user
+/// scheduler threads terminate. Returns true when an action ran.
+fn apply_tm_end_task(
+    taskmgr: &win32k::taskmgr::TaskMgrState,
+    wm: &mut win32k::WindowManager,
+) -> bool {
+    match taskmgr.end_task_action() {
+        win32k::taskmgr::EndAction::None => false,
+        win32k::taskmgr::EndAction::HideWindow(hwnd) => {
+            let _ = wm.show_window(win32k::Hwnd(hwnd), false);
+            serial::write_str("TASKMGR: end task window hwnd=");
+            serial::write_u64_hex(hwnd as u64);
+            serial::write_str("\n");
+            true
+        }
+        win32k::taskmgr::EndAction::TerminateThread(id) => {
+            // SAFETY: SCHEDULER is a kernel static; terminate() is a
+            // plain state update (queue removal + slot free), also
+            // callable from the tick hook at DISPATCH level.
+            let st =
+                unsafe { &mut *core::ptr::addr_of_mut!(SCHEDULER) }.terminate(ke::ThreadId(id));
+            serial::write_str("TASKMGR: end task thread id=");
+            serial::write_u64_dec(id as u64);
+            serial::write_str(" status=");
+            serial::write_u64_hex(st.map(|_| 0u32).unwrap_or(0xFFFF_FFFF) as u64);
+            serial::write_str("\n");
+            st.is_ok()
+        }
+    }
+}
+
 /// (visible, focused) per pill window, in pill order.
 fn window_pill_states(wm: &win32k::WindowManager, hs: [win32k::Hwnd; 6]) -> [(bool, bool); 6] {
     let mut out = [(false, false); 6];
@@ -9092,6 +9210,14 @@ fn draw_fluent_icon<S: win32k::PixelSink>(
             }
             f.rr(sink, &full, bg, 11, 24, 10, 2, 1, 0x0060_CDFF);
             f.rr(sink, &full, bg, 11, 27, 10, 2, 1, 0x0060_CDFF);
+        }
+        7 => {
+            // Task Manager: dark tile, lavender activity bars + orange rule.
+            f.rr(sink, &full, bg, 3, 5, 26, 22, 3, 0x0014_141E);
+            f.rr(sink, &full, bg, 7, 16, 4, 8, 1, 0x00B8_8CFF);
+            f.rr(sink, &full, bg, 13, 12, 4, 12, 1, 0x00B8_8CFF);
+            f.rr(sink, &full, bg, 19, 9, 4, 15, 1, 0x00B8_8CFF);
+            f.rr(sink, &full, bg, 7, 25, 18, 2, 1, 0x00FF_6B1A);
         }
         _ => {
             // Settings: silver gear teeth + disc, cyan hub.
@@ -11185,6 +11311,10 @@ fn init_desktop() -> ! {
     let notepad_h = mk(wm, "Notepad", 240, 104, 560, 410);
     let calc_h = mk(wm, "Calculator", 460, 110, 310, 420);
     let settings_h = mk(wm, "Settings", 280, 62, 680, 560);
+    let taskmgr_h = mk(wm, "Task Manager", 300, 70, 720, 520);
+    let app_hwnds = [
+        console_h, info_h, explorer_h, notepad_h, calc_h, settings_h, taskmgr_h,
+    ];
     // Clean RustyFiles boot state: File Explorer open & focused in center
     // over the Obsidian Silk wallpaper + Floating Glass Dock + System Tray.
     let _ = wm.show_window(info_h, false);
@@ -11192,6 +11322,7 @@ fn init_desktop() -> ! {
     let _ = wm.show_window(console_h, false);
     let _ = wm.show_window(calc_h, false);
     let _ = wm.show_window(settings_h, false);
+    let _ = wm.show_window(taskmgr_h, false);
     let _ = wm.show_window(explorer_h, true);
     let _ = wm.raise_to_top(explorer_h);
 
@@ -11203,6 +11334,10 @@ fn init_desktop() -> ! {
     let mut rf_exp_ui = win32k::rf_explorer::RfExplorerUi::new();
     let mut rf_cc = win32k::rf_shell::RfControlCenterState::new();
     let mut quick_search_open = false;
+    // Task Manager state + taskbar right-click context menu state.
+    let mut taskmgr = win32k::taskmgr::TaskMgrState::new();
+    let mut tm_ctx_open = false;
+    let mut tm_ctx_x: i32 = 0;
     let mut toast_visible = false;
     let mut toast_title: &str = "MacBook Pro wants to send you files";
     let mut toast_l1: &str = "Holiday photos and 2 items  -  1.4 GB";
@@ -11285,6 +11420,7 @@ fn init_desktop() -> ! {
 
     let mut prev = (shell.cursor_x, shell.cursor_y);
     let mut prev_left = false;
+    let mut prev_right = false;
     let mut ui_press_active = false;
     let mut prev_dragging = false;
     let mut prev_drag_hwnd: Option<win32k::Hwnd> = None;
@@ -11355,9 +11491,28 @@ fn init_desktop() -> ! {
         );
         let left = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed) & 1 != 0;
         let pressed = left && !prev_left;
+        let right = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed) & 2 != 0;
+        let right_pressed = right && !prev_right;
         let focus_before = wm.focused();
         let mut ui_handled = false;
-        if pressed {
+        if right_pressed {
+            // Taskbar (dock) right-click: Task Manager context menu.
+            let px2 = ax.clamp(0, (fb_w - 1).max(0));
+            let py2 = ay.clamp(0, (fb_h - 1).max(0));
+            if point_in(win32k::rf_shell::rf_dock_rect(fb_w, fb_h), px2, py2) {
+                tm_ctx_open = true;
+                tm_ctx_x = px2;
+                serial::write_str("DESKTOP: taskbar context menu opened\n");
+                damage.add(win32k::ClipRect {
+                    x: 0,
+                    y: 0,
+                    w: fb_w,
+                    h: fb_h,
+                });
+                ui_handled = true;
+            }
+        }
+        if pressed && !ui_handled {
             // Use this packet's absolute point, not last frame's cursor:
             // IRQ motion + button can arrive in the same sample.
             let px = ax.clamp(0, (fb_w - 1).max(0));
@@ -11380,7 +11535,30 @@ fn init_desktop() -> ! {
                 h: fb_h,
             };
 
-            if toast_visible && point_in(win32k::rf_shell::rf_toast_rect(fb_w, fb_h), px, py) {
+            if tm_ctx_open {
+                if point_in(
+                    win32k::taskmgr::context_menu_item_rect(fb_w, fb_h, tm_ctx_x),
+                    px,
+                    py,
+                ) {
+                    tm_ctx_open = false;
+                    refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                    let _ = wm.show_window(taskmgr_h, true);
+                    let _ = wm.raise_to_top(taskmgr_h);
+                    damage.add(full_scr);
+                    ui_handled = true;
+                } else if !point_in(
+                    win32k::taskmgr::context_menu_rect(fb_w, fb_h, tm_ctx_x),
+                    px,
+                    py,
+                ) {
+                    tm_ctx_open = false;
+                }
+            }
+            if ui_handled {
+                // consumed by the Task Manager context menu above
+            } else if toast_visible && point_in(win32k::rf_shell::rf_toast_rect(fb_w, fb_h), px, py)
+            {
                 if point_in(win32k::rf_shell::rf_toast_accept_rect(fb_w, fb_h), px, py)
                     || point_in(win32k::rf_shell::rf_toast_decline_rect(fb_w, fb_h), px, py)
                 {
@@ -11485,6 +11663,10 @@ fn init_desktop() -> ! {
                             let app_id = start_menu.matches()[row] as usize;
                             if app_id == 6 {
                                 activate_gta_launcher!();
+                            } else if app_id == 7 {
+                                refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                                let _ = wm.show_window(taskmgr_h, true);
+                                let _ = wm.raise_to_top(taskmgr_h);
                             } else {
                                 let target =
                                     [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -11520,6 +11702,10 @@ fn init_desktop() -> ! {
                         let app_id = start_menu.matches()[pos] as usize;
                         if app_id == 6 {
                             activate_gta_launcher!();
+                        } else if app_id == 7 {
+                            refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                            let _ = wm.show_window(taskmgr_h, true);
+                            let _ = wm.raise_to_top(taskmgr_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -11760,6 +11946,56 @@ fn init_desktop() -> ! {
                             damage.add(cwr);
                             ui_handled = true;
                             button_handled = true;
+                        }
+                    }
+                }
+                if !button_handled {
+                    // Task Manager: tab switch / row select / End Task.
+                    let twr = wm
+                        .get(taskmgr_h)
+                        .ok()
+                        .filter(|w| w.state == win32k::window::WindowState::Visible)
+                        .filter(|_| wm.hit_test(px, py) == Some(taskmgr_h))
+                        .map(win32k::shell::window_rect);
+                    if let Some(twr) = twr {
+                        if point_in(
+                            win32k::taskmgr::tab_rect(twr, win32k::taskmgr::TmTab::Processes),
+                            px,
+                            py,
+                        ) {
+                            taskmgr.set_tab(win32k::taskmgr::TmTab::Processes);
+                            damage.add(twr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(
+                            win32k::taskmgr::tab_rect(twr, win32k::taskmgr::TmTab::Performance),
+                            px,
+                            py,
+                        ) {
+                            taskmgr.set_tab(win32k::taskmgr::TmTab::Performance);
+                            damage.add(twr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if taskmgr.tab == win32k::taskmgr::TmTab::Processes {
+                            for i in 0..taskmgr.rows().len() {
+                                if point_in(win32k::taskmgr::row_rect(twr, i), px, py) {
+                                    taskmgr.select(i);
+                                    damage.add(twr);
+                                    ui_handled = true;
+                                    button_handled = true;
+                                    break;
+                                }
+                            }
+                            if !button_handled
+                                && point_in(win32k::taskmgr::end_task_rect(twr), px, py)
+                            {
+                                if apply_tm_end_task(&taskmgr, wm) {
+                                    refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                                }
+                                damage.add(twr);
+                                ui_handled = true;
+                                button_handled = true;
+                            }
                         }
                     }
                 }
@@ -12057,6 +12293,7 @@ fn init_desktop() -> ! {
             serial::write_str("\n");
         }
         prev_left = left;
+        prev_right = right;
 
         // Keyboard: ESC closes menu; editor collects lines.
         let end = KEY_RING_TAIL.load(core::sync::atomic::Ordering::Relaxed);
@@ -12075,6 +12312,10 @@ fn init_desktop() -> ! {
                     win32k::startmenu::StartAction::Launch(id) => {
                         if id == 6 {
                             activate_gta_launcher!();
+                        } else if id == 7 {
+                            refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                            let _ = wm.show_window(taskmgr_h, true);
+                            let _ = wm.raise_to_top(taskmgr_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -12111,6 +12352,18 @@ fn init_desktop() -> ! {
                         });
                     }
                     _ => {}
+                }
+                KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
+                drained += 1;
+                continue;
+            }
+            if wm.focused() == taskmgr_h && c == 0x7F {
+                // Task Manager: Delete ends the selected task.
+                if apply_tm_end_task(&taskmgr, wm) {
+                    refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                    if let Ok(w) = wm.get(taskmgr_h) {
+                        damage.add(win32k::shell::window_rect(w));
+                    }
                 }
                 KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
                 drained += 1;
@@ -12466,6 +12719,13 @@ fn init_desktop() -> ! {
             let mp_delta = mp_now.saturating_sub(prev_mouse_pkts).min(1000) as u32;
             prev_mouse_pkts = mp_now;
             mem_series.push(mp_delta);
+            // Task Manager live refresh (1 Hz, only while visible).
+            if let Ok(w) = wm.get(taskmgr_h) {
+                if w.state == win32k::window::WindowState::Visible {
+                    refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                    damage.add(win32k::shell::window_rect(w));
+                }
+            }
             let tr = win32k::rf_shell::rf_tray_pill_rect(fb_w, fb_h);
             damage.add(win32k::ClipRect {
                 x: tr.x - 16,
@@ -12849,6 +13109,8 @@ fn init_desktop() -> ! {
                     Some(win32k::rf_icons::AppIcon::Notepad)
                 } else if h == calc_h {
                     Some(win32k::rf_icons::AppIcon::Calculator)
+                } else if h == taskmgr_h {
+                    Some(win32k::rf_icons::AppIcon::TaskManager)
                 } else {
                     None
                 };
@@ -13214,6 +13476,15 @@ fn init_desktop() -> ! {
                             &dmg_union,
                         );
                     }
+                } else if h == taskmgr_h {
+                    win32k::taskmgr::draw_task_manager(
+                        &mut sink,
+                        wr,
+                        &taskmgr,
+                        &rf_pal,
+                        &dmg_union,
+                        drag_h == Some(h),
+                    );
                 } else if h == calc_h {
                     // Obsidian glass Calculator: sleek display + rounded glass keys (orange '='!)
                     let dr = calc_display_rect(wr);
@@ -13379,6 +13650,19 @@ fn init_desktop() -> ! {
                     fb_w,
                     fb_h,
                     &start_menu,
+                    &rf_pal,
+                    blur_buf,
+                    MICA_W as i32,
+                    MICA_H as i32,
+                    &dmg_union,
+                );
+            }
+            if tm_ctx_open {
+                win32k::taskmgr::draw_task_manager_context_menu(
+                    &mut sink,
+                    fb_w,
+                    fb_h,
+                    tm_ctx_x,
                     &rf_pal,
                     blur_buf,
                     MICA_W as i32,

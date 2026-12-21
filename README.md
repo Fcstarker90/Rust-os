@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Rust-nightly-0C0C0D?logo=rust&logoColor=FF6B1A" alt="Rust nightly">
   <img src="https://img.shields.io/badge/platform-x86_64%20UEFI-B88CFF" alt="x86_64 UEFI">
   <img src="https://img.shields.io/badge/boot-QEMU%2FOVMF%20verified-2ea043" alt="Boot verified under QEMU/OVMF">
-  <img src="https://img.shields.io/badge/host%20tests-540%2B%20passing-2ea043" alt="Host tests passing">
+  <img src="https://img.shields.io/badge/host%20tests-568%20passing-2ea043" alt="Host tests passing">
   <img src="https://img.shields.io/badge/status-v1.0%20complete%20·%20GTA%20III%20bring--up%20in%20progress-orange" alt="Status">
 </p>
 
@@ -38,7 +38,9 @@ real 32-bit Windows binaries in WoW64 compatibility mode.
 - **RustyFiles Obsidian Glass desktop** — a 1:1 implementation of the RustyFiles design
   system: dark glass windows with alpha-blended composited shadows, blurred wallpaper,
   Inter (true SemiBold, OFL) anti-aliased text, 8×-supersampled icon atlases, Explorer
-  (List/Grid/Details), Settings, Terminal, Start menu, Dock, and live widgets.
+  (List/Grid/Details), Settings, Terminal, Start menu, Dock, live widgets, and a
+  **Task Manager** (Processes with working End Task; Performance with live CPU graph,
+  physical memory usage, and uptime — from Start, search, or taskbar right-click).
 - **Win32/WoW64 compatibility** — compatibility-mode execution via an `int 0x2E` gate,
   synthetic 32/64-bit `ntdll`/`kernel32`/`user32` thunk DLLs, window services
   (SSDT 18–29), file/memory/time services, and real cooperative compat-mode threads.
@@ -84,7 +86,7 @@ and CI (host tests + kernel/bootloader builds) runs on every change.
 | `io/ fs/ cm/` | I/O manager, FAT32 VFS, registry hives |
 | `ldr/` | PE loader + synthetic system DLL images (32/64-bit) |
 | `drivers/` | PS/2, RAM-disk, VirtIO-Blk/Net, NVMe probe |
-| `win32k/` | Window manager, GDI, GOP compositor, RustyFiles `rf_*` UI, software D3D8 rasterizer (`d3d8_sw`) |
+| `win32k/` | Window manager, GDI, GOP compositor, RustyFiles `rf_*` UI, Task Manager (`taskmgr`), software D3D8 rasterizer (`d3d8_sw`) |
 | `crates/` | Shared ABI (`bootinfo`, `ntabi`), graphics/font/widget crates |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` Win32 crates |
 | `net/` | TCP/IP stack (Ethernet → TCP, DHCP) + AFD/Winsock layer |
