@@ -50,6 +50,29 @@ real 32-bit Windows binaries in WoW64 compatibility mode.
   pure-integer software D3D8 rasterizer (`win32k::d3d8_sw`, SSDT 41) presenting
   to the GOP framebuffer.
 
+## Progress
+
+**v1.0 complete** — milestones M0–M15 (UEFI boot → kernel → HAL/MM/KE/PS/OB/SE →
+syscalls → PE loader → IO/FAT32/VirtIO-Blk → registry → Win32 subsystems →
+GUI compositor → networking → multi-process scheduling → FAT32 write path)
+are all ✅ verified by live QEMU+OVMF boots. Post-v1.0 work continues below;
+`STATE.md` holds the full verification log and `ROADMAP.md` the master map.
+
+| Workstream | Status | Highlights |
+|---|---|---|
+| M0–M15 core OS | ✅ Complete | Higher-half kernel, GDT/IDT/APIC/ACPI, PFN/VMM/pools, scheduler + preemption, object manager + security, SSDT/syscall entry, PE32/PE32+ loader, FAT32 read/write on RAM-disk **and** VirtIO-Blk, registry (CM), Networking (DHCP/ARP/TCP/UDP over VirtIO-Net) |
+| Desktop shell & GUI | ✅ Complete | Persistent graphical desktop: 1:1 RustyFiles Obsidian Glass UI (Explorer List/Grid/Details, Settings, Start/Dock/Spotlight/Control Center), Segoe UI AA text, 8×-supersampled icon atlases, live input (PS/2 keyboard + mouse) |
+| Win32/WoW64 compat | ✅ Complete | 32-bit compat-mode execution (`int 0x2E` gate), synthetic 32/64-bit thunk DLLs, window services (SSDT 18–29), real cooperative compat threads, FAT32 file services |
+| GTA III bring-up | ✅ Playable | Zero-GDB boot → menu → Liberty City loading → intro cutscene/gameplay; software D3D8 rasterizer (SSDT 41) presents to GOP; 172/172 imports resolve |
+| GTA III polish | 🚧 In progress | Backface culling + perspective-correct Z (fill-rate), texture-eviction artifacts under pool thrash, lighting beyond vertex diffuse, retire bring-up trace logs |
+| Backlog | 📋 Planned | Generalized multi-process scheduling, FAT32 LFN + cluster freeing, layered IRPs, demand paging, hive write-back, TCP windowing/SACK, app-interior UI polish |
+
+**Current focus:** GTA III rendering polish (fill-rate and texture residency),
+keeping the full host test suite (560 tests) and live QEMU boots green.
+**How to follow along:** watch the repo, open an issue, or fork and send a
+pull request — owner review is requested automatically via `CODEOWNERS`,
+and CI (host tests + kernel/bootloader builds) runs on every change.
+
 ## Repository layout
 
 | Path | Role |
