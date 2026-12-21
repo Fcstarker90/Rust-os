@@ -1285,13 +1285,13 @@ pub fn rf_start_power_rect(fb_w: i32, fb_h: i32) -> ClipRect {
 
 pub fn rf_start_tile_rect(fb_w: i32, fb_h: i32, pos: usize) -> ClipRect {
     let r = rf_start_menu_rect(fb_w, fb_h);
-    let col = (pos % 4) as i32;
-    let row = (pos / 4) as i32;
+    let col = (pos % 5) as i32;
+    let row = (pos / 5) as i32;
     ClipRect {
-        x: r.x + 14 + col * 78,
-        y: r.y + 82 + row * 78,
-        w: 74,
-        h: 72,
+        x: r.x + 12 + col * 64,
+        y: r.y + 78 + row * 70,
+        w: 58,
+        h: 66,
     }
 }
 
@@ -1314,6 +1314,7 @@ pub fn pinned_app_icon(app_id: usize) -> AppIcon {
     match app_id {
         6 => AppIcon::Gta3,
         7 => AppIcon::TaskManager,
+        8 => AppIcon::EventViewer,
         _ => AppIcon::from_index(app_id),
     }
 }
@@ -1418,7 +1419,7 @@ pub fn draw_rf_start_menu<S: PixelSink>(
     let matches = state.matches();
     let count = state.match_count();
     let has_query = !state.query_text().is_empty();
-    for pos in 0..count.min(8) {
+    for pos in 0..count.min(PINNED_APPS.len()) {
         let app_id = matches[pos] as usize;
         let tile = rf_start_tile_rect(fb_w, fb_h, pos);
         // Only highlight hovered tile OR keyboard selection during search (never two boxes at rest!)

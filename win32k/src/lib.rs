@@ -16,6 +16,7 @@ extern crate std;
 
 pub mod calculator;
 pub mod d3d8_sw;
+pub mod eventviewer;
 pub mod explorer;
 pub mod fb;
 pub mod gdi;
@@ -39,6 +40,13 @@ pub mod wallpaper;
 pub mod window;
 
 pub use calculator::{CalcError, Calculator, MAX_EXPR};
+pub use eventviewer::{
+    category_rect as ev_category_rect, classify as ev_classify, detail_rect as ev_detail_rect,
+    draw_event_viewer, fmt_elapsed, list_rect as ev_list_rect, refresh_rect as ev_refresh_rect,
+    row_rect as ev_row_rect, scroll_down_rect, scroll_up_rect, sidebar_rect as ev_sidebar_rect,
+    visible_rows as ev_visible_rows, EvCategory, EvEntry, EvRawEntry, EventViewerState,
+    ROW_H as EV_ROW_H,
+};
 pub use explorer::{
     details_rect, header_rect, list_rect, path_bar_rect, row_rect, sidebar_item_rect, sidebar_rect,
     status_bar_rect, toolbar_button_rect, toolbar_rect, visible_rows, wrap_text_into,
@@ -66,10 +74,11 @@ pub use shell::{
 };
 pub use taskmgr::{
     context_menu_item_rect, context_menu_rect, cpu_percent, draw_task_manager,
-    draw_task_manager_context_menu, end_task_rect, frames_mb, header_rect as tm_header_rect,
-    list_rect as tm_list_rect, mem_percent, perf_graph_rect, row_rect as tm_row_rect,
-    tab_rect as tm_tab_rect, thread_name, EndAction, RowKind, TaskMgrState, TmState, TmTab,
-    TmThreadInfo, TmWindowInfo, HEADER_H as TM_HEADER_H, ROW_H as TM_ROW_H,
+    draw_task_manager_context_menu, end_task_rect, events_button_rect, frames_mb,
+    header_rect as tm_header_rect, list_rect as tm_list_rect, mem_percent, perf_graph_rect,
+    row_rect as tm_row_rect, tab_rect as tm_tab_rect, thread_name, EndAction, RowKind,
+    TaskMgrState, TmState, TmTab, TmThreadInfo, TmWindowInfo, HEADER_H as TM_HEADER_H,
+    ROW_H as TM_ROW_H,
 };
 pub use wallpaper::{
     bloom_color, decode_bmp_scaled, parse_bmp_header, render_bloom, BmpInfo, WallpaperTheme,

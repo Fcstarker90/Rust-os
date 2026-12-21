@@ -678,6 +678,13 @@ def build_app_icons():
     d.rounded_rectangle([56, 204, 200, 214], radius=5, fill=(255, 107, 26, 255))
     out.append(("TASKMGR", rgba_bytes(im, 32)))
 
+    # 11: Event Viewer (slate-indigo squircle + log lines with level dots)
+    im, d = squircle((44, 48, 66), (20, 22, 32), rim=(150, 170, 255, 80))
+    for i, (y, col) in enumerate([(82, (184, 140, 255, 255)), (122, (96, 205, 255, 255)), (162, (255, 107, 26, 255))]):
+        d.ellipse([58, y - 9, 76, y + 9], fill=col)
+        d.rounded_rectangle([92, y - 7, 196 - i * 18, y + 7], radius=7, fill=(232, 236, 245, 235))
+    out.append(("EVENTVIEWER", rgba_bytes(im, 32)))
+
     return out
 
 

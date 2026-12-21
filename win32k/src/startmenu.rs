@@ -26,18 +26,18 @@ pub const KEY_DOWN: u8 = 0x81;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedApp {
     pub id: u8,
-    pub label: [u8; 12],
+    pub label: [u8; 16],
     pub label_len: usize,
 }
 
 impl PinnedApp {
-    /// Build from a label string, truncated to 12 bytes (the
+    /// Build from a label string, truncated to 16 bytes (the
     /// truncated length becomes `label_len`).
     pub const fn new(id: u8, label: &str) -> Self {
         let bytes = label.as_bytes();
-        let mut buf = [0u8; 12];
+        let mut buf = [0u8; 16];
         let mut n = 0usize;
-        while n < bytes.len() && n < 12 {
+        while n < bytes.len() && n < 16 {
             buf[n] = bytes[n];
             n += 1;
         }
@@ -54,10 +54,10 @@ impl PinnedApp {
     }
 }
 
-/// The pinned apps, in display /\ match order (ids 0..7). Id 6 is
+/// The pinned apps, in display /\ match order (ids 0..8). Id 6 is
 /// the GTA III / Win32 App Launcher entry (see kernel launcher path);
-/// id 7 is Task Manager.
-pub const PINNED_APPS: [PinnedApp; 8] = [
+/// id 7 is Task Manager, id 8 is Event Viewer.
+pub const PINNED_APPS: [PinnedApp; 9] = [
     PinnedApp::new(0, "Terminal"),
     PinnedApp::new(1, "Monitor"),
     PinnedApp::new(2, "Explorer"),
@@ -66,10 +66,11 @@ pub const PINNED_APPS: [PinnedApp; 8] = [
     PinnedApp::new(5, "Settings"),
     PinnedApp::new(6, "GTA III"),
     PinnedApp::new(7, "Task Manager"),
+    PinnedApp::new(8, "Event Viewer"),
 ];
 
 /// Number of pinned apps ([`PINNED_APPS`] length).
-pub const PINNED_COUNT: usize = 8;
+pub const PINNED_COUNT: usize = 9;
 
 /// Outcome of feeding one key to the Start menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,8 +202,8 @@ impl StartMenuState {
     /// (ASCII case-insensitive; empty query matches all), in
     /// `PINNED_APPS` order. Entries at `[count..]` are 0 padding —
     /// use the count to slice.
-    fn collect_matches(&self) -> ([u8; 8], usize) {
-        let mut out = [0u8; 8];
+    fn collect_matches(&self) -> ([u8; 16], usize) {
+        let mut out = [0u8; 16];
         let mut n = 0usize;
         let mut i = 0usize;
         while i < PINNED_APPS.len() {
@@ -218,7 +219,7 @@ impl StartMenuState {
     /// Ids of the apps matching the current query, in `PINNED_APPS`
     /// order. Only the first [`match_count`](Self::match_count)
     /// entries are valid; the rest are 0 padding.
-    pub fn matches(&self) -> [u8; 8] {
+    pub fn matches(&self) -> [u8; 16] {
         self.collect_matches().0
     }
 
@@ -281,8 +282,8 @@ mod tests {
 
     #[test]
     fn pinned_apps_table() {
-        assert_eq!(PINNED_APPS.len(), 8);
-        assert_eq!(PINNED_COUNT, 8);
+        assert_eq!(PINNED_APPS.len(), 9);
+        assert_eq!(PINNED_COUNT, 9);
         assert_eq!(PINNED_APPS[0].id, 0);
         assert_eq!(PINNED_APPS[0].label_text(), b"Terminal");
         assert_eq!(PINNED_APPS[1].id, 1);
@@ -299,19 +300,24 @@ mod tests {
         assert_eq!(PINNED_APPS[6].label_text(), b"GTA III");
         assert_eq!(PINNED_APPS[7].id, 7);
         assert_eq!(PINNED_APPS[7].label_text(), b"Task Manager");
-        // new() truncates labels longer than the 12-byte field.
+        assert_eq!(PINNED_APPS[8].id, 8);
+        assert_eq!(PINNED_APPS[8].label_text(), b"Event Viewer");
+        // new() truncates labels longer than the 16-byte field.
         let long = PinnedApp::new(9, "AVeryLongAppNameIndeed");
         assert_eq!(long.id, 9);
-        assert_eq!(long.label_len, 12);
-        assert_eq!(long.label_text(), b"AVeryLongApp");
+        assert_eq!(long.label_len, 16);
+        assert_eq!(long.label_text(), b"AVeryLongAppName");
     }
 
     #[test]
     fn empty_query_lists_all() {
         let st = StartMenuState::new();
         assert_eq!(st.query_len, 0);
-        assert_eq!(st.match_count(), 8);
-        assert_eq!(st.matches(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(st.match_count(), 9);
+        assert_eq!(
+            st.matches(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(st.selected_app(), Some(0));
     }
 
@@ -348,18 +354,18 @@ mod tests {
     #[test]
     fn filter_e_matches_several() {
         // "e" occurs in Terminal, Explorer, Notepad, Settings,
-        // Task Manager — not Monitor, Calculator, or GTA III.
+        // Task Manager, Event Viewer — not Monitor/Calculator/GTA III.
         let mut st = StartMenuState::new();
         type_str(&mut st, "e");
-        assert_eq!(st.match_count(), 5);
-        assert_eq!(&st.matches()[..st.match_count()], &[0, 2, 3, 5, 7]);
+        assert_eq!(st.match_count(), 6);
+        assert_eq!(&st.matches()[..st.match_count()], &[0, 2, 3, 5, 7, 8]);
         assert_eq!(st.selected_app(), Some(0));
     }
 
     #[test]
     fn arrows_wrap_over_filtered_set() {
         let mut st = StartMenuState::new();
-        type_str(&mut st, "e"); // filtered: [Terminal=0, Explorer=2, Notepad=3, Settings=5, TaskMgr=7]
+        type_str(&mut st, "e"); // filtered: [Terminal=0, Explorer=2, Notepad=3, Settings=5, TaskMgr=7, EventViewer=8]
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.selected, 1);
         assert_eq!(st.selected_app(), Some(2));
@@ -369,16 +375,18 @@ mod tests {
         assert_eq!(st.selected_app(), Some(5));
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.selected_app(), Some(7));
+        assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
+        assert_eq!(st.selected_app(), Some(8));
         // Down past the end wraps to the first match.
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.selected, 0);
         assert_eq!(st.selected_app(), Some(0));
-        // Up from the first match wraps to the last (Task Manager=7).
+        // Up from the first match wraps to the last (Event Viewer=8).
         assert_eq!(st.on_key(KEY_UP), StartAction::QueryChanged);
-        assert_eq!(st.selected, 4);
+        assert_eq!(st.selected, 5);
+        assert_eq!(st.selected_app(), Some(8));
+        assert_eq!(st.on_key(KEY_UP), StartAction::QueryChanged);
         assert_eq!(st.selected_app(), Some(7));
-        assert_eq!(st.on_key(KEY_UP), StartAction::QueryChanged);
-        assert_eq!(st.selected_app(), Some(5));
     }
 
     #[test]
@@ -409,7 +417,7 @@ mod tests {
         assert_eq!(st.on_key(b'\n'), StartAction::Launch(2));
         // Launching does not clear the query (caller closes the menu).
         assert_eq!(st.query_text(), b"e");
-        assert_eq!(st.match_count(), 5);
+        assert_eq!(st.match_count(), 6);
     }
 
     #[test]
@@ -421,13 +429,13 @@ mod tests {
         assert_eq!(st.query_text(), b"term");
         assert_eq!(st.match_count(), 1);
         assert_eq!(st.selected_app(), Some(0));
-        // DEL (0x7F) pops too; popping to empty restores all eight.
+        // DEL (0x7F) pops too; popping to empty restores all nine.
         assert_eq!(st.on_key(0x7F), StartAction::QueryChanged);
         type_str(&mut st, "x");
         while st.query_len > 0 {
             assert_eq!(st.on_key(0x7F), StartAction::QueryChanged);
         }
-        assert_eq!(st.match_count(), 8);
+        assert_eq!(st.match_count(), 9);
         // Backspace on an empty query is a no-op.
         assert_eq!(st.on_key(0x08), StartAction::None);
         assert_eq!(st.on_key(0x7F), StartAction::None);
@@ -442,7 +450,7 @@ mod tests {
         assert_eq!(st.query_len, 0);
         assert_eq!(st.query_text(), b"");
         assert_eq!(st.selected, 0);
-        assert_eq!(st.match_count(), 8);
+        assert_eq!(st.match_count(), 9);
         // ESC on an already-empty query still closes.
         assert_eq!(st.on_key(0x1B), StartAction::Close);
     }
@@ -468,7 +476,7 @@ mod tests {
     #[test]
     fn selection_resets_on_query_change() {
         let mut st = StartMenuState::new();
-        // Move selection away from the first match (empty query: all 8).
+        // Move selection away from the first match (empty query: all 9).
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.selected, 2);
@@ -482,7 +490,7 @@ mod tests {
         assert_eq!(st.selected, 1);
         assert_eq!(st.on_key(0x08), StartAction::QueryChanged);
         assert_eq!(st.selected, 0);
-        assert_eq!(st.match_count(), 8);
+        assert_eq!(st.match_count(), 9);
         assert_eq!(st.selected_app(), Some(0));
     }
 
@@ -490,8 +498,8 @@ mod tests {
     fn selected_app_clamps_out_of_range() {
         let mut st = StartMenuState::new();
         st.selected = 99; // stale index past the match list
-        assert_eq!(st.selected_app(), Some(7)); // clamped to last match (Task Manager)
-                                                // Arrows normalize from the clamped position (99 -> 7, wrap -> 0).
+        assert_eq!(st.selected_app(), Some(8)); // clamped to last match (Event Viewer)
+                                                // Arrows normalize from the clamped position (99 -> 8, wrap -> 0).
         assert_eq!(st.on_key(KEY_DOWN), StartAction::QueryChanged);
         assert_eq!(st.selected, 0);
         assert_eq!(st.selected_app(), Some(0));
@@ -505,7 +513,7 @@ mod tests {
         st.clear_query();
         assert_eq!(st.query_len, 0);
         assert_eq!(st.selected, 0);
-        assert_eq!(st.match_count(), 8);
+        assert_eq!(st.match_count(), 9);
         assert_eq!(st.selected_app(), Some(0));
     }
 
@@ -519,7 +527,7 @@ mod tests {
             assert_eq!(st.on_key(b), StartAction::None, "byte {b:#04x}");
         }
         assert_eq!(st.query_len, 0);
-        assert_eq!(st.match_count(), 8);
+        assert_eq!(st.match_count(), 9);
         // No key byte at all may produce Power (footer button only).
         let mut byte = 0u16;
         while byte <= 0xFF {

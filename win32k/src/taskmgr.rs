@@ -518,6 +518,16 @@ pub fn list_rect(win: ClipRect) -> ClipRect {
     }
 }
 
+/// Footer-left "Event Viewer" launcher button (opens the viewer).
+pub fn events_button_rect(win: ClipRect) -> ClipRect {
+    ClipRect {
+        x: win.x + 14,
+        y: win.y + win.h - FOOTER_H + 8,
+        w: 118,
+        h: 32,
+    }
+}
+
 pub fn end_task_rect(win: ClipRect) -> ClipRect {
     ClipRect {
         x: win.x + win.w - 14 - 118,
@@ -618,6 +628,18 @@ pub fn draw_task_manager<S: PixelSink>(
             draw_performance(sink, win, state, pal, clip, face12, face13s, face20s)
         }
     }
+    // Footer-left launcher: Event Viewer (ghost button, both tabs).
+    let evb = events_button_rect(win);
+    fill_rounded_rect_blend(sink, evb, 8, 0x00FF_FFFF, 14, clip);
+    draw_text_vcenter(
+        sink,
+        evb.x + 12,
+        evb,
+        "Event Viewer",
+        pal.text,
+        face13s,
+        clip,
+    );
     let _ = fast_glass;
 }
 

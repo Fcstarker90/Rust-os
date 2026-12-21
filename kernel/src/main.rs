@@ -353,6 +353,7 @@ pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> ! {
 #[no_mangle]
 pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
     serial::init_com1();
+    serial::set_log_tick_fn(serial_tick);
     serial::write_str("\nNTOS kernel (M1): higher-half entry reached\n");
 
     // M2 HAL: install GDT/TSS/IDT (exceptions currently BugCheck; the
@@ -940,6 +941,11 @@ static TICK_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// CPU% numerator (denominator is TICK_COUNT). IRQ-safe atomic bumps
 /// only, counted in the tick hook after scheduler accounting.
 static TICKS_BUSY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Tick source stamped onto serial event-log lines (Event Viewer).
+fn serial_tick() -> u64 {
+    TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// S7 minimal preemption demo statics: a worker thread switched into
 /// once from the tick hook (IRQ context), then back out. Dedicated
@@ -8949,6 +8955,32 @@ fn refresh_taskmgr_snapshot(
     }
 }
 
+/// Refresh the Event Viewer snapshot from the hal serial log ring.
+fn refresh_event_snapshot(state: &mut win32k::eventviewer::EventViewerState) {
+    let mut raw = [hal::serial::LogEntry {
+        seq: 0,
+        tick: 0,
+        line: [0; hal::serial::LOG_LINE_MAX],
+        len: 0,
+    }; win32k::eventviewer::MAX_EVENTS];
+    let n = hal::serial::log_snapshot(&mut raw);
+    let mut conv = [win32k::eventviewer::EvRawEntry {
+        seq: 0,
+        tick: 0,
+        line: [0; win32k::eventviewer::LINE_MAX],
+        len: 0,
+    }; win32k::eventviewer::MAX_EVENTS];
+    for (i, e) in raw[..n].iter().enumerate() {
+        conv[i] = win32k::eventviewer::EvRawEntry {
+            seq: e.seq,
+            tick: e.tick,
+            line: e.line,
+            len: e.len,
+        };
+    }
+    state.set_entries(&conv[..n]);
+}
+
 /// Apply the selected row's End Task action (shared by the button
 /// click and the Delete key). Windows hide (reopenable); user
 /// scheduler threads terminate. Returns true when an action ran.
@@ -11312,8 +11344,9 @@ fn init_desktop() -> ! {
     let calc_h = mk(wm, "Calculator", 460, 110, 310, 420);
     let settings_h = mk(wm, "Settings", 280, 62, 680, 560);
     let taskmgr_h = mk(wm, "Task Manager", 300, 70, 720, 520);
+    let ev_h = mk(wm, "Event Viewer", 260, 60, 760, 540);
     let app_hwnds = [
-        console_h, info_h, explorer_h, notepad_h, calc_h, settings_h, taskmgr_h,
+        console_h, info_h, explorer_h, notepad_h, calc_h, settings_h, taskmgr_h, ev_h,
     ];
     // Clean RustyFiles boot state: File Explorer open & focused in center
     // over the Obsidian Silk wallpaper + Floating Glass Dock + System Tray.
@@ -11323,6 +11356,7 @@ fn init_desktop() -> ! {
     let _ = wm.show_window(calc_h, false);
     let _ = wm.show_window(settings_h, false);
     let _ = wm.show_window(taskmgr_h, false);
+    let _ = wm.show_window(ev_h, false);
     let _ = wm.show_window(explorer_h, true);
     let _ = wm.raise_to_top(explorer_h);
 
@@ -11338,6 +11372,7 @@ fn init_desktop() -> ! {
     let mut taskmgr = win32k::taskmgr::TaskMgrState::new();
     let mut tm_ctx_open = false;
     let mut tm_ctx_x: i32 = 0;
+    let mut event_viewer = win32k::eventviewer::EventViewerState::new();
     let mut toast_visible = false;
     let mut toast_title: &str = "MacBook Pro wants to send you files";
     let mut toast_l1: &str = "Holiday photos and 2 items  -  1.4 GB";
@@ -11667,6 +11702,10 @@ fn init_desktop() -> ! {
                                 refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
                                 let _ = wm.show_window(taskmgr_h, true);
                                 let _ = wm.raise_to_top(taskmgr_h);
+                            } else if app_id == 8 {
+                                refresh_event_snapshot(&mut event_viewer);
+                                let _ = wm.show_window(ev_h, true);
+                                let _ = wm.raise_to_top(ev_h);
                             } else {
                                 let target =
                                     [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -11696,7 +11735,7 @@ fn init_desktop() -> ! {
                         menu_open = false;
                         let _ = wm.show_window(settings_h, true);
                         let _ = wm.raise_to_top(settings_h);
-                    } else if let Some(pos) = (0..start_menu.match_count().min(8)).find(|&p| {
+                    } else if let Some(pos) = (0..start_menu.match_count().min(10)).find(|&p| {
                         point_in(win32k::rf_shell::rf_start_tile_rect(fb_w, fb_h, p), px, py)
                     }) {
                         let app_id = start_menu.matches()[pos] as usize;
@@ -11706,6 +11745,10 @@ fn init_desktop() -> ! {
                             refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
                             let _ = wm.show_window(taskmgr_h, true);
                             let _ = wm.raise_to_top(taskmgr_h);
+                        } else if app_id == 8 {
+                            refresh_event_snapshot(&mut event_viewer);
+                            let _ = wm.show_window(ev_h, true);
+                            let _ = wm.raise_to_top(ev_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -11958,7 +12001,14 @@ fn init_desktop() -> ! {
                         .filter(|_| wm.hit_test(px, py) == Some(taskmgr_h))
                         .map(win32k::shell::window_rect);
                     if let Some(twr) = twr {
-                        if point_in(
+                        if point_in(win32k::taskmgr::events_button_rect(twr), px, py) {
+                            refresh_event_snapshot(&mut event_viewer);
+                            let _ = wm.show_window(ev_h, true);
+                            let _ = wm.raise_to_top(ev_h);
+                            damage.add(twr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(
                             win32k::taskmgr::tab_rect(twr, win32k::taskmgr::TmTab::Processes),
                             px,
                             py,
@@ -11993,6 +12043,64 @@ fn init_desktop() -> ! {
                                     refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
                                 }
                                 damage.add(twr);
+                                ui_handled = true;
+                                button_handled = true;
+                            }
+                        }
+                    }
+                }
+                if !button_handled {
+                    // Event Viewer: category filter / row select / scroll / refresh.
+                    let evr = wm
+                        .get(ev_h)
+                        .ok()
+                        .filter(|w| w.state == win32k::window::WindowState::Visible)
+                        .filter(|_| wm.hit_test(px, py) == Some(ev_h))
+                        .map(win32k::shell::window_rect);
+                    if let Some(evr) = evr {
+                        let vis = win32k::eventviewer::visible_rows(evr).max(1);
+                        if point_in(win32k::eventviewer::refresh_rect(evr), px, py) {
+                            refresh_event_snapshot(&mut event_viewer);
+                            event_viewer.clamp_scroll(vis);
+                            damage.add(evr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(win32k::eventviewer::scroll_up_rect(evr), px, py) {
+                            event_viewer.scroll_by(-(vis as i32), vis);
+                            damage.add(evr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else if point_in(win32k::eventviewer::scroll_down_rect(evr), px, py) {
+                            event_viewer.scroll_by(vis as i32, vis);
+                            damage.add(evr);
+                            ui_handled = true;
+                            button_handled = true;
+                        } else {
+                            let mut handled = false;
+                            for idx in 0..7 {
+                                if point_in(win32k::eventviewer::category_rect(evr, idx), px, py) {
+                                    event_viewer.set_filter(if idx == 0 {
+                                        None
+                                    } else {
+                                        Some(win32k::eventviewer::EvCategory::ALL[idx - 1])
+                                    });
+                                    event_viewer.clamp_scroll(vis);
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                            if !handled {
+                                for vr in 0..vis {
+                                    if point_in(win32k::eventviewer::row_rect(evr, vr), px, py) {
+                                        event_viewer.select_visible(event_viewer.scroll + vr);
+                                        event_viewer.clamp_scroll(vis);
+                                        handled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if handled {
+                                damage.add(evr);
                                 ui_handled = true;
                                 button_handled = true;
                             }
@@ -12316,6 +12424,10 @@ fn init_desktop() -> ! {
                             refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
                             let _ = wm.show_window(taskmgr_h, true);
                             let _ = wm.raise_to_top(taskmgr_h);
+                        } else if id == 8 {
+                            refresh_event_snapshot(&mut event_viewer);
+                            let _ = wm.show_window(ev_h, true);
+                            let _ = wm.raise_to_top(ev_h);
                         } else {
                             let target =
                                 [console_h, info_h, explorer_h, notepad_h, calc_h, settings_h]
@@ -12362,6 +12474,30 @@ fn init_desktop() -> ! {
                 if apply_tm_end_task(&taskmgr, wm) {
                     refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
                     if let Ok(w) = wm.get(taskmgr_h) {
+                        damage.add(win32k::shell::window_rect(w));
+                    }
+                }
+                KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
+                drained += 1;
+                continue;
+            }
+            if wm.focused() == ev_h && matches!(c, 0x80 | 0x81 | 0x84 | 0x85 | 0x86 | 0x87) {
+                // Event Viewer owns navigation keys while focused:
+                // Up/Down step, PgUp/PgDn page, Home/End jump.
+                if let Ok(w) = wm.get(ev_h) {
+                    let vis = win32k::eventviewer::visible_rows(win32k::shell::window_rect(w))
+                        .max(1) as i32;
+                    let changed = match c {
+                        0x80 => event_viewer.move_selection(-1),
+                        0x81 => event_viewer.move_selection(1),
+                        0x86 => event_viewer.move_selection(-vis),
+                        0x87 => event_viewer.move_selection(vis),
+                        0x84 => event_viewer.select_visible(0),
+                        _ => event_viewer
+                            .select_visible(event_viewer.filtered_count().saturating_sub(1)),
+                    };
+                    event_viewer.clamp_scroll(vis as usize);
+                    if changed {
                         damage.add(win32k::shell::window_rect(w));
                     }
                 }
@@ -12723,6 +12859,15 @@ fn init_desktop() -> ! {
             if let Ok(w) = wm.get(taskmgr_h) {
                 if w.state == win32k::window::WindowState::Visible {
                     refresh_taskmgr_snapshot(&mut taskmgr, wm, &app_hwnds);
+                    damage.add(win32k::shell::window_rect(w));
+                }
+            }
+            // Event Viewer live refresh (1 Hz, only while visible).
+            if let Ok(w) = wm.get(ev_h) {
+                if w.state == win32k::window::WindowState::Visible {
+                    refresh_event_snapshot(&mut event_viewer);
+                    let vis = win32k::eventviewer::visible_rows(win32k::shell::window_rect(w));
+                    event_viewer.clamp_scroll(vis);
                     damage.add(win32k::shell::window_rect(w));
                 }
             }
@@ -13111,6 +13256,8 @@ fn init_desktop() -> ! {
                     Some(win32k::rf_icons::AppIcon::Calculator)
                 } else if h == taskmgr_h {
                     Some(win32k::rf_icons::AppIcon::TaskManager)
+                } else if h == ev_h {
+                    Some(win32k::rf_icons::AppIcon::EventViewer)
                 } else {
                     None
                 };
@@ -13476,6 +13623,14 @@ fn init_desktop() -> ! {
                             &dmg_union,
                         );
                     }
+                } else if h == ev_h {
+                    win32k::eventviewer::draw_event_viewer(
+                        &mut sink,
+                        wr,
+                        &event_viewer,
+                        &rf_pal,
+                        &dmg_union,
+                    );
                 } else if h == taskmgr_h {
                     win32k::taskmgr::draw_task_manager(
                         &mut sink,
