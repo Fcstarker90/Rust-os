@@ -5,7 +5,7 @@
 ---
 
 ```markdown
-You are taking over development of a custom **Windows NT-compatible Operating System written in safe `#![no_std]` Rust** (`c:\Users\ahmed\Desktop\osama os rusty`) whose long-term goal is running real Windows 11 applications and games with native Rust speed and a **1:1 RustyFiles Obsidian Glass modern desktop GUI**.
+You are taking over development of a custom **Windows NT-compatible Operating System written in safe `#![no_std]` Rust** (this repository) whose long-term goal is running real Windows 11 applications and games with native Rust speed and a **1:1 RustyFiles Obsidian Glass modern desktop GUI**.
 
 ## 1. Read First (Mandatory Before Any Edit)
 1. `STATE.md` — full milestone status (v1.0 M0–M15 VERIFIED + 2026-12-15 RustyFiles 1:1 GUI overhaul `BUILT_UNBOOTED`), crate status, verification log, active stubs (`S1–S16`).
@@ -122,7 +122,7 @@ cargo +nightly-x86_64-pc-windows-gnu fmt --all
 
 # 6. Boot live in QEMU (once installed via `winget install SoftwareFreedomConservancy.QEMU`)
 # Interactive GUI window:
-& "C:\Program Files\qemu\qemu-system-x86_64.exe" -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd -drive format=raw,file=target/esp.img,if=ide,index=0 -drive format=raw,file=target/blk-test.img,if=none,id=blk0 -device virtio-blk-pci,drive=blk0 -serial stdio -display sdl
+qemu-system-x86_64 -machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd -drive format=raw,file=target/esp.img,if=ide,index=0 -drive format=raw,file=target/blk-test.img,if=none,id=blk0 -device virtio-blk-pci,drive=blk0 -serial stdio -display sdl
 # Automated headless boot + DHCP/ARP verification:
 py -3 tools\boot_test.py --seconds 40
 ```

@@ -44,9 +44,11 @@ real 32-bit Windows binaries in WoW64 compatibility mode.
   (SSDT 18–29), file/memory/time services, and real cooperative compat-mode threads.
   Real 32-bit PE test executables run end-to-end over FAT32, including a GUI test that
   pumps window messages. **Grand Theft Auto III scoreboard: 172/172 imports resolve.**
-  GTA III bring-up is actively in progress — it currently boots through DllMain/CRT
-  init, cdvd streaming, and the DirectDraw/DirectInput capability probes toward
-  Direct3D 8 initialization (first rendered frame is the current milestone).
+  GTA III is playable zero-GDB in QEMU: it boots through DllMain/CRT init, cdvd
+  streaming, and Direct3D 8 initialization into its frontend menu, Liberty City
+  loading screen, and intro cutscene/gameplay — rendered by an in-kernel
+  pure-integer software D3D8 rasterizer (`win32k::d3d8_sw`, SSDT 41) presenting
+  to the GOP framebuffer.
 
 ## Repository layout
 
@@ -59,7 +61,7 @@ real 32-bit Windows binaries in WoW64 compatibility mode.
 | `io/ fs/ cm/` | I/O manager, FAT32 VFS, registry hives |
 | `ldr/` | PE loader + synthetic system DLL images (32/64-bit) |
 | `drivers/` | PS/2, RAM-disk, VirtIO-Blk/Net, NVMe probe |
-| `win32k/` | Window manager, GDI, GOP compositor, RustyFiles `rf_*` UI |
+| `win32k/` | Window manager, GDI, GOP compositor, RustyFiles `rf_*` UI, software D3D8 rasterizer (`d3d8_sw`) |
 | `crates/` | Shared ABI (`bootinfo`, `ntabi`), graphics/font/widget crates |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` Win32 crates |
 | `net/` | TCP/IP stack (Ethernet → TCP, DHCP) + AFD/Winsock layer |

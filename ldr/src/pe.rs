@@ -1352,7 +1352,7 @@ mod tests {
         let (adv_info, mut adv_mem) =
             stub_dll!(adv_file, crate::synthetic32::build_advapi32_32_image, 0x800);
         let (ole_info, mut ole_mem) =
-            stub_dll!(ole_file, crate::synthetic32::build_ole32_32_image, 0x800);
+            stub_dll!(ole_file, crate::synthetic32::build_ole32_32_image, 0xC00);
         let (wmm_info, mut wmm_mem) =
             stub_dll!(wmm_file, crate::synthetic32::build_winmm_32_image, 0x800);
         let (dd_info, mut dd_mem) =
@@ -1360,7 +1360,7 @@ mod tests {
         let (di_info, mut di_mem) =
             stub_dll!(di_file, crate::synthetic32::build_dinput8_32_image, 0x800);
         let (d3_info, mut d3_mem) =
-            stub_dll!(d3_file, crate::synthetic32::build_d3d8_32_image, 0xA00);
+            stub_dll!(d3_file, crate::synthetic32::build_d3d8_32_image, 0x1A00);
         let mut mss_mem_v = SliceMem {
             base: mss_info.image_base,
             data: &mut mss_mem,

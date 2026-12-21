@@ -5,13 +5,16 @@ single-step until fault/end. Launches QEMU itself (serial to file).
 Usage: py -3 tools/gdb_trace.py [--steps N] [breakpoint VAs...]
 Defaults: breakpoint 0x25000 (trampoline), step up to 400 insns.
 """
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
 
-QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
+# QEMU binary: $QEMU_BIN override, else qemu-system-x86_64 on PATH.
+QEMU = os.environ.get("QEMU_BIN") or shutil.which("qemu-system-x86_64") or "qemu-system-x86_64"
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
 
 

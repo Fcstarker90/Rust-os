@@ -15,6 +15,7 @@
 extern crate std;
 
 pub mod calculator;
+pub mod d3d8_sw;
 pub mod explorer;
 pub mod fb;
 pub mod gdi;

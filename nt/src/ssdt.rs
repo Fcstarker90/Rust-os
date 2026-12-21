@@ -57,6 +57,8 @@ pub mod number {
     pub const RESUME_COMPAT_THREAD: u64 = 38;
     pub const CREATE_EVENT_COMPAT: u64 = 39;
     pub const SET_EVENT_COMPAT: u64 = 40;
+    pub const D3D8_OP: u64 = 41;
+    pub const COMPAT_INPUT: u64 = 42;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -292,6 +294,14 @@ pub trait SysServices {
     ) -> NtStatus;
     /// Set or reset a compat event (SSDT 40): bool is the Win32 BOOL result.
     fn set_event_compat(&mut self, handle: u64, set_not_reset: bool) -> bool;
+    /// Software D3D8 operation (SSDT 41, internal): `args[0]` is `op`.
+    fn d3d8_op(&mut self, _args: [u64; 8]) -> i32 {
+        0x8000_4001u32 as i32 // E_NOTIMPL
+    }
+    /// Compat DirectInput/PS2 input bridge (SSDT 42, internal).
+    fn compat_input(&mut self, _mode: u32, _buf_ptr: u64, _len: u32) -> i32 {
+        0x8000_4001u32 as i32 // E_NOTIMPL
+    }
 }
 
 /// In/out parameters for `NtAllocateVirtualMemory` (copied once from
@@ -383,6 +393,8 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::RESUME_COMPAT_THREAD, handle_resume_compat_thread);
     table.register(number::CREATE_EVENT_COMPAT, handle_create_event_compat);
     table.register(number::SET_EVENT_COMPAT, handle_set_event_compat);
+    table.register(number::D3D8_OP, handle_d3d8_op);
+    table.register(number::COMPAT_INPUT, handle_compat_input);
     table
 }
 
@@ -936,6 +948,18 @@ fn handle_set_event_compat(request: &SysRequest, services: &mut dyn SysServices)
     NtStatus::from_u32(if ok { 1 } else { 0 })
 }
 
+fn handle_d3d8_op(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::from_u32(services.d3d8_op(request.args) as u32)
+}
+
+fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::from_u32(services.compat_input(
+        request.arg(0) as u32,
+        request.arg(1),
+        request.arg(2) as u32,
+    ) as u32)
+}
+
 fn handle_close(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     services.close_handle(request.arg(0))
 }
@@ -1212,11 +1236,11 @@ fn handle_read_file(request: &SysRequest, services: &mut dyn SysServices) -> NtS
         write_iosb(services, iosb_ptr, s, 0);
         return s;
     }
-    let mut scratch = [0u8; 512];
+    let mut scratch = [0u8; 2048];
     let mut done: usize = 0;
     let mut status = NtStatus::SUCCESS;
     while done < want as usize {
-        let chunk = core::cmp::min(512, want as usize - done);
+        let chunk = core::cmp::min(2048, want as usize - done);
         let (st, filled) = services.read_file(handle, &mut scratch[..chunk]);
         status = st;
         if filled > 0 {

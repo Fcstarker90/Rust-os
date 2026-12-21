@@ -18,7 +18,7 @@ pub mod fat32;
 pub mod partition;
 
 pub use blockdev::BlockDevice;
-pub use fat32::{Fat32Volume, FileInfo, RootEntry};
+pub use fat32::{Fat32Volume, FileHint, FileInfo, RootEntry};
 pub use partition::{parse_gpt, parse_mbr, Partition};
 
 /// Subsystem name (scaffold marker kept from Phase 0).

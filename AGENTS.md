@@ -81,7 +81,7 @@ Ours (Cargo workspace at root):
 | `cm/` | `cm` | Registry hives (binary parse + in-memory tree) |
 | `ldr/` | `ldr` | PE32/PE32+ loader: sections, reloc, IAT/EAT, TLS, synthetic system DLLs |
 | `se/` | `se` | SIDs, tokens, ACLs, access checks |
-| `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, and **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`) |
+| `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`), and the pure-integer software D3D8 rasterizer (`d3d8_sw`, SSDT 41) that renders GTA III to GOP |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` | Win32 API subsystem crates over `ntdll`/`win32k` |
 | `net/` | `net` | Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP stack behind AFD/Winsock |
 | `targets/` | — | Custom target JSON (`x86_64-nt-os.json`) |
@@ -96,7 +96,7 @@ All commands run from repo root.
 # NOTE: On Windows hosts with MinGW64 (no MSVC link.exe), use `+nightly-x86_64-pc-windows-gnu`
 # (installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`). Replace with `+nightly` on MSVC hosts.
 
-# Host-testable pure crates (all 527 tests)
+# Host-testable pure crates (all 560 tests)
 cargo +nightly-x86_64-pc-windows-gnu test
 
 # Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)
@@ -130,7 +130,8 @@ Notes:
   On MinGW64 hosts without MSVC `link.exe`, use `nightly-x86_64-pc-windows-gnu`
   (`rustup toolchain install nightly-x86_64-pc-windows-gnu --component rust-src rustfmt --target x86_64-unknown-uefi`).
 - **Boot test**: QEMU 11.1.0 + bundled OVMF (`share\edk2-x86_64-code.fd` →
-  `target/OVMF_CODE.fd`, single read-only pflash). Canonical flow:
+  `target/OVMF_CODE.fd`, single read-only pflash; tools locate QEMU via
+  `$QEMU_BIN` or PATH — no machine-specific paths in the repo). Canonical flow:
   `py -3 tools\make_esp.py target\esp.img target\x86_64-unknown-uefi\debug\uefi-bootloader.efi target\x86_64-nt-os\debug\ntoskrnl`,
   then headless `py -3 tools\boot_test.py --seconds 40` (serial TCP →
   `target/boot-serial.log`, `-d int,cpu_reset` → `target/qemu-debug.log`) or

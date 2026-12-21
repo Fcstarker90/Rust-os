@@ -10,6 +10,24 @@ use ntabi::{KernelResult, NtStatus};
 #[derive(Clone, Copy, Debug)]
 pub struct FpuArea(pub [u8; 512]);
 
+impl FpuArea {
+    /// Initial x87/SSE state matching Windows NT defaults (Intel SDM
+    /// Vol. 1 Table 10-2 FXSAVE map): FCW=0x027F (53-bit precision,
+    /// all 6 x87 exceptions masked), FSW=0, abridged FTW=0 (empty),
+    /// MXCSR=0x1F80 (all 6 SSE exceptions masked). Zeroing FCW/MXCSR
+    /// unmasks all FP exceptions and triggers #MF on the first fwait.
+    pub const fn default_nt() -> Self {
+        let mut bytes = [0u8; 512];
+        // FCW @ 0..2 = 0x027F LE
+        bytes[0] = 0x7F;
+        bytes[1] = 0x02;
+        // MXCSR @ 24..28 = 0x0000_1F80 LE
+        bytes[24] = 0x80;
+        bytes[25] = 0x1F;
+        Self(bytes)
+    }
+}
+
 /// Our ETHREAD/KTHREAD equivalent for kernel threads.
 pub struct Thread {
     pub id: ThreadId,
@@ -110,7 +128,7 @@ impl Thread {
             state: ThreadState::Ready,
             priority,
             context: KernelContext::for_entry(rsp, entry),
-            fpu_state: FpuArea([0; 512]),
+            fpu_state: FpuArea::default_nt(),
             stack_base,
             stack_limit,
             teb: core::ptr::null_mut(),
@@ -185,5 +203,16 @@ mod tests {
         let teb = Teb::new();
         assert_eq!(teb.client_id_process, 0);
         assert_eq!(core::mem::size_of::<Teb>(), 0x68);
+    }
+
+    #[test]
+    fn default_fpu_area_masks_x87_and_sse_exceptions() {
+        let fpu = FpuArea::default_nt();
+        let fcw = u16::from_le_bytes([fpu.0[0], fpu.0[1]]);
+        let fsw = u16::from_le_bytes([fpu.0[2], fpu.0[3]]);
+        let mxcsr = u32::from_le_bytes([fpu.0[24], fpu.0[25], fpu.0[26], fpu.0[27]]);
+        assert_eq!(fcw, 0x027F);
+        assert_eq!(fsw, 0);
+        assert_eq!(mxcsr, 0x1F80);
     }
 }

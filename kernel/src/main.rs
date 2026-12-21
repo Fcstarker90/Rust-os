@@ -281,7 +281,7 @@ pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> ! {
             let pd_idx = (va >> 21) & 0x1FF;
             let pt_idx = (va >> 12) & 0x1FF;
             let slot = (page / 512) as usize; // PT pool slot for this 2 MiB chunk
-            let pt_phys = pt_pool_phys + slot as u64 * 4096 * 512;
+            let pt_phys = pt_pool_phys + slot as u64 * 4096;
             we(pd_hi_phys + pd_idx * 8, pt_phys | PTE_PW);
             let leaf_flags: u64 = if va < rodata_va {
                 0x1 // P: text RX
@@ -450,6 +450,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m12(info.kernel_load_base);
+                run_gta3_compat(false);
             }
             Err(status) => {
                 serial::write_str("BUGCHECK: BootInfo/map validation failed: ");
@@ -1612,7 +1613,41 @@ unsafe fn gui_post(hwnd: u32, msg: u32, w: u64, l: u64) -> ntabi::NtStatus {
 
 /// Per-handle FAT file offsets (slot index → byte offset);
 /// `u32::MAX` slot = empty. Single-CPU syscall context only.
-static mut FILE_OFFSETS: [(u32, u64); 16] = [(u32::MAX, 0); 16];
+static mut FILE_OFFSETS: [(u32, u64); 64] = [(u32::MAX, 0); 64];
+/// Per-handle FAT cluster cursor cache (parallel to `FILE_OFFSETS`);
+/// cleared on close and invalidated globally on write/create/delete.
+static mut FILE_HINTS: [(u32, Option<fs::FileHint>); 64] = [(u32::MAX, None); 64];
+
+unsafe fn file_hint_get(slot: u32) -> Option<fs::FileHint> {
+    // SAFETY: per file_offset_get contract.
+    unsafe {
+        let t = &*core::ptr::addr_of!(FILE_HINTS);
+        t.iter().find(|&&(s, _)| s == slot).and_then(|&(_, h)| h)
+    }
+}
+
+unsafe fn file_hint_set(slot: u32, hint: Option<fs::FileHint>) {
+    // SAFETY: per file_offset_get contract.
+    unsafe {
+        let t = &mut *core::ptr::addr_of_mut!(FILE_HINTS);
+        for e in t.iter_mut() {
+            if e.0 == slot || e.0 == u32::MAX {
+                *e = (slot, hint);
+                return;
+            }
+        }
+    }
+}
+
+unsafe fn file_hints_clear_all() {
+    // SAFETY: per file_offset_get contract.
+    unsafe {
+        let t = &mut *core::ptr::addr_of_mut!(FILE_HINTS);
+        for e in t.iter_mut() {
+            *e = (u32::MAX, None);
+        }
+    }
+}
 
 /// Read the current offset for an object slot (0 if untracked).
 ///
@@ -1655,6 +1690,12 @@ unsafe fn file_offset_clear(slot: u32) {
         for e in t.iter_mut() {
             if e.0 == slot {
                 *e = (u32::MAX, 0);
+            }
+        }
+        let h = &mut *core::ptr::addr_of_mut!(FILE_HINTS);
+        for e in h.iter_mut() {
+            if e.0 == slot {
+                *e = (u32::MAX, None);
             }
         }
     }
@@ -1721,7 +1762,13 @@ fn display_push(
         }
         return true;
     }
-    if !valid_83_component(comp) {
+    // Win32 strips trailing ASCII spaces/dots from path components
+    // (e.g. GTA III's ReadLine turns CRLF into trailing ' ').
+    let mut comp = comp;
+    while matches!(comp.last(), Some(&b' ') | Some(&b'.')) {
+        comp = &comp[..comp.len() - 1];
+    }
+    if comp.is_empty() || !valid_83_component(comp) {
         return false;
     }
     let need = comp.len() + if *nm > 0 { 1 } else { 0 };
@@ -1837,11 +1884,13 @@ unsafe fn resolve_file_handle(handle: u64) -> ntabi::KernelResult<(usize, [u8; 9
     }
 }
 
-/// Frames backing committed `NtAllocateVirtualMemory` regions
-/// (base VA, physical base, page count). Page-table frames from the
-/// mapper are intentionally leaked (few per region; v1 accounting —
-/// data frames are reclaimed on MEM_RELEASE).
-static mut ALLOC_FRAME_TRACK: [(u64, u64, u64); 32] = [(0, 0, 0); 32];
+/// Invalidate a single TLB entry after unmapping a user page.
+#[inline]
+unsafe fn invlpg_va(va: u64) {
+    // SAFETY: CPL0 syscall context; INVLPG on a user VA cannot fault
+    // and only invalidates the local CPU's TLB entry.
+    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+}
 
 /// Protection → page flags for commit mapping (W^X subset; RWX is
 /// rejected by `protect::validate` before this point).
@@ -1973,6 +2022,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     match with_file_volume(&mut |vol, dev| vol.write_file_at(dev, fname, off, data))
                     {
                         Ok(nwritten) => {
+                            file_hints_clear_all();
                             file_offset_set(slot as u32, off + nwritten as u64);
                             ntabi::NtStatus::SUCCESS
                         }
@@ -1991,16 +2041,30 @@ impl nt::ssdt::SysServices for KernelSysServices {
         if req.process_handle != CURRENT_PROCESS && req.process_handle != 0xFFFF_FFFF {
             return ntabi::NtStatus::ACCESS_DENIED;
         }
-        // SAFETY: VM_REGIONS/ALLOC_FRAME_TRACK statics; single-CPU
-        // syscall context. Committed regions get real pages mapped in
-        // the active process CR3 (GTA3 CRT malloc depends on it);
-        // frames are tracked for MEM_RELEASE reclaim.
+        // SAFETY: VM_REGIONS/FRAME_ALLOCATOR statics; single-CPU
+        // syscall context. Committed regions get real pages mapped
+        // one frame at a time in the active process CR3 (reusing freed
+        // frames LIFO with no parallel tracking cap); MEM_RELEASE
+        // unmaps via the page table and returns each frame.
         unsafe {
             let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
             let base_in = if req.base == 0 { None } else { Some(req.base) };
             let (base, size) = match regions.alloc(base_in, req.size, req.alloc_type, req.protect) {
                 Ok(v) => v,
-                Err(s) => return s,
+                Err(s) => {
+                    if nt::entry::compat_budget_remaining() < u64::MAX {
+                        serial::write_str("GTA3ALLOC: regions.alloc fail size=");
+                        serial::write_u64_hex(req.size);
+                        serial::write_str(" type=");
+                        serial::write_u64_hex(req.alloc_type as u64);
+                        serial::write_str(" prot=");
+                        serial::write_u64_hex(req.protect as u64);
+                        serial::write_str(" st=");
+                        serial::write_u64_hex(s.to_u32() as u64);
+                        serial::write_str("\n");
+                    }
+                    return s;
+                }
             };
             if req.alloc_type & nt::vm::alloc_type::MEM_COMMIT == 0 {
                 req.base = base;
@@ -2008,49 +2072,57 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 return ntabi::NtStatus::SUCCESS;
             }
             let pages = (size + 4095) / 4096;
-            let track = &mut *core::ptr::addr_of_mut!(ALLOC_FRAME_TRACK);
-            let slot = track.iter().position(|e| e.2 == 0);
-            let Some(slot) = slot else {
-                let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
-                return ntabi::NtStatus::NO_MEMORY;
-            };
+            let is_fresh_reserve = req.alloc_type & nt::vm::alloc_type::MEM_RESERVE != 0;
             let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
-            let phys = match allocator.alloc_frames(pages) {
-                Ok(p) => p,
-                Err(s) => {
-                    let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
-                    return s;
-                }
-            };
-            // SAFETY: freshly allocated exclusive frames; zero them.
-            core::ptr::write_bytes(phys as *mut u8, 0, (pages * 4096) as usize);
             let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
             let mapper = mm::Mapper::new(root);
             let mut pt_log = FrameLog::new();
             let flags = alloc_page_flags(req.protect);
             let mut map_err: Option<ntabi::NtStatus> = None;
+            let mut mapped_count = 0u64;
             for page in 0..pages {
+                let va = base + page * 4096;
+                if !is_fresh_reserve && mapper.translate(&mut IdentityPhysMem, va).is_some() {
+                    continue;
+                }
+                let phys = match allocator.alloc_frame() {
+                    Ok(p) => p,
+                    Err(s) => {
+                        map_err = Some(s);
+                        break;
+                    }
+                };
+                // SAFETY: freshly allocated exclusive frame; zero via direct map
+                // (runs under process CR3, which omits the identity window).
+                core::ptr::write_bytes(phys_to_va(phys) as *mut u8, 0, 4096);
                 let mut source = || alloc_logged_frame(&mut pt_log);
-                if let Err(s) = mapper.map(
-                    &mut IdentityPhysMem,
-                    &mut source,
-                    base + page * 4096,
-                    phys + page * 4096,
-                    flags,
-                ) {
+                if let Err(s) = mapper.map(&mut IdentityPhysMem, &mut source, va, phys, flags) {
+                    let _ = allocator.free_frame(phys);
                     map_err = Some(s);
                     break;
                 }
+                mapped_count = page + 1;
             }
             if let Some(s) = map_err {
-                for page in 0..pages {
-                    let _ = mapper.unmap(&mut IdentityPhysMem, base + page * 4096);
+                if is_fresh_reserve {
+                    for page in 0..mapped_count {
+                        let va = base + page * 4096;
+                        if let Ok(phys) = mapper.unmap(&mut IdentityPhysMem, va) {
+                            invlpg_va(va);
+                            let _ = allocator.free_frame(phys);
+                        }
+                    }
+                    let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
                 }
-                let _ = allocator.free_frames(phys, pages);
-                let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
+                if nt::entry::compat_budget_remaining() < u64::MAX {
+                    serial::write_str("GTA3ALLOC: commit fail size=");
+                    serial::write_u64_hex(req.size);
+                    serial::write_str(" st=");
+                    serial::write_u64_hex(s.to_u32() as u64);
+                    serial::write_str("\n");
+                }
                 return s;
             }
-            track[slot] = (base, phys, pages);
             req.base = base;
             req.size = size;
             ntabi::NtStatus::SUCCESS
@@ -2067,24 +2139,28 @@ impl nt::ssdt::SysServices for KernelSysServices {
         if process_handle != CURRENT_PROCESS && process_handle != 0xFFFF_FFFF {
             return ntabi::NtStatus::ACCESS_DENIED;
         }
-        // SAFETY: as alloc_vm. MEM_RELEASE also unmaps pages and
-        // frees their frames (tracked at commit time).
+        // SAFETY: as alloc_vm. MEM_RELEASE unmaps pages for committed
+        // regions, invalidates TLB, and frees each physical frame back
+        // to FRAME_ALLOCATOR. Uncommitted loader reservations are
+        // reclaimed by their own FrameLog teardown, never double-freed.
         unsafe {
             let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let info = regions.find_reservation(base);
             match regions.free(base, size, free_type) {
                 Ok(()) => {
                     if free_type & nt::vm::alloc_type::MEM_RELEASE != 0 {
-                        let track = &mut *core::ptr::addr_of_mut!(ALLOC_FRAME_TRACK);
-                        if let Some(ent) = track.iter_mut().find(|e| e.0 == base && e.2 != 0) {
-                            let (b, phys, pages) = (ent.0, ent.1, ent.2);
-                            *ent = (0, 0, 0);
+                        if let Some((reg_size, _, true)) = info {
+                            let pages = (reg_size + 4095) / 4096;
                             let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
                             let mapper = mm::Mapper::new(root);
-                            for page in 0..pages {
-                                let _ = mapper.unmap(&mut IdentityPhysMem, b + page * 4096);
-                            }
                             let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
-                            let _ = allocator.free_frames(phys, pages);
+                            for page in 0..pages {
+                                let va = base + page * 4096;
+                                if let Ok(phys) = mapper.unmap(&mut IdentityPhysMem, va) {
+                                    invlpg_va(va);
+                                    let _ = allocator.free_frame(phys);
+                                }
+                            }
                         }
                     }
                     ntabi::NtStatus::SUCCESS
@@ -2097,6 +2173,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
     fn terminate_process(&mut self, process_handle: u64, exit_status: i32) -> ntabi::NtStatus {
         if process_handle != CURRENT_PROCESS {
             return ntabi::NtStatus::ACCESS_DENIED;
+        }
+        if nt::entry::compat_budget_remaining() < u64::MAX {
+            serial::write_str("GTA3EXIT: status=");
+            serial::write_u64_hex(exit_status as u32 as u64);
+            serial::write_str("\n");
         }
         let _ = exit_status;
         PROCESS_TERMINATED.store(true, core::sync::atomic::Ordering::Release);
@@ -2233,9 +2314,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 }
                 Ok(ob::ObjectBody::File { name }) => {
                     let off = file_offset_get(slot as u32);
+                    let hint = file_hint_get(slot as u32);
                     let fname = file_name_str(name);
-                    match with_file_volume(&mut |vol, dev| vol.read_file_at(dev, fname, off, buf)) {
-                        Ok(nread) => {
+                    match with_file_volume(&mut |vol, dev| {
+                        vol.read_file_at_hint(dev, fname, off, buf, hint)
+                    }) {
+                        Ok((nread, next_hint)) => {
+                            file_hint_set(slot as u32, next_hint);
                             file_offset_set(slot as u32, off + nread as u64);
                             (ntabi::NtStatus::SUCCESS, nread)
                         }
@@ -2267,6 +2352,15 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND) => Ok(false),
                 Err(s) => Err(s),
             })?;
+            if nt::entry::compat_budget_remaining() < u64::MAX {
+                serial::write_str("GTA3FILE: ");
+                serial::write_str(name);
+                serial::write_str(" disp=");
+                serial::write_u64_dec(disposition as u64);
+                serial::write_str(" exists=");
+                serial::write_u64_dec(if exists { 1 } else { 0 });
+                serial::write_str("\n");
+            }
             let needs_create = match disposition {
                 1 => {
                     // CREATE_NEW
@@ -2322,6 +2416,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let _ = vol.stamp_file_datetime(dev, name, dd, dt);
                     Ok(())
                 })?;
+                file_hints_clear_all();
             }
             let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
             let slot =
@@ -2390,7 +2485,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
             return ntabi::NtStatus::INVALID_PARAMETER;
         };
         match with_file_volume(&mut |vol, dev| vol.delete_file(dev, name)) {
-            Ok(()) => ntabi::NtStatus::SUCCESS,
+            Ok(()) => {
+                // SAFETY: single-CPU syscall context (per file_hints_clear_all).
+                unsafe { file_hints_clear_all() };
+                ntabi::NtStatus::SUCCESS
+            }
             Err(s) => s,
         }
     }
@@ -2461,7 +2560,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 let pages = (sz + 4095) / 4096;
                 let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
                 let phys = allocator.alloc_frames(pages)?;
-                core::ptr::write_bytes(phys as *mut u8, 0, (pages * 4096) as usize);
+                core::ptr::write_bytes(phys_to_va(phys) as *mut u8, 0, (pages * 4096) as usize);
                 let mapper = mm::Mapper::new(root);
                 let mut pt_log = FrameLog::new();
                 for page in 0..pages {
@@ -2831,6 +2930,49 @@ impl nt::ssdt::SysServices for KernelSysServices {
         }
     }
 
+    fn d3d8_op(&mut self, args: [u64; 8]) -> i32 {
+        d3d8_sw_dispatch(args)
+    }
+
+    fn compat_input(&mut self, mode: u32, buf_ptr: u64, len: u32) -> i32 {
+        ps2_drain_compat_polling();
+        if mode != 0 || buf_ptr == 0 {
+            return 0;
+        }
+        // SAFETY: single-CPU syscall context; DI_* statics updated under cli.
+        unsafe {
+            if len == 256 {
+                let mut snap = [0u8; 256];
+                let keys = &*core::ptr::addr_of!(DI_KEYS);
+                let latched = &mut *core::ptr::addr_of_mut!(DI_KEYS_LATCHED);
+                for i in 0..256 {
+                    snap[i] = keys[i] | latched[i];
+                    latched[i] = 0;
+                }
+                if copy_to_active_user(buf_ptr, &snap) {
+                    return 0;
+                }
+                return 0x8007_0057u32 as i32; // E_INVALIDARG
+            }
+            if len == 16 || len == 20 {
+                let dx = DI_MOUSE_DX.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let dy = DI_MOUSE_DY.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let btns = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed);
+                let mut pkt = [0u8; 20];
+                pkt[0..4].copy_from_slice(&dx.to_le_bytes());
+                pkt[4..8].copy_from_slice(&dy.to_le_bytes());
+                pkt[12] = if btns & 1 != 0 { 0x80 } else { 0 };
+                pkt[13] = if btns & 2 != 0 { 0x80 } else { 0 };
+                pkt[14] = if btns & 4 != 0 { 0x80 } else { 0 };
+                if copy_to_active_user(buf_ptr, &pkt[..len as usize]) {
+                    return 0;
+                }
+                return 0x8007_0057u32 as i32;
+            }
+            0
+        }
+    }
+
     fn get_proc_address(&mut self, module: u64, name: &[u8]) -> ntabi::KernelResult<u64> {
         // Walk the mapped module's PE headers by hand (parse_pe
         // needs the whole file; here only the header pages and
@@ -2964,6 +3106,9 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
             // WM_CREATE is posted, mirroring real CreateWindowEx.
             let _ = gui_post(hwnd.0, 0x0001, 0, 0);
+            if nt::entry::compat_budget_remaining() < u64::MAX {
+                COMPAT_GAME_HWND.store(hwnd.0, core::sync::atomic::Ordering::Relaxed);
+            }
             Ok(hwnd.0 as u64)
         }
     }
@@ -3104,14 +3249,41 @@ impl nt::ssdt::SysServices for KernelSysServices {
         filter: u64,
         remove: bool,
     ) -> ntabi::KernelResult<(u32, u32, u64, u64)> {
+        if nt::entry::compat_budget_remaining() < u64::MAX {
+            ps2_drain_compat_polling();
+        }
         // SAFETY: queue statics; single-CPU syscall context.
         unsafe {
             let q = &mut *core::ptr::addr_of_mut!(MSG_QUEUE);
             let count = &mut *core::ptr::addr_of_mut!(MSG_COUNT);
+            let cur_pc = (*core::ptr::addr_of!(D3D8_SW)).present_count;
+            let in_compat = nt::entry::compat_budget_remaining() < u64::MAX;
             for i in 0..*count {
                 if filter == 0 || q[i].hwnd as u64 == filter {
                     let m = q[i];
+                    // Under software rendering, a fast tap's WM_KEYUP / WM_LBUTTONUP can
+                    // arrive in the same frame as WM_KEYDOWN / WM_LBUTTONDOWN; defer the
+                    // release until the next Present so the game's per-frame poll sees the press.
+                    if in_compat
+                        && m.msg == 0x0101
+                        && cur_pc
+                            <= LAST_KEYDOWN_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                    if in_compat
+                        && m.msg == 0x0202
+                        && cur_pc <= LAST_LBTN_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+                    {
+                        continue;
+                    }
                     if remove {
+                        if in_compat && m.msg == 0x0100 {
+                            LAST_KEYDOWN_PRESENT
+                                .store(cur_pc, core::sync::atomic::Ordering::Relaxed);
+                        } else if in_compat && m.msg == 0x0201 {
+                            LAST_LBTN_PRESENT.store(cur_pc, core::sync::atomic::Ordering::Relaxed);
+                        }
                         for j in i..*count - 1 {
                             q[j] = q[j + 1];
                         }
@@ -3656,8 +3828,9 @@ fn alloc_zeroed_frame() -> ntabi::KernelResult<u64> {
     unsafe {
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let frame = alloc.alloc_frame()?;
-        // SAFETY: frame is exclusively ours; identity-mapped RAM.
-        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        // SAFETY: frame is exclusively ours; zero via direct map so it
+        // works under process CR3s that omit the identity window.
+        core::ptr::write_bytes(phys_to_va(frame) as *mut u8, 0, 4096);
         Ok(frame)
     }
 }
@@ -3779,8 +3952,16 @@ unsafe fn load_image_into(
             if hdr_pages > 0 {
                 let phys_base = allocator.alloc_frames(hdr_pages)?;
                 flog.push(phys_base, hdr_pages);
-                core::ptr::write_bytes(phys_base as *mut u8, 0, (hdr_pages * 4096) as usize);
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), phys_base as *mut u8, hdr_bytes);
+                core::ptr::write_bytes(
+                    phys_to_va(phys_base) as *mut u8,
+                    0,
+                    (hdr_pages * 4096) as usize,
+                );
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    phys_to_va(phys_base) as *mut u8,
+                    hdr_bytes,
+                );
                 let mut source = || alloc_logged_frame(&mut *flog);
                 for page in 0..hdr_pages {
                     mapper.map(
@@ -3797,11 +3978,11 @@ unsafe fn load_image_into(
             let pages = mm::frame::align_up(seg.mem_size, 4096) / 4096;
             let phys_base = allocator.alloc_frames(pages)?;
             flog.push(phys_base, pages);
-            // SAFETY: exclusive frames; zero, then copy file bytes.
-            core::ptr::write_bytes(phys_base as *mut u8, 0, (pages * 4096) as usize);
+            // SAFETY: exclusive frames; zero via direct map, then copy file bytes.
+            core::ptr::write_bytes(phys_to_va(phys_base) as *mut u8, 0, (pages * 4096) as usize);
             core::ptr::copy_nonoverlapping(
                 bytes.as_ptr().add(seg.file_offset as usize),
-                phys_base as *mut u8,
+                phys_to_va(phys_base) as *mut u8,
                 seg.file_size as usize,
             );
             let mut source = || alloc_logged_frame(&mut *flog);
@@ -4953,8 +5134,10 @@ fn run_gta3_compat(force: bool) {
         // NtTerminateProcess in the WoW64 gate (switch-back here);
         // a ring-3 fault aborts via the HAL user-fault hook instead
         // of BugChecking (both paths land back below).
-        nt::entry::set_compat_budget(1_000_000);
+        nt::entry::set_compat_budget(50_000_000);
         hal::cpu::set_user_fault_hook(Some(compat_fault_abort));
+        d3d8_sw_reset();
+        reset_compat_input_state();
         serial::write_str("GTALAUNCH2: entering compat mode (loader stub -> GTA3 entry)\n");
         // SAFETY: per ke::context_switch contract + trampoline docs.
         ke::context::context_switch(core::ptr::addr_of_mut!(MAIN_CONTEXT), user_ctx);
@@ -5033,7 +5216,6 @@ fn init_m10(kernel_load_base: u64) {
     run_pe32_spike();
     run_win32_test();
     run_win32_gui_test();
-    run_gta3_compat(false);
 }
 
 /// Launch one dynamically linked image: map synthetic `ntdll.dll` +
@@ -6263,11 +6445,27 @@ fn ps2_drain_mouse(limit: u32) {
                             .clamp(0, if max_y > 0 { max_y } else { 4095 });
                         MOUSE_X.store(nx, core::sync::atomic::Ordering::Relaxed);
                         MOUSE_Y.store(ny, core::sync::atomic::Ordering::Relaxed);
-                        MOUSE_BUTTONS.store(
-                            (p.left as u8) | ((p.right as u8) << 1) | ((p.middle as u8) << 2),
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
+                        let prev_btns = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed);
+                        let new_btns =
+                            (p.left as u8) | ((p.right as u8) << 1) | ((p.middle as u8) << 2);
+                        MOUSE_BUTTONS.store(new_btns, core::sync::atomic::Ordering::Relaxed);
                         MOUSE_PACKETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if nt::entry::compat_budget_remaining() < u64::MAX {
+                            DI_MOUSE_DX.fetch_add(p.dx, core::sync::atomic::Ordering::Relaxed);
+                            DI_MOUSE_DY.fetch_add(p.dy, core::sync::atomic::Ordering::Relaxed);
+                            let hwnd = COMPAT_GAME_HWND.load(core::sync::atomic::Ordering::Relaxed);
+                            if hwnd != 0 {
+                                let lp = ((nx & 0xFFFF) as u64) | (((ny & 0xFFFF) as u64) << 16);
+                                if (new_btns & 1) != 0 && (prev_btns & 1) == 0 {
+                                    let _ = gui_post(hwnd, 0x0201, 1, lp); // WM_LBUTTONDOWN
+                                } else if (new_btns & 1) == 0 && (prev_btns & 1) != 0 {
+                                    let _ = gui_post(hwnd, 0x0202, 0, lp); // WM_LBUTTONUP
+                                }
+                                if p.dx != 0 || p.dy != 0 {
+                                    let _ = gui_post(hwnd, 0x0200, new_btns as u64, lp);
+                                }
+                            }
+                        }
                     }
                 }
                 None => break,
@@ -6457,6 +6655,576 @@ extern "C" fn kernel_wndproc(_hwnd: u32, _msg: u32, _w: u64, _l: u64) -> i64 {
 /// builds where the handler wins the OBF edge).
 static PS2_CONFIGURING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+// --- Compat input bridge (DirectInput8 + Win32 WM_KEY*/WM_MOUSE*) ---
+static COMPAT_GAME_HWND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DI_MOUSE_DX: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static DI_MOUSE_DY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static mut DI_KEYS: [u8; 256] = [0; 256];
+static mut DI_KEYS_LATCHED: [u8; 256] = [0; 256];
+static mut DI_KB_EXT: bool = false;
+static mut DI_KB_BREAK: bool = false;
+
+static LAST_KEYDOWN_PRESENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_LBTN_PRESENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn reset_compat_input_state() {
+    COMPAT_GAME_HWND.store(0, core::sync::atomic::Ordering::Relaxed);
+    DI_MOUSE_DX.store(0, core::sync::atomic::Ordering::Relaxed);
+    DI_MOUSE_DY.store(0, core::sync::atomic::Ordering::Relaxed);
+    LAST_KEYDOWN_PRESENT.store(0, core::sync::atomic::Ordering::Relaxed);
+    LAST_LBTN_PRESENT.store(0, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: called before compat entry in single-CPU context.
+    unsafe {
+        *core::ptr::addr_of_mut!(DI_KEYS) = [0; 256];
+        *core::ptr::addr_of_mut!(DI_KEYS_LATCHED) = [0; 256];
+        *core::ptr::addr_of_mut!(DI_KB_EXT) = false;
+        *core::ptr::addr_of_mut!(DI_KB_BREAK) = false;
+    }
+}
+
+fn ps2_set2_to_dik(extended: bool, code: u8) -> Option<u8> {
+    if extended {
+        return match code {
+            0x75 => Some(0xC8), // UP
+            0x72 => Some(0xD0), // DOWN
+            0x6B => Some(0xCB), // LEFT
+            0x74 => Some(0xCD), // RIGHT
+            0x14 => Some(0x9D), // RCONTROL
+            0x11 => Some(0xB8), // RALT
+            0x6C => Some(0xC7), // HOME
+            0x69 => Some(0xCF), // END
+            0x7D => Some(0xC9), // PGUP
+            0x7A => Some(0xD1), // PGDN
+            0x70 => Some(0xD2), // INSERT
+            0x71 => Some(0xD3), // DELETE
+            0x5A => Some(0x9C), // NUMPADENTER
+            _ => None,
+        };
+    }
+    match code {
+        0x76 => Some(0x01), // ESCAPE
+        0x16 => Some(0x02), // 1
+        0x1E => Some(0x03), // 2
+        0x26 => Some(0x04), // 3
+        0x25 => Some(0x05), // 4
+        0x2E => Some(0x06), // 5
+        0x36 => Some(0x07), // 6
+        0x3D => Some(0x08), // 7
+        0x3E => Some(0x09), // 8
+        0x46 => Some(0x0A), // 9
+        0x45 => Some(0x0B), // 0
+        0x66 => Some(0x0E), // BACK
+        0x0D => Some(0x0F), // TAB
+        0x15 => Some(0x10), // Q
+        0x1D => Some(0x11), // W
+        0x24 => Some(0x12), // E
+        0x2D => Some(0x13), // R
+        0x2C => Some(0x14), // T
+        0x35 => Some(0x15), // Y
+        0x3C => Some(0x16), // U
+        0x43 => Some(0x17), // I
+        0x44 => Some(0x18), // O
+        0x4D => Some(0x19), // P
+        0x5A => Some(0x1C), // RETURN
+        0x14 => Some(0x1D), // LCONTROL
+        0x1C => Some(0x1E), // A
+        0x1B => Some(0x1F), // S
+        0x23 => Some(0x20), // D
+        0x2B => Some(0x21), // F
+        0x34 => Some(0x22), // G
+        0x33 => Some(0x23), // H
+        0x3B => Some(0x24), // J
+        0x42 => Some(0x25), // K
+        0x4B => Some(0x26), // L
+        0x12 => Some(0x2A), // LSHIFT
+        0x1A => Some(0x2C), // Z
+        0x22 => Some(0x2D), // X
+        0x21 => Some(0x2E), // C
+        0x2A => Some(0x2F), // V
+        0x32 => Some(0x30), // B
+        0x31 => Some(0x31), // N
+        0x3A => Some(0x32), // M
+        0x59 => Some(0x36), // RSHIFT
+        0x11 => Some(0x38), // LALT
+        0x29 => Some(0x39), // SPACE
+        0x58 => Some(0x3A), // CAPITAL
+        0x05 => Some(0x3B), // F1
+        0x06 => Some(0x3C), // F2
+        0x04 => Some(0x3D), // F3
+        0x0C => Some(0x3E), // F4
+        0x03 => Some(0x3F), // F5
+        0x0B => Some(0x40), // F6
+        0x83 => Some(0x41), // F7
+        0x0A => Some(0x42), // F8
+        0x01 => Some(0x43), // F9
+        0x09 => Some(0x44), // F10
+        0x78 => Some(0x57), // F11
+        0x07 => Some(0x58), // F12
+        _ => None,
+    }
+}
+
+unsafe fn feed_compat_dik(byte: u8) {
+    if byte == 0xE0 {
+        *core::ptr::addr_of_mut!(DI_KB_EXT) = true;
+        return;
+    }
+    if byte == 0xF0 {
+        *core::ptr::addr_of_mut!(DI_KB_BREAK) = true;
+        return;
+    }
+    let ext = *core::ptr::addr_of!(DI_KB_EXT);
+    let brk = *core::ptr::addr_of!(DI_KB_BREAK);
+    *core::ptr::addr_of_mut!(DI_KB_EXT) = false;
+    *core::ptr::addr_of_mut!(DI_KB_BREAK) = false;
+    if let Some(dik) = ps2_set2_to_dik(ext, byte) {
+        if brk {
+            (*core::ptr::addr_of_mut!(DI_KEYS))[dik as usize] = 0;
+        } else {
+            (*core::ptr::addr_of_mut!(DI_KEYS))[dik as usize] = 0x80;
+            (*core::ptr::addr_of_mut!(DI_KEYS_LATCHED))[dik as usize] = 0x80;
+        }
+    }
+}
+
+fn ps2_drain_compat_polling() {
+    let flags: u64;
+    // SAFETY: save IF, mask during shared PS/2 decoder access, restore.
+    unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem));
+    }
+    ps2_drain_keyboard(16);
+    ps2_drain_mouse(12);
+    if flags & 0x200 != 0 {
+        // SAFETY: restoring caller's IF=1.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+    }
+}
+
+// --- Software D3D8 arena + SSDT 41 dispatcher ------------------------
+struct D3d8Arena {
+    ready: bool,
+    color_phys: u64,
+    z_phys: u64,
+    tex_phys: u64,
+    tex_pixels: usize,
+    vb_phys: u64,
+    vb_bytes: usize,
+    ib_phys: u64,
+    ib_bytes: usize,
+    scratch_phys: u64,
+    scratch_bytes: usize,
+}
+
+static mut D3D8_ARENA: D3d8Arena = D3d8Arena {
+    ready: false,
+    color_phys: 0,
+    z_phys: 0,
+    tex_phys: 0,
+    tex_pixels: 0,
+    vb_phys: 0,
+    vb_bytes: 0,
+    ib_phys: 0,
+    ib_bytes: 0,
+    scratch_phys: 0,
+    scratch_bytes: 0,
+};
+
+static mut D3D8_SW: win32k::d3d8_sw::D3d8State = win32k::d3d8_sw::D3d8State::new();
+
+unsafe fn ensure_d3d8_arena() -> bool {
+    let a = &mut *core::ptr::addr_of_mut!(D3D8_ARENA);
+    if a.ready {
+        return true;
+    }
+    let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+    let Ok(color_phys) = alloc.alloc_frames(300) else {
+        return false;
+    };
+    let Ok(z_phys) = alloc.alloc_frames(150) else {
+        return false;
+    };
+    let Ok(vb_phys) = alloc.alloc_frames(1024) else {
+        return false;
+    };
+    let Ok(ib_phys) = alloc.alloc_frames(512) else {
+        return false;
+    };
+    let Ok(scratch_phys) = alloc.alloc_frames(1024) else {
+        return false;
+    };
+    let (tex_phys, tex_pages) = match alloc.alloc_frames(8192) {
+        Ok(p) => (p, 8192usize),
+        Err(_) => match alloc.alloc_frames(4096) {
+            Ok(p) => (p, 4096usize),
+            Err(_) => match alloc.alloc_frames(2048) {
+                Ok(p) => (p, 2048usize),
+                Err(_) => return false,
+            },
+        },
+    };
+    core::ptr::write_bytes(phys_to_va(color_phys) as *mut u8, 0, 300 * 4096);
+    core::ptr::write_bytes(phys_to_va(z_phys) as *mut u8, 0xFF, 150 * 4096);
+    a.color_phys = color_phys;
+    a.z_phys = z_phys;
+    a.tex_phys = tex_phys;
+    a.tex_pixels = tex_pages * 1024;
+    a.vb_phys = vb_phys;
+    a.vb_bytes = 1024 * 4096;
+    a.ib_phys = ib_phys;
+    a.ib_bytes = 512 * 4096;
+    a.scratch_phys = scratch_phys;
+    a.scratch_bytes = 1024 * 4096;
+    a.ready = true;
+    serial::write_str("D3D8SW: arena ready tex_mib=");
+    serial::write_u64_dec((tex_pages * 4 / 1024) as u64);
+    serial::write_str("\n");
+    true
+}
+
+fn d3d8_sw_reset() {
+    // SAFETY: single-CPU context before compat launch.
+    unsafe {
+        let _ = ensure_d3d8_arena();
+        (*core::ptr::addr_of_mut!(D3D8_SW)).reset();
+    }
+}
+
+unsafe fn copy_from_active_user(dst: &mut [u8], user_va: u64) -> bool {
+    if user_va == 0 || user_va >= 0x8000_0000 {
+        return false;
+    }
+    let Some(end) = user_va.checked_add(dst.len() as u64) else {
+        return false;
+    };
+    if end > 0x8000_0000 {
+        return false;
+    }
+    let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+    let mapper = mm::Mapper::new(root);
+    let mut done = 0usize;
+    while done < dst.len() {
+        let va = user_va + done as u64;
+        let off = (va & 0xFFF) as usize;
+        let chunk = (4096 - off).min(dst.len() - done);
+        let Some((phys, _)) = mapper.translate(&mut IdentityPhysMem, va) else {
+            return false;
+        };
+        core::ptr::copy_nonoverlapping(
+            phys_to_va(phys) as *const u8,
+            dst.as_mut_ptr().add(done),
+            chunk,
+        );
+        done += chunk;
+    }
+    true
+}
+
+unsafe fn copy_to_active_user(user_va: u64, src: &[u8]) -> bool {
+    if user_va == 0 || user_va >= 0x8000_0000 {
+        return false;
+    }
+    let Some(end) = user_va.checked_add(src.len() as u64) else {
+        return false;
+    };
+    if end > 0x8000_0000 {
+        return false;
+    }
+    let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+    let mapper = mm::Mapper::new(root);
+    let mut done = 0usize;
+    while done < src.len() {
+        let va = user_va + done as u64;
+        let off = (va & 0xFFF) as usize;
+        let chunk = (4096 - off).min(src.len() - done);
+        let Some((phys, _)) = mapper.translate(&mut IdentityPhysMem, va) else {
+            return false;
+        };
+        core::ptr::copy_nonoverlapping(src.as_ptr().add(done), phys_to_va(phys) as *mut u8, chunk);
+        done += chunk;
+    }
+    true
+}
+
+fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
+    use win32k::d3d8_sw::{op, HEIGHT, WIDTH};
+    // SAFETY: single-CPU syscall context; arena validated by ensure_d3d8_arena.
+    unsafe {
+        if !ensure_d3d8_arena() {
+            return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
+        }
+        let a = &*core::ptr::addr_of!(D3D8_ARENA);
+        let st = &mut *core::ptr::addr_of_mut!(D3D8_SW);
+        let color =
+            core::slice::from_raw_parts_mut(phys_to_va(a.color_phys) as *mut u32, WIDTH * HEIGHT);
+        let zbuf =
+            core::slice::from_raw_parts_mut(phys_to_va(a.z_phys) as *mut u16, WIDTH * HEIGHT);
+        let tex_pool =
+            core::slice::from_raw_parts_mut(phys_to_va(a.tex_phys) as *mut u32, a.tex_pixels);
+        let vb_pool = core::slice::from_raw_parts_mut(phys_to_va(a.vb_phys) as *mut u8, a.vb_bytes);
+        let ib_pool = core::slice::from_raw_parts_mut(phys_to_va(a.ib_phys) as *mut u8, a.ib_bytes);
+        let scratch =
+            core::slice::from_raw_parts_mut(phys_to_va(a.scratch_phys) as *mut u8, a.scratch_bytes);
+
+        match args[0] as u32 {
+            op::RESET => {
+                st.reset();
+                0
+            }
+            op::CLEAR => {
+                st.clear(color, zbuf, args[1] as u32, args[2] as u32, args[3] as u32);
+                0
+            }
+            op::PRESENT => {
+                if let Some(fb_info) = *core::ptr::addr_of!(FB_INFO_STATIC) {
+                    let total = fb_info.total_bytes() as usize;
+                    let fb_slice = core::slice::from_raw_parts_mut(FB_VA_BASE as *mut u8, total);
+                    st.present_to_gop(
+                        color,
+                        fb_slice,
+                        fb_info.width as usize,
+                        fb_info.height as usize,
+                        fb_info.pitch_bytes as usize,
+                    );
+                }
+                ps2_drain_compat_polling();
+                let pc = st.present_count;
+                if pc == 1 || pc == 5 || pc == 20 || pc % 60 == 0 {
+                    let mut b4 = [0u8; 4];
+                    let rd_u32 = |addr: u64, buf: &mut [u8; 4]| -> u32 {
+                        if copy_from_active_user(buf, addr) {
+                            u32::from_le_bytes(*buf)
+                        } else {
+                            0xDEAD
+                        }
+                    };
+                    let gs_val = rd_u32(0x8f5838, &mut b4);
+                    let t5f = rd_u32(0x5f7614, &mut b4);
+                    let f5f = rd_u32(0x5f7610, &mut b4);
+                    let fa = rd_u32(0x8f59d8 + 0x51c, &mut b4);
+                    let pg = rd_u32(0x8f59d8 + 0x548, &mut b4);
+                    serial::write_str("D3D8SW: present=");
+                    serial::write_u64_dec(pc as u64);
+                    serial::write_str(" gs=");
+                    serial::write_u64_dec(gs_val as u64);
+                    serial::write_str(" ticks=");
+                    serial::write_u64_dec(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+                    serial::write_str(" t5f=");
+                    serial::write_u64_dec(t5f as u64);
+                    serial::write_str(" f5f=");
+                    serial::write_u64_dec(f5f as u64);
+                    serial::write_str(" fa=");
+                    serial::write_u64_dec(fa as u64);
+                    serial::write_str(" pg=");
+                    serial::write_u64_dec(pg as u64);
+                    serial::write_str(" draws=");
+                    serial::write_u64_dec(st.draw_count as u64);
+                    serial::write_str(" tris=");
+                    serial::write_u64_dec(st.tri_count as u64);
+                    serial::write_str("\n");
+                }
+                0
+            }
+            op::CREATE_TEX => st.create_texture(
+                tex_pool.len(),
+                args[1] as u32,
+                args[2] as u32,
+                args[4] as u32,
+            ) as i32,
+            op::UPLOAD_TEX => {
+                let handle = args[1] as u32;
+                let src_ptr = args[2];
+                if let Some((_w, h, fmt, pitch)) = st.tex_upload_info(handle) {
+                    let rows = if fmt == win32k::d3d8_sw::D3DFMT_DXT1
+                        || fmt == win32k::d3d8_sw::D3DFMT_DXT3
+                        || fmt == win32k::d3d8_sw::D3DFMT_DXT5
+                    {
+                        ((h + 3) / 4) as usize
+                    } else {
+                        h as usize
+                    };
+                    let n = pitch.saturating_mul(rows).min(scratch.len());
+                    if n > 0 && copy_from_active_user(&mut scratch[..n], src_ptr) {
+                        st.upload_texture(tex_pool, handle, &scratch[..n]);
+                    }
+                }
+                0
+            }
+            op::RELEASE_TEX => {
+                st.release_texture(args[1] as u32);
+                0
+            }
+            op::CREATE_VB => st.create_vb(vb_pool.len(), args[1] as usize) as i32,
+            op::UPLOAD_VB => {
+                let handle = args[1] as u32;
+                let src_ptr = args[2];
+                let off = args[3] as usize;
+                let sz = (args[4] as usize).min(scratch.len());
+                if sz > 0 && copy_from_active_user(&mut scratch[..sz], src_ptr) {
+                    st.upload_vb(vb_pool, handle, off, &scratch[..sz]);
+                }
+                0
+            }
+            op::CREATE_IB => st.create_ib(ib_pool.len(), args[1] as usize, args[2] as u32) as i32,
+            op::UPLOAD_IB => {
+                let handle = args[1] as u32;
+                let src_ptr = args[2];
+                let off = args[3] as usize;
+                let sz = (args[4] as usize).min(scratch.len());
+                if sz > 0 && copy_from_active_user(&mut scratch[..sz], src_ptr) {
+                    st.upload_ib(ib_pool, handle, off, &scratch[..sz]);
+                }
+                0
+            }
+            op::SET_STREAM => {
+                st.set_stream(args[1] as u32, args[2] as u32, args[3] as u32);
+                0
+            }
+            op::SET_INDICES => {
+                st.set_indices(args[1] as u32, args[2] as i32);
+                0
+            }
+            op::SET_FVF => {
+                st.set_fvf(args[1] as u32);
+                0
+            }
+            op::SET_TEX => {
+                st.set_texture(args[1] as u32, args[2] as u32);
+                0
+            }
+            op::SET_TRANSFORM => {
+                let mut mat = [0u8; 64];
+                if copy_from_active_user(&mut mat, args[2]) {
+                    st.set_transform(args[1] as u32, &mat);
+                }
+                0
+            }
+            op::SET_RENDER_STATE => {
+                st.set_render_state(args[1] as u32, args[2] as u32);
+                0
+            }
+            op::SET_VIEWPORT => {
+                let mut vp = [0u8; 24];
+                if copy_from_active_user(&mut vp, args[1]) {
+                    let x = u32::from_le_bytes([vp[0], vp[1], vp[2], vp[3]]);
+                    let y = u32::from_le_bytes([vp[4], vp[5], vp[6], vp[7]]);
+                    let w = u32::from_le_bytes([vp[8], vp[9], vp[10], vp[11]]);
+                    let h = u32::from_le_bytes([vp[12], vp[13], vp[14], vp[15]]);
+                    st.set_viewport(x, y, w, h);
+                }
+                0
+            }
+            op::DRAW_PRIM => {
+                st.draw_vb(
+                    color,
+                    zbuf,
+                    tex_pool,
+                    vb_pool,
+                    args[1] as u32,
+                    args[2] as u32,
+                    args[3] as u32,
+                );
+                0
+            }
+            op::DRAW_INDEXED_PRIM => {
+                st.draw_indexed_vb(
+                    color,
+                    zbuf,
+                    tex_pool,
+                    vb_pool,
+                    ib_pool,
+                    args[1] as u32,
+                    args[4] as u32,
+                    args[5] as u32,
+                );
+                0
+            }
+            op::DRAW_PRIM_UP => {
+                let ptype = args[1] as u32;
+                let prim_count = args[2] as u32;
+                let vptr = args[3];
+                let stride = args[4] as usize;
+                let vcount = match ptype {
+                    win32k::d3d8_sw::D3DPT_TRIANGLELIST => prim_count.saturating_mul(3) as usize,
+                    win32k::d3d8_sw::D3DPT_TRIANGLESTRIP | win32k::d3d8_sw::D3DPT_TRIANGLEFAN => {
+                        prim_count.saturating_add(2) as usize
+                    }
+                    _ => 0,
+                };
+                let n = vcount.saturating_mul(stride).min(scratch.len());
+                if n > 0 && copy_from_active_user(&mut scratch[..n], vptr) {
+                    st.draw_prim_slice(
+                        color,
+                        zbuf,
+                        tex_pool,
+                        ptype,
+                        0,
+                        prim_count,
+                        &scratch[..n],
+                        stride,
+                    );
+                }
+                0
+            }
+            op::DRAW_INDEXED_PRIM_UP => {
+                // args = [op, ptype, num_verts, prim_count, idata_ptr, ifmt, vdata_ptr, stride]
+                let ptype = args[1] as u32;
+                let num_verts = args[2] as usize;
+                let prim_count = args[3] as u32;
+                let iptr = args[4];
+                let idx_32 = args[5] == 102;
+                let vptr = args[6];
+                let stride = args[7] as usize;
+                let icount = match ptype {
+                    win32k::d3d8_sw::D3DPT_TRIANGLELIST => prim_count.saturating_mul(3) as usize,
+                    win32k::d3d8_sw::D3DPT_TRIANGLESTRIP | win32k::d3d8_sw::D3DPT_TRIANGLEFAN => {
+                        prim_count.saturating_add(2) as usize
+                    }
+                    _ => 0,
+                };
+                let ilen = icount.saturating_mul(if idx_32 { 4 } else { 2 });
+                let voff = (ilen + 15) & !15;
+                let vlen = num_verts.saturating_mul(stride);
+                if ilen > 0
+                    && vlen > 0
+                    && voff + vlen <= scratch.len()
+                    && copy_from_active_user(&mut scratch[..ilen], iptr)
+                    && copy_from_active_user(&mut scratch[voff..voff + vlen], vptr)
+                {
+                    st.draw_indexed_prim_slice(
+                        color,
+                        zbuf,
+                        tex_pool,
+                        ptype,
+                        0,
+                        prim_count,
+                        &scratch[..ilen],
+                        idx_32,
+                        0,
+                        &scratch[voff..voff + vlen],
+                        stride,
+                    );
+                }
+                0
+            }
+            op::SET_PALETTE => {
+                let mut pal = [0u8; 1024];
+                if copy_from_active_user(&mut pal, args[2]) {
+                    st.set_palette(args[1] as usize, &pal);
+                }
+                0
+            }
+            op::SET_CURRENT_PALETTE => {
+                st.set_current_palette(args[1] as usize);
+                0
+            }
+            _ => 0,
+        }
+    }
+}
+
 fn ps2_drain_keyboard(limit: u32) {
     if PS2_CONFIGURING.load(core::sync::atomic::Ordering::Relaxed) {
         return;
@@ -6467,11 +7235,34 @@ fn ps2_drain_keyboard(limit: u32) {
         for _ in 0..limit {
             match drivers::ps2::poll_keyboard_byte() {
                 Some(byte) => {
+                    if nt::entry::compat_budget_remaining() < u64::MAX {
+                        feed_compat_dik(byte);
+                    }
                     // Char events plus the named keys the line editor
                     // needs (Enter/Backspace/Space/Esc/Tab decode as
                     // KeyDown VK codes, not Char — enqueue their byte
                     // forms or they are silently dropped live).
-                    let ring_byte = match kb.feed(byte) {
+                    let ev = kb.feed(byte);
+                    if nt::entry::compat_budget_remaining() < u64::MAX {
+                        let hwnd = COMPAT_GAME_HWND.load(core::sync::atomic::Ordering::Relaxed);
+                        if hwnd != 0 {
+                            match ev {
+                                Some(drivers::ps2::KeyEvent::Char(c)) => {
+                                    let vk = c.to_ascii_uppercase() as u64;
+                                    let _ = gui_post(hwnd, 0x0100, vk, 0);
+                                    let _ = gui_post(hwnd, 0x0102, c as u64, 0);
+                                }
+                                Some(drivers::ps2::KeyEvent::KeyDown(vk)) => {
+                                    let _ = gui_post(hwnd, 0x0100, vk as u64, 0);
+                                }
+                                Some(drivers::ps2::KeyEvent::KeyUp(vk)) => {
+                                    let _ = gui_post(hwnd, 0x0101, vk as u64, 0);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    let ring_byte = match ev {
                         Some(drivers::ps2::KeyEvent::Char(c)) => Some(c),
                         Some(drivers::ps2::KeyEvent::KeyDown(vk)) => match vk {
                             drivers::ps2::vk::RETURN => Some(b'\r'),
@@ -10518,6 +11309,12 @@ fn init_desktop() -> ! {
             if gta_found {
                 serial::write_str("GTALAUNCH: launching Desktop\\GTA3\\GTA3.EXE in compat mode (GTALAUNCH2 trace follows)\n");
                 run_gta3_compat(true);
+                damage.add(win32k::ClipRect {
+                    x: 0,
+                    y: 0,
+                    w: fb_w,
+                    h: fb_h,
+                });
                 gta_attempted = true;
             } else {
                 serial::write_str(

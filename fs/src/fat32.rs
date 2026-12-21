@@ -122,16 +122,34 @@ pub fn mount(dev: &mut dyn BlockDevice, partition_lba: u64) -> KernelResult<Fat3
     Ok(vol)
 }
 
-/// Read one FAT entry (first FAT copy).
-fn fat_entry(vol: &Fat32Volume, dev: &mut dyn BlockDevice, cluster: u32) -> KernelResult<u32> {
+/// Read one FAT entry reusing a single-sector FAT cache (`cached_sec`).
+fn fat_entry_cached(
+    vol: &Fat32Volume,
+    dev: &mut dyn BlockDevice,
+    cluster: u32,
+    cached_sec: &mut u64,
+    fat_buf: &mut [u8; 512],
+) -> KernelResult<u32> {
     let offset = cluster as u64 * 4;
     let sector = vol.fat_start() + offset / vol.bytes_per_sector as u64;
     let within = (offset % vol.bytes_per_sector as u64) as usize;
-    let mut buf = [0u8; 512];
-    let n = (vol.bytes_per_sector as usize).min(buf.len());
-    dev.read_sectors(sector, &mut buf[..n])?;
-    let v = u32::from_le_bytes(buf[within..within + 4].try_into().unwrap());
+    let n = (vol.bytes_per_sector as usize).min(fat_buf.len());
+    if *cached_sec != sector {
+        dev.read_sectors(sector, &mut fat_buf[..n])?;
+        *cached_sec = sector;
+    }
+    let v = u32::from_le_bytes(fat_buf[within..within + 4].try_into().unwrap());
     Ok(v & FAT_MASK)
+}
+
+/// Cached cluster cursor for sequential `read_file_at_hint` calls.
+/// Callers must invalidate on any write, create, delete, or handle close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHint {
+    pub first_cluster: u32,
+    pub size: u32,
+    pub cur_cluster: u32,
+    pub cur_cluster_idx: u32,
 }
 
 fn write_fat_entry(
@@ -170,6 +188,8 @@ fn walk_chain<F: FnMut(u32, &mut dyn BlockDevice) -> KernelResult<()>>(
     }
     let mut cluster = start;
     let mut steps: u32 = 0;
+    let mut cached_sec = u64::MAX;
+    let mut fat_buf = [0u8; 512];
     loop {
         if cluster < 2 || cluster >= vol.total_clusters() + 2 {
             return Err(err());
@@ -179,7 +199,7 @@ fn walk_chain<F: FnMut(u32, &mut dyn BlockDevice) -> KernelResult<()>>(
         if steps > vol.total_clusters() {
             return Err(err()); // cycle: more steps than clusters exist
         }
-        let next = fat_entry(vol, dev, cluster)?;
+        let next = fat_entry_cached(vol, dev, cluster, &mut cached_sec, &mut fat_buf)?;
         if next >= FAT_EOC {
             return Ok(());
         }
@@ -730,11 +750,13 @@ impl Fat32Volume {
         if needed > 0 {
             let mut allocated = 0u32;
             let mut c = 2u32;
+            let mut cached_sec = u64::MAX;
+            let mut fat_buf = [0u8; 512];
             while allocated < needed {
                 if c >= self.total_clusters() + 2 {
                     return Err(NtStatus::NO_MEMORY);
                 }
-                if fat_entry(self, dev, c)? == 0 {
+                if fat_entry_cached(self, dev, c, &mut cached_sec, &mut fat_buf)? == 0 {
                     chain[allocated as usize] = c;
                     if allocated == 0 {
                         first_cluster = c;
@@ -831,42 +853,133 @@ impl Fat32Volume {
         offset: u64,
         buf: &mut [u8],
     ) -> KernelResult<usize> {
-        let e = self.resolve(dev, path)?;
-        if e.attr & ATTR_DIRECTORY != 0 {
-            return Err(NtStatus::INVALID_PARAMETER);
+        self.read_file_at_hint(dev, path, offset, buf, None)
+            .map(|(n, _)| n)
+    }
+
+    /// Fast handle-based read with optional cluster cursor hint.
+    /// Uses a 1-sector FAT cache, stops as soon as `want_end` is
+    /// satisfied, and issues multi-sector reads for aligned full
+    /// sectors inside each cluster.
+    pub fn read_file_at_hint(
+        &self,
+        dev: &mut dyn BlockDevice,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+        hint: Option<FileHint>,
+    ) -> KernelResult<(usize, Option<FileHint>)> {
+        let (first_cluster, size) = match hint {
+            Some(h) => (h.first_cluster, h.size),
+            None => {
+                let e = self.resolve(dev, path)?;
+                if e.attr & ATTR_DIRECTORY != 0 {
+                    return Err(NtStatus::INVALID_PARAMETER);
+                }
+                (e.first_cluster, e.size)
+            }
+        };
+        if offset >= size as u64 || buf.is_empty() {
+            return Ok((
+                0,
+                hint.or(Some(FileHint {
+                    first_cluster,
+                    size,
+                    cur_cluster: first_cluster,
+                    cur_cluster_idx: 0,
+                })),
+            ));
         }
-        if offset >= e.size as u64 || buf.is_empty() {
-            return Ok(0);
-        }
-        let want_end = (offset + buf.len() as u64).min(e.size as u64);
-        if e.first_cluster < 2 {
+        let want_end = (offset + buf.len() as u64).min(size as u64);
+        if first_cluster < 2 {
             return Err(err());
         }
-        let mut done: u64 = 0;
-        let mut file_pos: u64 = 0;
+        let bps = (self.bytes_per_sector as usize).min(512);
+        let spc = self.sectors_per_cluster as u64;
+        let cluster_bytes = bps as u64 * spc;
+        let total_clusters = self.total_clusters();
+
+        let (mut cluster, mut idx) = match hint {
+            Some(h) if h.cur_cluster >= 2 && offset >= h.cur_cluster_idx as u64 * cluster_bytes => {
+                (h.cur_cluster, h.cur_cluster_idx)
+            }
+            _ => (first_cluster, 0),
+        };
+        let mut cached_fat_sec = u64::MAX;
+        let mut fat_buf = [0u8; 512];
         let mut sector_buf = [0u8; 512];
-        walk_chain(self, dev, e.first_cluster, |cluster, dev| {
-            if file_pos >= want_end {
-                return Ok(());
+        let mut done: usize = 0;
+        let mut steps: u32 = 0;
+
+        loop {
+            if cluster < 2 || cluster >= total_clusters + 2 {
+                return Err(err());
             }
-            let lba = self.cluster_lba(cluster)?;
-            for s in 0..self.sectors_per_cluster {
-                let sec_start = file_pos;
-                let n = (self.bytes_per_sector as usize).min(sector_buf.len());
-                file_pos += n as u64;
-                if sec_start >= want_end || sec_start + n as u64 <= offset {
-                    continue;
+            let c_start = idx as u64 * cluster_bytes;
+            let c_end = c_start + cluster_bytes;
+            if c_end > offset {
+                let lba = self.cluster_lba(cluster)?;
+                let mut s = 0u64;
+                while s < spc {
+                    let sec_start = c_start + s * bps as u64;
+                    if sec_start >= want_end {
+                        break;
+                    }
+                    if sec_start + bps as u64 <= offset {
+                        s += 1;
+                        continue;
+                    }
+                    if sec_start >= offset && sec_start + bps as u64 <= want_end {
+                        let mut run = 1u64;
+                        while s + run < spc && sec_start + (run + 1) * bps as u64 <= want_end {
+                            run += 1;
+                        }
+                        let dst = (sec_start - offset) as usize;
+                        let nbytes = run as usize * bps;
+                        dev.read_sectors(lba + s, &mut buf[dst..dst + nbytes])?;
+                        done = dst + nbytes;
+                        s += run;
+                    } else {
+                        dev.read_sectors(lba + s, &mut sector_buf[..bps])?;
+                        let lo = (offset.max(sec_start) - sec_start) as usize;
+                        let hi = (want_end.min(sec_start + bps as u64) - sec_start) as usize;
+                        let dst = (sec_start + lo as u64 - offset) as usize;
+                        buf[dst..dst + (hi - lo)].copy_from_slice(&sector_buf[lo..hi]);
+                        done = dst + (hi - lo);
+                        s += 1;
+                    }
                 }
-                dev.read_sectors(lba + s as u64, &mut sector_buf[..n])?;
-                let lo = (offset.max(sec_start) - sec_start) as usize;
-                let hi = (want_end.min(sec_start + n as u64) - sec_start) as usize;
-                let dst = (sec_start + lo as u64 - offset) as usize;
-                buf[dst..dst + (hi - lo)].copy_from_slice(&sector_buf[lo..hi]);
-                done = (dst + (hi - lo)) as u64;
             }
-            Ok(())
-        })?;
-        Ok(done as usize)
+            if c_end >= want_end {
+                return Ok((
+                    done,
+                    Some(FileHint {
+                        first_cluster,
+                        size,
+                        cur_cluster: cluster,
+                        cur_cluster_idx: idx,
+                    }),
+                ));
+            }
+            steps += 1;
+            if steps > total_clusters {
+                return Err(err());
+            }
+            let next = fat_entry_cached(self, dev, cluster, &mut cached_fat_sec, &mut fat_buf)?;
+            if next >= FAT_EOC {
+                return Ok((
+                    done,
+                    Some(FileHint {
+                        first_cluster,
+                        size,
+                        cur_cluster: cluster,
+                        cur_cluster_idx: idx,
+                    }),
+                ));
+            }
+            cluster = next;
+            idx += 1;
+        }
     }
 
     /// Write `data` at byte `offset` in an existing root file,
@@ -905,15 +1018,18 @@ impl Fat32Volume {
         // Grow the chain with first-fit clusters (linked into both
         // FAT copies via write_fat_entry, same as create).
         let mut prev = tail;
+        let mut search = 2u32;
+        let mut cached_sec = u64::MAX;
+        let mut fat_buf = [0u8; 512];
         while existing < needed {
             let mut found = 0u32;
-            let mut c = 2u32;
-            while c < self.total_clusters() + 2 {
-                if fat_entry(self, dev, c)? == 0 {
+            while search < self.total_clusters() + 2 {
+                let c = search;
+                search += 1;
+                if fat_entry_cached(self, dev, c, &mut cached_sec, &mut fat_buf)? == 0 {
                     found = c;
                     break;
                 }
-                c += 1;
             }
             if found == 0 {
                 return Err(NtStatus::NO_MEMORY);
@@ -922,6 +1038,7 @@ impl Fat32Volume {
                 write_fat_entry(self, dev, prev, found)?;
             }
             write_fat_entry(self, dev, found, 0x0FFF_FFFF)?;
+            cached_sec = u64::MAX;
             if first_cluster < 2 {
                 first_cluster = found;
             }
@@ -1005,8 +1122,10 @@ impl Fat32Volume {
         let total = self.total_clusters();
         let mut free = 0u32;
         let mut c = 2u32;
+        let mut cached_sec = u64::MAX;
+        let mut fat_buf = [0u8; 512];
         while c < total + 2 {
-            if fat_entry(self, dev, c)? == 0 {
+            if fat_entry_cached(self, dev, c, &mut cached_sec, &mut fat_buf)? == 0 {
                 free += 1;
             }
             c += 1;
@@ -1105,8 +1224,10 @@ impl Fat32Volume {
 
     fn refresh_fsinfo_free(&self, dev: &mut dyn BlockDevice) -> KernelResult<()> {
         let mut free = 0u32;
+        let mut cached_sec = u64::MAX;
+        let mut fat_buf = [0u8; 512];
         for c in 2..self.total_clusters() + 2 {
-            if fat_entry(self, dev, c)? == 0 {
+            if fat_entry_cached(self, dev, c, &mut cached_sec, &mut fat_buf)? == 0 {
                 free += 1;
             }
         }

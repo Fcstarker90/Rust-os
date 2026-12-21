@@ -15,14 +15,19 @@ clean full boots (caveats tracked as stubs in `STATE.md`).
 
 **🎉 v1.0 COMPLETE (2026-12-13): M0–M15 all `VERIFIED`** + **RustyFiles 1:1
 Obsidian Glass GUI Overhaul `VERIFIED` (live QEMU 2026-12-15)** — final milestone
-M15 (FAT32 write path on VirtIO-Blk) closed the v1.0 roadmap; **548 host tests
-green**, pristine `esp.img` + `blk-test.img` built. No M16: remaining items
+M15 (FAT32 write path on VirtIO-Blk) closed the v1.0 roadmap; **560 host tests
+green**, `esp.img` + 800 MiB SPC=8 `blk-test.img` built. No M16: remaining items
 live in the Post-v1.0 Backlog (`STATE.md` → Next Planned Task), picked up on
 direction. Post-v1.0 desktop shell now implements the 1:1 RustyFiles Obsidian
 Glass UI (`win32k::rf_*`, `ntfont` `seguisb.ttf`, 8×-supersampled AA icon
-atlases, Q12 Obsidian Silk wallpaper, List/Grid+Details Explorer, Settings +
-Toast, Dock/Tray/Start/Spotlight/Control Center) — visually audited via
-4×1280×800 `GopSink` PNG snapshots, pending live QEMU boot on this host.
+atlases, Q12 Obsidian Silk wallpaper, Explorer List/Grid/Details, Settings +
+Toast, Dock/Tray/Start/Spotlight/Control Center) — `VERIFIED` via live QEMU
+boots (2026-12-15). As of 2026-12-21, GTA III (`gta3.exe`) is **visible and
+playable zero-GDB**: menu → Start New Game → Liberty City loading → intro
+cutscene/gameplay rendered by the `win32k::d3d8_sw` software D3D8 rasterizer
+(SSDT 41) into the GOP framebuffer at `state=9`, zero `FAILED` /
+`regions.alloc fail` (remaining polish: culling/Z-perspective fill-rate,
+texture-eviction artifacts — see `STATE.md`).
 
 | ID | Milestone | Target Crates | Status | Exit Criteria |
 |---|---|---|---|---|

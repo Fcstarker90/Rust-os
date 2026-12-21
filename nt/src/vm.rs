@@ -66,7 +66,7 @@ pub mod protect {
 }
 
 const PAGE: u64 = 4096;
-const MAX_REGIONS: usize = 64;
+const MAX_REGIONS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VmRegion {
@@ -186,40 +186,27 @@ impl VmRegionTable {
 
     fn first_fit(&self, size: u64) -> KernelResult<u64> {
         let mut candidate = self.window_base;
-        // Regions are kept unsorted; scan windows between sorted-by-base
-        // neighbours via repeated lowest-gap search (n small).
-        let mut sorted: [u64; MAX_REGIONS] = [0; MAX_REGIONS];
-        let mut starts: [u64; MAX_REGIONS] = [0; MAX_REGIONS];
-        let mut ends: [u64; MAX_REGIONS] = [0; MAX_REGIONS];
-        let mut n = 0;
-        for r in self.regions.iter().flatten() {
-            starts[n] = r.base;
-            ends[n] = r.base + r.size;
-            n += 1;
-        }
-        // Insertion sort by start.
-        for i in 1..n {
-            let (s, e) = (starts[i], ends[i]);
-            let mut j = i;
-            while j > 0 && starts[j - 1] > s {
-                starts[j] = starts[j - 1];
-                ends[j] = ends[j - 1];
-                j -= 1;
+        // O(1) stack scan (safe on the 16 KiB syscall stack even with
+        // MAX_REGIONS = 1024): while any region overlaps [candidate,
+        // candidate + size), advance candidate past the furthest
+        // overlapping region's end. Any start in [candidate, r.end)
+        // still overlaps r, so no valid fit is skipped.
+        loop {
+            let end = candidate.checked_add(size).ok_or(NtStatus::NO_MEMORY)?;
+            if end > self.window_top {
+                return Err(NtStatus::NO_MEMORY);
             }
-            starts[j] = s;
-            ends[j] = e;
-        }
-        let _ = sorted;
-        for i in 0..n {
-            if starts[i] > candidate && starts[i] - candidate >= size {
+            let mut next = candidate;
+            for r in self.regions.iter().flatten() {
+                let r_end = r.base + r.size;
+                if r.base < end && r_end > candidate && r_end > next {
+                    next = r_end;
+                }
+            }
+            if next == candidate {
                 return Ok(candidate);
             }
-            candidate = candidate.max(ends[i]);
-        }
-        if candidate + size <= self.window_top {
-            Ok(candidate)
-        } else {
-            Err(NtStatus::NO_MEMORY)
+            candidate = next;
         }
     }
 
@@ -494,5 +481,44 @@ mod tests {
             Some((b, s, protect::PAGE_READWRITE, false))
         );
         assert_eq!(t.find_containing(b + s), None);
+    }
+
+    #[test]
+    fn many_regions_and_gap_reuse() {
+        let mut t = VmRegionTable::new(0x1_0000, 0x100_0000);
+        let mut bases = [0u64; 300];
+        for b in &mut bases {
+            *b = t
+                .alloc(
+                    None,
+                    0x1000,
+                    alloc_type::MEM_RESERVE | alloc_type::MEM_COMMIT,
+                    protect::PAGE_READWRITE,
+                )
+                .unwrap()
+                .0;
+        }
+        assert_eq!(t.region_count(), 300);
+        // Free one middle slot and ensure a 2-page request skips the 1-page gap.
+        t.free(bases[10], 0, alloc_type::MEM_RELEASE).unwrap();
+        let (two, _) = t
+            .alloc(
+                None,
+                0x2000,
+                alloc_type::MEM_RESERVE,
+                protect::PAGE_READWRITE,
+            )
+            .unwrap();
+        assert_eq!(two, bases[299] + 0x1000);
+        // A 1-page request reuses the freed hole.
+        let (one, _) = t
+            .alloc(
+                None,
+                0x1000,
+                alloc_type::MEM_RESERVE,
+                protect::PAGE_READWRITE,
+            )
+            .unwrap();
+        assert_eq!(one, bases[10]);
     }
 }

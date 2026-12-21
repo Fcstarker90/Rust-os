@@ -10,7 +10,9 @@ countdown, sends each command, collects serial output + debugcon
 (port 0xE9) to target/boot-serial.log / target/boot-debug.log, then
 kills QEMU. Exit code is QEMU's (killed = 0 for harness purposes).
 """
+import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -18,7 +20,8 @@ import sys
 import threading
 import time
 
-QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
+# QEMU binary: $QEMU_BIN override, else qemu-system-x86_64 on PATH.
+QEMU = os.environ.get("QEMU_BIN") or shutil.which("qemu-system-x86_64") or "qemu-system-x86_64"
 SERIAL_PORT = 4444
 GDB_PORT = 1235
 NET_PORT = 12345
