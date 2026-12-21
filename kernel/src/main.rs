@@ -6627,8 +6627,9 @@ static mut FB_INFO_STATIC: Option<win32k::FramebufferInfo> = None;
 static mut FB_MEM_PTR_STATIC: *mut u8 = core::ptr::null_mut();
 /// Off-screen backbuffer for flicker-free compositing (post-v1.0
 /// overhaul): the desktop renders complete frames here and blits
-/// only damaged rects to the GOP framebuffer. Sized for
-/// 1920×1080×32bpp; the bootloader-mode GOP is 1280×800.
+/// only damaged rects to the GOP framebuffer. Sized for the native
+/// 1920x1080x32bpp mode (GOP mode 22); the desktop composites into it
+/// and row-copies damaged rects out.
 const BACKBUFFER_CAP: usize = 1920 * 1080 * 4;
 static mut BACKBUFFER: [u8; BACKBUFFER_CAP] = [0; BACKBUFFER_CAP];
 /// DHCP lease + blk capacity snapshots for the desktop status area.
@@ -7718,6 +7719,11 @@ impl net::LinkLayer for VirtioLinkAdapter {
 
 static mut VIRTIO_STACK: Option<net::Stack<VirtioLinkAdapter>> = None;
 
+/// M11 bring-up drawing (console banner, green border, demo windows).
+/// OFF for desktop boots: the desktop compositor owns the framebuffer.
+/// Flip to `true` only for bring-up debugging of the FB path.
+const M11_DEBUG: bool = false;
+
 /// M11 kernel init: map GOP fb, console banner + border, window/
 /// message smoke, and PS/2 IRQ1 routing (handler first, then unmask).
 fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_load_base: u64) {
@@ -7770,19 +7776,37 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                         *core::ptr::addr_of_mut!(FB_MEM_PTR_STATIC) = fb_mem_ptr;
                         match win32k::GopSink::new(fb_info, fb_mem) {
                             Ok(mut sink) => {
+                                if !M11_DEBUG {
+                                    // Clean single dark frame; the desktop
+                                    // compositor paints over it next.
+                                    win32k::fill_rect(
+                                        &mut sink,
+                                        0,
+                                        0,
+                                        fb_info.width as i32,
+                                        fb_info.height as i32,
+                                        0x000A_0A0C,
+                                    );
+                                    serial::write_str("FB: clean dark boot frame (desktop owns framebuffer)\n");
+                                }
+                                if M11_DEBUG {
                                 let mut console = win32k::Console::new(&fb_info);
                                 console.fg = 0x00FF_FFFF;
                                 console.bg = 0x0000_0010;
                                 console.clear(&mut sink);
-                                console
-                                    .write_str(&mut sink, "NTOS M11 framebuffer console\nREADY\n");
-                                // Border rectangle via clipped fills.
+                                // Border FIRST: console glyphs start at x=1
+                                // (cells are 8 px, glyph inset 1 px), so a
+                                // 0..2 px border painted afterwards would
+                                // erase the left column of the first glyph
+                                // (the "clipped at column 0" report).
                                 let w = fb_info.width as i32;
                                 let h = fb_info.height as i32;
                                 win32k::fill_rect(&mut sink, 0, 0, w, 2, 0x0000_FF00);
                                 win32k::fill_rect(&mut sink, 0, h - 2, w, 2, 0x0000_FF00);
                                 win32k::fill_rect(&mut sink, 0, 0, 2, h, 0x0000_FF00);
                                 win32k::fill_rect(&mut sink, w - 2, 0, 2, h, 0x0000_FF00);
+                                console
+                                    .write_str(&mut sink, "NTOS M11 framebuffer console\nREADY\n");
                                 // M13.2: WM-driven z-order compositing —
                                 // two overlapping visible windows painted
                                 // bottom-to-top over the console, then a
@@ -8060,6 +8084,7 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                                 serial::write_u64_dec(fb_info.width as u64);
                                 serial::write_u64_dec(fb_info.height as u64);
                                 serial::write_str(")\n");
+                                }
                             }
                             Err(s) => {
                                 serial::write_str("FB: GopSink failed ");
@@ -8083,7 +8108,8 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
 
         // Window/message smoke (pure win32k logic in kernel context).
         // Skipped when the FB path already created+painted windows.
-        let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
+        if M11_DEBUG {
+            let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
         if !wm_smoke_done && wm.register_class("NTOSWindow").is_ok() {
             if let Ok(hwnd) = wm.create_window(
                 "NTOSWindow",
@@ -8112,6 +8138,7 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                     serial::write_str("\n");
                 }
             }
+        }
         }
 
         // PS/2 IRQ1: register handler BEFORE unmasking the pin.
@@ -9553,13 +9580,14 @@ fn draw_desktop_icons(
     }
 }
 
-/// Cached Bloom wallpaper: one 1280x800 `0x00RRGGBB` frame (4 MiB
-/// BSS) rendered from `win32k::wallpaper` for the active theme in
-/// `DESKTOP_SETTINGS`. Desktop paints copy from the cache
-/// (damage-clipped) instead of evaluating `bloom_color` per pixel;
-/// glass panels blend over it via `wallpaper_pixel`.
-const WALLPAPER_CACHE_W: usize = 1280;
-const WALLPAPER_CACHE_H: usize = 800;
+/// Cached Obsidian Silk wallpaper: one `0x00RRGGBB` frame sized to the
+/// display resolution (up to 1920x1080, 8 MiB BSS) rendered from
+/// `win32k::rf_wallpaper` for the active theme in `DESKTOP_SETTINGS`.
+/// Desktop paints copy from the cache (damage-clipped) instead of
+/// evaluating procedural pixels per frame; glass panels blend over it
+/// via `wallpaper_pixel`. Sized once at boot — never per-frame.
+const WALLPAPER_CACHE_W: usize = 1920;
+const WALLPAPER_CACHE_H: usize = 1080;
 static mut WALLPAPER_CACHE: [u32; WALLPAPER_CACHE_W * WALLPAPER_CACHE_H] =
     [0; WALLPAPER_CACHE_W * WALLPAPER_CACHE_H];
 /// Blurred Mica backdrop: wallpaper downscaled to 320x200 + box
@@ -9645,7 +9673,8 @@ fn render_wallpaper_cache() {
 }
 
 /// Blurred-backdrop pixel for Mica glass (nearest sample of the
-/// 320x200 blurred cache; sharp wallpaper beyond cache bounds).
+/// 320x200 blurred cache, derived from the full 1920x1080 cache;
+/// sharp wallpaper beyond cache bounds).
 fn wallpaper_pixel_mica(x: i32, y: i32, fb_w: i32, fb_h: i32) -> u32 {
     if x >= 0 && y >= 0 && (x as usize) < WALLPAPER_CACHE_W && (y as usize) < WALLPAPER_CACHE_H {
         let mx = ((x as usize) * MICA_W / WALLPAPER_CACHE_W).min(MICA_W - 1);
@@ -9674,7 +9703,7 @@ fn fill_mica_client(sink: &mut win32k::GopSink, client: win32k::ClipRect, clip: 
     if info.width <= WALLPAPER_CACHE_W as u32 && info.height <= WALLPAPER_CACHE_H as u32 {
         let pitch = info.pitch_bytes as usize;
         // SAFETY: vis is inside the framebuffer (intersected above)
-        // and inside the 1280x800 cache domain (guarded); tinted
+        // and inside the 1920x1080 cache domain (guarded); tinted
         // indexes are clamped into the 320x200 cache. The
         // backbuffer is exclusively desktop-owned.
         let mem = sink.mem();
@@ -9686,11 +9715,11 @@ fn fill_mica_client(sink: &mut win32k::GopSink, client: win32k::ClipRect, clip: 
             }
             let dst = &mut mem[row_off..row_off + vis.w as usize * 4];
             // Row-run spans: the source column changes only every
-            // WALLPAPER_CACHE_W/MICA_W dest pixels (exactly 4 at
-            // 1280×800 ← 320×200), so fill each constant-source run
-            // as a repeated pattern instead of dividing per pixel
-            // (the old inner loop cost a division per pixel — the
-            // maximize/open hitch this loop's callers felt).
+            // WALLPAPER_CACHE_W/MICA_W dest pixels (6 at 1920×1080 ←
+            // 320×200), so fill each constant-source run as a repeated
+            // pattern instead of dividing per pixel (the old inner
+            // loop cost a division per pixel — the maximize/open
+            // hitch this loop's callers felt).
             let x_begin = vis.x as usize;
             let x_end = x_begin + vis.w as usize;
             let sx_of = |x: usize| ((x * MICA_W) / WALLPAPER_CACHE_W).min(MICA_W - 1);
@@ -9747,9 +9776,8 @@ fn fill_mica_client(sink: &mut win32k::GopSink, client: win32k::ClipRect, clip: 
 }
 
 /// Backdrop pixel for glass panels + out-of-cache wallpaper areas:
-/// cache hit inside 1280x800, procedural `bloom_color` beyond it
-/// (framebuffers larger than the cache — the bootloader selects
-/// 1280x800, so the cache normally covers the whole screen).
+/// cache hit inside the 1920x1080 cache, procedural `bloom_color`
+/// beyond it (cache is full-frame for the production display).
 fn wallpaper_pixel(x: i32, y: i32, fb_w: i32, fb_h: i32) -> u32 {
     if x >= 0 && y >= 0 && (x as usize) < WALLPAPER_CACHE_W && (y as usize) < WALLPAPER_CACHE_H {
         // SAFETY: index proven in-bounds above; read-only access to
@@ -9762,11 +9790,13 @@ fn wallpaper_pixel(x: i32, y: i32, fb_w: i32, fb_h: i32) -> u32 {
     }
 }
 
-/// Bloom wallpaper clipped to `rect` (desktop area above the
-/// taskbar), copied from the cached render for the active theme
-/// (see `WALLPAPER_CACHE`): row-wise memcpy when the fb fits the
-/// cache (<=1280x800), per-pixel otherwise. Only the visible rect
-/// is touched, so drag-exposed areas repaint at cache-copy speed.
+/// Bloom wallpaper clipped to `rect` (whole desktop area; the
+/// floating bar keeps its bottom margin exposed), copied from the
+/// cached render for the active theme (see `WALLPAPER_CACHE`):
+/// row-wise memcpy when the fb fits the cache (<=1920x1080, i.e.
+/// the production mode), per-pixel otherwise. Only the visible
+/// rect is touched, so drag-exposed areas repaint at cache-copy
+/// speed.
 fn draw_wallpaper_rect(sink: &mut win32k::GopSink, rect: win32k::ClipRect, fb_h: i32) {
     let info = win32k::PixelSink::info(sink);
     let (fw, fh) = (info.width as i32, info.height as i32);
@@ -9785,30 +9815,29 @@ fn draw_wallpaper_rect(sink: &mut win32k::GopSink, rect: win32k::ClipRect, fb_h:
     if vis.is_empty() {
         return;
     }
-    if info.width <= 1280 && info.height <= 800 {
+    if info.width <= WALLPAPER_CACHE_W as u32 && info.height <= WALLPAPER_CACHE_H as u32 {
         let pitch = info.pitch_bytes as usize;
         // SAFETY: vis is clipped to the desktop rect within the fb
-        // (x/y >= 0, x+w <= width, y+h <= fb_h - TASKBAR_H <= height,
-        // as callers pass fb_h == info.height), and the guard above
-        // bounds the fb to 1280x800, so every src row slice lies
-        // inside the cache. WALLPAPER_CACHE is a desktop-owned
-        // static (single CPU, read-only here, written only by
-        // render_wallpaper_cache from this same sequential path).
-        // Cache u32s are stored LE in memory, matching put_pixel's
-        // to_le_bytes() encoding. dst is the GopSink backbuffer,
-        // validated >= pitch*height by GopSink::new.
+        // and the guard above bounds the fb to the cache size, so
+        // every src row slice lies inside the cache. WALLPAPER_CACHE
+        // is a desktop-owned static (single CPU, read-only here,
+        // written only by render_wallpaper_cache from this same
+        // sequential path). Cache u32s are stored LE in memory,
+        // matching put_pixel's to_le_bytes() encoding. dst is the
+        // GopSink backbuffer, validated >= pitch*height by GopSink::new.
         let cache = unsafe {
             core::slice::from_raw_parts(
                 core::ptr::addr_of!(WALLPAPER_CACHE) as *const u8,
-                1280 * 800 * 4,
+                WALLPAPER_CACHE_W * WALLPAPER_CACHE_H * 4,
             )
         };
         let row_bytes = vis.w as usize * 4;
+        let cache_row_bytes = WALLPAPER_CACHE_W * 4;
         let dst = sink.mem();
         for row in 0..vis.h as usize {
             let y = vis.y as usize + row;
             let dst_off = y * pitch + vis.x as usize * 4;
-            let src_off = y * (1280 * 4) + vis.x as usize * 4;
+            let src_off = y * cache_row_bytes + vis.x as usize * 4;
             dst[dst_off..dst_off + row_bytes].copy_from_slice(&cache[src_off..src_off + row_bytes]);
         }
         return;
@@ -11227,7 +11256,7 @@ fn term_exec(
             push_cline(lines, lens, count, b"ps mem net clear uptime");
         }
         b"ver" => {
-            push_cline(lines, lens, count, b"NTOS v1.0 (x86_64, GOP 1280x800)");
+            push_cline(lines, lens, count, b"NTOS v1.0 (x86_64, GOP mode 22)");
             push_cline(lines, lens, count, b"LiberNT-inspired NT-compatible kernel");
         }
         b"clear" => {
@@ -11346,6 +11375,101 @@ fn term_exec(
             }
         }
         _ => push_cline(lines, lens, count, b"unknown command (try help)"),
+    }
+}
+
+/// Saved backbuffer pixels under the cursor footprint. Used by the
+/// desktop loop to restore the scene under the old cursor position
+/// without touching the GOP, so cursor-only frames repaint only two
+/// small rects. CURSOR_W/H + 1px margin on each side.
+const CURSOR_PATCH_W: usize = win32k::CURSOR_W as usize + 2;
+const CURSOR_PATCH_H: usize = win32k::CURSOR_H as usize + 2;
+static mut CURSOR_SAVE: [u32; CURSOR_PATCH_W * CURSOR_PATCH_H] = [0; CURSOR_PATCH_W * CURSOR_PATCH_H];
+static mut CURSOR_SAVE_POS: (i32, i32) = (0, 0);
+static mut CURSOR_SAVE_VALID: bool = false;
+
+/// Framebuffer-clipped footprint of the cursor sprite at (cx, cy).
+fn cursor_footprint(cx: i32, cy: i32, fb_w: i32, fb_h: i32) -> Option<win32k::ClipRect> {
+    let full = win32k::ClipRect::full(fb_w as u32, fb_h as u32);
+    let r = win32k::ClipRect {
+        x: cx - 1,
+        y: cy - 1,
+        w: (win32k::CURSOR_W + 2) as i32,
+        h: (win32k::CURSOR_H + 2) as i32,
+    }
+    .intersect(&full);
+    if r.is_empty() {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+/// Restore the saved backdrop under the previous cursor position.
+/// No-op on the first frame (no patch stored). Clipped to the
+/// framebuffer — never panics on negative/edge coordinates.
+fn restore_cursor_patch(sink: &mut win32k::GopSink, fb_w: i32, fb_h: i32) {
+    // SAFETY: desktop loop is single-CPU; CURSOR_SAVE* are owned by
+    // this sequential loop; indices are bounded by the loop bounds.
+    unsafe {
+        if !CURSOR_SAVE_VALID {
+            return;
+        }
+        let (cx, cy) = CURSOR_SAVE_POS;
+        let pitch = win32k::PixelSink::info(sink).pitch_bytes as usize;
+        let pitch_px = pitch / 4;
+        let mem = sink.mem();
+        for row in 0..CURSOR_PATCH_H {
+            let py = cy - 1 + row as i32;
+            if py < 0 || py >= fb_h {
+                continue;
+            }
+            let x0 = (cx - 1).max(0);
+            let x1 = (cx - 1 + CURSOR_PATCH_W as i32).min(fb_w);
+            if x1 <= x0 {
+                continue;
+            }
+            let src_off = row * CURSOR_PATCH_W + (x0 - (cx - 1)) as usize;
+            let dst_off = py as usize * pitch_px + x0 as usize;
+            for i in 0..(x1 - x0) as usize {
+                let v = CURSOR_SAVE[src_off + i];
+                let b = (dst_off + i) * 4;
+                mem[b..b + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        CURSOR_SAVE_VALID = false;
+    }
+}
+
+/// Snapshot the backbuffer under (cx, cy) into the patch buffer
+/// (clipped). Call AFTER painting the world, BEFORE stamping the
+/// cursor, so the saved pixels are the true background.
+fn save_cursor_patch(sink: &mut win32k::GopSink, cx: i32, cy: i32, fb_w: i32, fb_h: i32) {
+    let pitch = win32k::PixelSink::info(sink).pitch_bytes as usize;
+    let pitch_px = pitch / 4;
+    let mem = sink.mem();
+    // SAFETY: desktop loop is single-CPU; CURSOR_SAVE owned by this
+    // sequential loop; indexes are bounded by the loop bounds.
+    unsafe {
+        for row in 0..CURSOR_PATCH_H {
+            let py = cy - 1 + row as i32;
+            let row_base = row * CURSOR_PATCH_W;
+            if py < 0 || py >= fb_h {
+                CURSOR_SAVE[row_base..row_base + CURSOR_PATCH_W].fill(0);
+                continue;
+            }
+            for col in 0..CURSOR_PATCH_W {
+                let px = cx - 1 + col as i32;
+                CURSOR_SAVE[row_base + col] = if px < 0 || px >= fb_w {
+                    0
+                } else {
+                    let off = (py as usize * pitch_px + px as usize) * 4;
+                    u32::from_le_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]])
+                };
+            }
+        }
+        CURSOR_SAVE_POS = (cx, cy);
+        CURSOR_SAVE_VALID = true;
     }
 }
 
@@ -11501,7 +11625,13 @@ fn init_desktop() -> ! {
     );
 
     // Backdrop: cached Obsidian Silk wallpaper + 3-pass Gaussian blur + full repaint.
+    serial::write_str("DESKTOP: render_wallpaper_cache start tick=");
+    serial::write_u64_dec(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+    serial::write_str("\n");
     render_wallpaper_cache();
+    serial::write_str("DESKTOP: render_wallpaper_cache done tick=");
+    serial::write_u64_dec(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+    serial::write_str("\n");
     draw_wallpaper_rect(
         &mut sink,
         win32k::ClipRect {
@@ -12854,9 +12984,11 @@ fn init_desktop() -> ! {
         }
 
         let cur = (shell.cursor_x, shell.cursor_y);
-        if cur != prev {
-            damage.add(win32k::cursor_damage(prev, cur));
-        }
+        // Erase last frame's cursor from the backbuffer before any
+        // painting (cursor-only frames need this too). The patch is
+        // re-saved right before the cursor is re-stamped below.
+        let had_cursor_patch = unsafe { CURSOR_SAVE_VALID };
+        restore_cursor_patch(&mut sink, fb_w, fb_h);
         // Drag fast-glass release: repaint the released window at full
         // quality once (it rendered flat-tint while moving).
         let drag_h = shell.drag_hwnd();
@@ -13032,7 +13164,8 @@ fn init_desktop() -> ! {
             }
         }
 
-        if !damage.is_empty() {
+        let world_dirty = !damage.is_empty();
+        if world_dirty {
             let compose_t0 = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
             let focused = wm.focused();
             let rf_pal = current_rf_palette();
@@ -14029,10 +14162,6 @@ fn init_desktop() -> ! {
                 );
             }
             let t_ov = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
-            // Cursor is composited into the backbuffer last (the
-            // damaged-area repaint above already restored the scene
-            // under the old cursor position, so no trails remain).
-            win32k::draw_cursor(&mut sink, cur.0, cur.1);
             // Present: blit each damage rect backbuffer→GOP (no
             // bounding-box waste on disjoint damages). Idle frames
             // (empty damage) never reach here, so static elements
@@ -14054,6 +14183,12 @@ fn init_desktop() -> ! {
             }
             for r in &blit_rects[..nrects] {
                 win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, *r);
+            }
+            static FIRST_FRAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !FIRST_FRAME.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                serial::write_str("DESKTOP: first frame presented tick=");
+                serial::write_u64_dec(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+                serial::write_str("\n");
             }
             // Slow-frame diagnostic (serial only): >300ms composes are
             // the window-open/maximize freezes to hunt down.
@@ -14077,6 +14212,42 @@ fn init_desktop() -> ! {
                 serial::write_str(" shadow=");
                 serial::write_u64_dec(dbg_shadow_ticks);
                 serial::write_str("\n");
+            }
+        }
+
+        // Cursor: snapshot the backdrop under the new position, stamp
+        // the sprite, present the old + new footprints (world damage was
+        // already present-blitted inside the branch above). Idle frames
+        // with no world damage and no cursor move skip this entirely
+        // (the GOP already shows the cursor; the backbuffer is stale by
+        // design and gets refreshed on the next restore).
+        if world_dirty || cur != prev {
+            save_cursor_patch(&mut sink, cur.0, cur.1, fb_w, fb_h);
+            win32k::draw_cursor(&mut sink, cur.0, cur.1);
+            let mut present = [win32k::ClipRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; 2];
+            let mut present_n = 0usize;
+            if had_cursor_patch {
+                if let Some(r) = cursor_footprint(prev.0, prev.1, fb_w, fb_h) {
+                    present[present_n] = r;
+                    present_n += 1;
+                }
+            }
+            if cur != prev || !had_cursor_patch {
+                if let Some(r) = cursor_footprint(cur.0, cur.1, fb_w, fb_h) {
+                    // De-duplicate when prev == cur (world-only repaint).
+                    if present_n == 0 || present[present_n - 1] != r {
+                        present[present_n] = r;
+                        present_n += 1;
+                    }
+                }
+            }
+            for r in &present[..present_n] {
+                win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, *r);
             }
         }
         prev = cur;

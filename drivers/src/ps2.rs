@@ -227,7 +227,10 @@ impl MouseState {
 
     /// Feed one byte; returns a packet on the third byte.
     /// Out-of-sync bytes (bit3 clear when expecting byte 0) are
-    /// dropped and resynced.
+    /// dropped and resynced. Overflow bytes (byte0 bits 6/7) make the
+    /// displacement meaningless: the deltas are zeroed (button state is
+    /// still reported) so a fast flick can never wrap the cursor or
+    /// jump it across the screen.
     pub fn feed(&mut self, byte: u8) -> Option<MousePacket> {
         if self.pos == 0 && byte & 0x08 == 0 {
             return None; // resync: wait for a valid first byte
@@ -239,11 +242,18 @@ impl MouseState {
         }
         self.pos = 0;
         let b0 = self.buf[0];
+        let overflow = b0 & 0xC0 != 0;
         let sign_x = if b0 & 0x10 != 0 { -256 } else { 0 };
         let sign_y = if b0 & 0x20 != 0 { -256 } else { 0 };
+        let dx = if overflow { 0 } else { sign_x + self.buf[1] as i32 };
+        let dy = if overflow {
+            0
+        } else {
+            -(sign_y + self.buf[2] as i32) // screen Y is inverted
+        };
         Some(MousePacket {
-            dx: sign_x + self.buf[1] as i32,
-            dy: -(sign_y + self.buf[2] as i32), // screen Y is inverted
+            dx,
+            dy,
             left: b0 & 0x01 != 0,
             right: b0 & 0x02 != 0,
             middle: b0 & 0x04 != 0,
@@ -413,5 +423,25 @@ mod tests {
         let p = m.feed(0x00).unwrap();
         assert_eq!(p.dx, -16);
         assert_eq!(p.dy, 0);
+    }
+
+    #[test]
+    fn mouse_overflow_zeroes_deltas() {
+        // X overflow (byte0 bit6): deltas discarded, stream stays in sync.
+        let mut m = MouseState::new();
+        assert_eq!(m.feed(0x48), None); // 0b0100_1000: X-overflow + sync
+        assert_eq!(m.feed(0x7F), None);
+        let p = m.feed(0x7F).unwrap();
+        assert_eq!(p.dx, 0);
+        assert_eq!(p.dy, 0);
+        assert!(!p.left && !p.right && !p.middle);
+        // Y overflow (byte0 bit7): buttons still reported.
+        let mut m = MouseState::new();
+        assert_eq!(m.feed(0x89), None); // 0b1000_1001: Y-overflow + sync + left
+        assert_eq!(m.feed(0x55), None);
+        let p = m.feed(0x55).unwrap();
+        assert_eq!(p.dx, 0);
+        assert_eq!(p.dy, 0);
+        assert!(p.left);
     }
 }

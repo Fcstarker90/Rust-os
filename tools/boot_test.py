@@ -2,10 +2,15 @@
 """Drive a QEMU boot over a TCP serial socket for interactive triage.
 
 Usage:
-  py -3 tools/boot_test.py [--seconds N] [--gdb] [--gui] [shell commands...]
+  py -3 tools/boot_test.py [--seconds N] [--gdb] [--gui] [--debug-int] [--whpx] [shell commands...]
 
-QEMU launches headless (OVMF pflash + ESP ide drive) at 1920x1080 via
-virtio-gpu-pci (-m 512M), serial is a TCP server on 127.0.0.1:4444, and a
+  --debug-int   pass -d int,cpu_reset -D target/qemu-debug.log (off by default;
+                very noisy and slows TCG dramatically)
+  --whpx         use Windows Hypervisor Platform acceleration (-accel whpx);
+                if the guest wedges early, drop it (TCG is the fallback)
+
+QEMU launches headless (OVMF pflash + ESP ide drive) at the monitor-selected
+GOP mode (1920x1080 on QEMU's default VGA; -m 512M), serial is a TCP server on 127.0.0.1:4444, and a
 QEMU monitor TCP socket on 127.0.0.1:4445 supports headless `screendump`
 capture (`nc 127.0.0.1 4445` -> `screendump target/boot-screen.ppm`).
 Pass --gui for an interactive SDL window (-display sdl). The script
@@ -146,6 +151,8 @@ def main(argv) -> int:
     seconds = 40
     gdb = False
     gui = False
+    debug_int = False
+    whpx = False
     commands = []
     it = iter(range(len(argv)))
     for i in it:
@@ -160,6 +167,16 @@ def main(argv) -> int:
             commands.append("__GDB_STOP__")
         elif a == "--gui":
             gui = True
+        elif a == "--debug-int":
+            # Interrupt/reset tracing (-d int,cpu_reset). Very noisy and
+            # slows TCG dramatically; opt-in only for triage.
+            debug_int = True
+        elif a == "--whpx":
+            # Hardware acceleration via Windows Hypervisor Platform.
+            # Note: legacy PIC + virtio can stall under WHPX; if the
+            # guest wedges early, retry with TCG (drop --whpx) or add
+            # -global i440fx.kernel-irqchip=off (not wired here).
+            whpx = True
         elif a.startswith("@"):
             with open(a[1:], encoding="utf-8") as f:
                 commands.extend(
@@ -200,9 +217,11 @@ def main(argv) -> int:
         "-debugcon", "file:target/boot-debug.log",
     ] + display_arg + [
         "-no-reboot",
-        "-d", "int,cpu_reset",
-        "-D", "target/qemu-debug.log",
     ]
+    if debug_int:
+        args += ["-d", "int,cpu_reset", "-D", "target/qemu-debug.log"]
+    if whpx:
+        args += ["-accel", "whpx"]
     if gdb:
         args += ["-gdb", f"tcp::127.0.0.1:{GDB_PORT}"]
         if gdb_stop:

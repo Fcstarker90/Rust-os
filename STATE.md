@@ -206,6 +206,7 @@ Host facts at Phase 0 (verified on this machine, 2026-12-12):
 | 2026-12-21 | **Event Viewer app** (serial log ring buffer viewer) | ✅ **New `hal::serial` log ring** (192 lines x 96 B, tick-stamped via registered tick fn, fed from the single `write_byte` funnel; `log_snapshot` oldest-first) + **`win32k::eventviewer`** (subsystem classification Boot/Desktop/GTA/Kernel/Network/Storage from line prefixes, category sidebar with counts, selectable list with scroll + detail pane + Refresh). Access: Start pinned id 8 "Event Viewer" (new EVENTVIEWER icon #11, atlas 11->12), Quick Search, keyboard launch, Task Manager footer button; arrows/PgUp/PgDn/Home/End while focused; 1 Hz snapshot refresh while visible. Start grid widened to 5 columns (10 tiles fit); pinned label field 12->16 B + matches buffer 16. **Verification**: hal ring test (wrap/truncate/order), eventviewer unit tests (classify/filter/scroll/render), `rf_visual_snapshots` scene6 rendered + inspected |
 | 2026-12-21 | **Device Manager app** (PCI inventory + enable/disable) | ✅ **New `win32k::devmgr`**: live ECAM scan snapshot via captured MCFG apertures (`hal::pci::enumerate` over `phys_read_u32` ECAM reads; kernel stores first 4 MCFG entries at boot), rows show BDF (`BB:DD.F`), driver/class name (VirtIO Block/Net etc. mapped by vendor/device), class, status OK/No driver/Disabled; detail pane (vendor/device/class/driver); **Disable/Enable toggle** recorded in a kernel per-BDF disabled set + serial log (`DEVMGR: disable/enable bdf=...`), Refresh rescans. Access: Start pinned id 9 "Device Manager" (new DEVMGR chip icon #12, atlas 12->13), Quick Search, keyboard launch, Task Manager footer "Devices" button; arrow navigation while focused. **Verification**: devmgr unit tests (class/driver mapping, BDF fmt, toggle resolution, render), scene7 snapshot rendered + inspected (detail/footer overlap fixed), full suite + builds + boot smoke green (see combined row below) |
 | 2026-12-21 | **Event Viewer + Device Manager combined verification** | ✅ `cargo fmt --check` clean, `cargo test` **577 passed** (568 + 9 new: hal ring 1, eventviewer 4, devmgr 4), debug `ntoskrnl` + `uefi-bootloader` green, `rf_visual_snapshots` scenes 4/6/7 re-rendered + visually inspected (Start grid 10 tiles; EV sidebar/detail; DM detail/footer), canonical `boot_test.py --seconds 90` clean (GUI-OK + FILE-OK, desktop reached, no BugCheck), pristine `blk-test.img` (no GO marker) + release `esp.img` |
+| 2026-12-22 | **Phase 1 (1080p GOP) verification: cursor/walls/perf** | ✅ **Uncommitted Phase-1 tree fully verified, then committed** (commit after this row). **`NTOS M11` clipped-at-column-0 root cause**: in `init_m11` the 2px green border was painted AFTER `Console::write_str`, column 0–1 overwrote the leftmost glyph pixels (console glyphs start at x=1); fixed by painting border first, console text after (`M11_DEBUG` debug path only; default boot is dark `#0A0A0C`). **Cursor flush timings** (temporary rdtsc instrumentation, removed after capture): center 27.8M cycles (full 24×34 sprite), top edge 27.3M, left edge 25.9M, top-left 26.0M, on-dock 23.7M, right edge x=1919 4.1–5.3M (1-px clip ⇒ ~1 sprite column), bottom edge y=1079 1.8M (tip row only), bottom-right corner 1.3M — **flush cost scales with visible sprite area; no edge/taskbar pathology**. "Slowness" perception under TCG is the full-window recompose path (`DESKTOP: slow compose` ticks≈150–170 ≈ 1.5 s per full recompose at 100 Hz tick; frames are only produced on damage) — unrelated to cursor blit. **Edge sweep** (headless, QEMU monitor `mouse_move`, `target/cursor_sweep.py` + `sweep_analyze.py`): cursor parked & verified at center/top-edge/top-right/right-edge/bottom-right/bottom-left/left-edge/top-left/bottom-center; near-white sprite cluster = 132 px at every fully-visible position, 20 px at x=1919 (clipped sliver), 0 px at y=1079 (tip-only) — exact expected clip geometry; **0 stray white px in any off-position box (zero trail residue) across all 9 positions**; no BugCheck/PANIC in serial across the sweep. **Wallpaper cache**: full-frame 1920×1080 render now <1 tick (`render_wallpaper_cache start/done tick=26`); the 1280×800 cache was the 1920×1080 top-left dark-cutout root cause (60%×50% dark rectangle). **boot_test.py**: `-d int,cpu_reset` behind `--debug-int` (default off), new `--whpx` flag, documented. **boot_test boot (debug, 1920×1080)**: `FB: clean dark boot frame` → desktop presented first frame @ tick≈190, no BugCheck/PANIC; screendump `target/boot-screen.ppm`: 1920×1080, 6,204 unique colors, no flat-color regions, mean lum 9–15 (Obsidian Silk as designed). Note: PS/2 floods of ≥32 simultaneous max-delta packets from the monitor can desync the emulated i8042 byte stream (small human-like deltas work perfectly); interactive desktop unaffected. Host tests 582 pass; kernel target build ✅; UEFI bootloader build ✅; `esp.img` rebuilt |
 
 ## Active Stubs
 
@@ -338,11 +339,24 @@ Canonical headless boot:
 Interactive GUI boot:
   py -3 tools\boot_test.py --gui --seconds 90
 
-### Next planned task (resume point for `"continue"`)
-**Phase 2 — Decoupled `display_hal` + `shell_ui` on pure-integer `rf_gfx`:**
-1. Finalize `display_hal` traits (runtime resolution/stride/scale, presentation, pixel-format conversion, dirty-rect flushing, double buffering, monotonic ticks, keyboard/pointer routing) building on `win32k::fb::{FramebufferInfo, GopSink, PixelSink, DamageSet}`.
-2. Re-implement `shell_ui` (`#![no_std]`, `alloc`) on top of `rf_gfx`/`rf_theme`/`rf_wallpaper` (no vello_cpu): rounded Fluent-2/Obsidian-glass window chrome, dirty-region updates, viewport-relative sizing.
-3. Window manager: z-order, focus, drag, resize, minimize/maximize/restore, edge snap from live work area (`width`, `height - taskbar_height`).
-4. Phase 3: 1080p wallpaper, desktop icons, centered taskbar, floating Start menu, tray + quick-settings, dark/light toggle.
-5. Phase 4: File Explorer / Terminal / System Monitor / Notepad wired to real VFS/process telemetry, typed stubs (`N/A`) elsewhere.
-6. Capture + inspect a headless 1920×1080 `screendump`; smoke test at 1280×720 fallback; then update tracking files.
+### Phase 1 completion (2026-12-22) + Next planned tasks
+Phase 1 (1080p GOP + pixel format + boot/display/input/QEMU repair) is **VERIFIED** —
+see the 2026-12-22 Verification-Log row. Remaining Phase-1-class goals moved out of
+scope: the shell is being rebuilt on **Slint** (see handoff phases), not `rf_gfx`.
+
+**Slint migration plan (standing user directive, overrides the old Phase 2–4 above):**
+1. **Phase 2 (next)** — wire `alloc` into the kernel: `-Z build-std=core,alloc`, a
+   `#[global_allocator]` over a boundary-tag coalescing free-list heap in `mm`
+   (host-tested), static BSS arena (32 MiB class) inside the higher-half image
+   (raise `PT_HIGHER` accordingly), IRQ-safe (cli/sti guard), sized/backed by
+   `FrameAllocator` accounting printed at boot; document layout here.
+2. **Phase 3** — `shell_ui` Slint spike: Slint 1.16+, built-in Fluent 2 style,
+   `default-features = false`, `renderer-software` + `libm`, exact feature set
+   taken from crates.io `Cargo.toml`; single 1920×1080 window, `MinimalSoftwareWindow`,
+   dirty-region flush to GOP; embedded AA font + crisp RGBA icons (no ntfont/rf_*).
+3. **Phase 4 gate** — if Slint/`slint-build`/transitives fail on `x86_64-nt-os`
+   (soft-float, no SSE): STOP, do NOT fall back to `rf_*`; report the exact
+   error, offending crate/feature, and options ((a) separate SSE-enabled
+   user-space compositor target + kernel FPU/SSE context-switch audit,
+   (b) target-spec change).
+4. **Phase 5** — full report; PAUSE for user review after the Slint spike.

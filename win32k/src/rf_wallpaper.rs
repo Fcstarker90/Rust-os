@@ -287,18 +287,20 @@ pub fn blur_wallpaper_3pass(
     if src.len() < sw * sh || dst.len() < dw * dh {
         return;
     }
-    let fx = (sw / dw).max(1);
-    let fy = (sh / dh).max(1);
-    let block = (fx * fy) as u32;
-    // 1. Box-average downsample
+    // 1. Box-average downsample: partition the source into an exact
+    // dw×dh grid (integer-boundary split, covers every source pixel —
+    // a plain floor division would silently drop the bottom ~sh%dh rows).
     for dy in 0..dh {
-        let oy = dy * fy;
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
         for dx in 0..dw {
-            let ox = dx * fx;
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let block = ((y1 - y0) * (x1 - x0)) as u32;
             let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-            for sy in oy..oy + fy {
+            for sy in y0..y1 {
                 let row = sy * sw;
-                for sx in ox..ox + fx {
+                for sx in x0..x1 {
                     let c = src[row + sx];
                     sr += (c >> 16) & 0xFF;
                     sg += (c >> 8) & 0xFF;
