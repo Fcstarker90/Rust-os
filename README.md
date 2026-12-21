@@ -134,6 +134,7 @@ launches it in compat mode.
 - [`ROADMAP.md`](ROADMAP.md) — master milestone map (M0–M15 complete)
 - [`ABI_MAP.md`](ABI_MAP.md) — frozen ABI contracts (SSDT indices, `#[repr(C)]` layouts)
 - [`AGENTS.md`](AGENTS.md) — build commands, IRQL/safety rules, contribution protocol
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — how both maintainers work directly on this repo (clone, commit, push, PRs)
 
 ## License
 
