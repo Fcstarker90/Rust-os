@@ -7341,6 +7341,7 @@ static mut SHELL_ARGS: ShellThreadArgs = ShellThreadArgs {
         height: 0,
         pitch_bytes: 0,
         bpp: 0,
+        pixel_format: 0,
     },
     fb_mem: core::ptr::null_mut(),
 };
@@ -7731,6 +7732,7 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
             boot.framebuffer_height,
             boot.framebuffer_pitch,
             boot.framebuffer_bpp,
+            boot.framebuffer_pixel_format,
         ) {
             Ok(fb_info) => {
                 // GOP bases are not page-aligned (observed ...418):

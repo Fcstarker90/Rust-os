@@ -287,5 +287,62 @@ First `STATUS_NOT_IMPLEMENTED`-returning functions landed in M6 (`nt/src/vm.rs` 
    PEB Ldr lists (S10); hive write-back (S12); real-PE kernel32 image
    (S13); TCP windowing/SACK (S15c); MSI-X/interrupt-driven queues;
    upgrading in-kernel apps (Terminal, Monitor, Notepad, Calculator) and future
-   Win32 GUI apps to share `win32k::rf_*` glass styling and real Win32/DirectX
-   compatibility layers. Pick up on user direction.
+    Win32 GUI apps to share `win32k::rf_*` glass styling and real Win32/DirectX
+    compatibility layers. Pick up on user direction.
+
+## Phase 0/1 Baseline Audit — 1080p Fluent 2 Shell (2026-12-21)
+
+### License
+- Repo `LICENSE`: **GPL v3** (copyleft). Unchanged.
+- `[workspace.package] license` in `Cargo.toml`: `"MIT OR Apache-2.0"` → **`"GPL-3.0-only"`** (resolved the conflict with `LICENSE`).
+- Third-party crates: none (Cargo.lock is all 0.1.0 path deps). vello_cpu 0.5.x is **Apache-2.0 OR MIT** (permissive, compatible with a GPLv3 combined work) — evaluated but **NOT adopted** (see gate below).
+
+### 1080p GOP + BootInfo pixel format (implemented + host-tested + target-built)
+| Component | Status | File | Notes |
+|---|---|---|---|
+| `PixelFormat` enum + `BootInfo.framebuffer_pixel_format` | ✅ | `crates/bootinfo/src/lib.rs` | `#[repr(u32)]` enum Rgb=0/Bgr=1/BitMask=2/BltOnly=3/Unknown=4; field at offset 112; `BootInfo` size 112→120 (earlier offsets unchanged; compile-time asserts + tests updated) |
+| GOP mode enumeration preferring 1920×1080 | ✅ | `boot/src/main.rs` (`query_gop`) | Selects 1920×1080, fallback 1280×800 → 1280×720 → largest usable direct 32-bpp mode (`gop_mode_is_usable_direct_32bpp`); reads firmware pixel format into BootInfo. Replaces hardcoded 1280×800 selection. |
+| `FramebufferInfo.pixel_format` | ✅ | `win32k/src/fb.rs` | 6th arg to `FramebufferInfo::new`; all call sites (kernel + win32k + subsystems/gdi32 + tests) updated (pass `1`=BGR, matching existing `0x00RRGGBB` word assumption) |
+| Kernel `init_m11` propagation | ✅ | `kernel/src/main.rs` | Passes `boot.framebuffer_pixel_format`; zero-init placeholder static updated |
+| Host `cargo test` | ✅ | — | 13 bootinfo + all win32k/subsystem tests pass |
+| Kernel + bootloader target builds | ✅ | — | `-Z build-std=core,alloc`-free kernel build + UEFI build both clean |
+
+### alloc / heap (planned, not yet implemented)
+- `alloc` is **NOT** wired into the kernel: no `build-std=core,alloc`, no `#[global_allocator]`. Kernel uses static BSS arenas (`HEAP_ARENA` 256 KiB) + `mm::Pool` + `FrameAllocator` (manual frame management).
+- Plan: `-Z build-std=core,alloc` + a `#[global_allocator]` backed by `FrameAllocator` via `DIRECT_MAP_BASE` (`0xFFFFA00000000000`), sized explicitly (e.g. 4 MiB kernel heap + render buffers). Deferred until a renderer actually needs `alloc`.
+- 1080p memory footprint: single 32-bpp buffer ≈ **7.9 MiB**; double-buffered ≈ **15.8 MiB** (~6% of 512 MiB QEMU RAM).
+
+### vello_cpu compile spike — GATE FAILED → pivot to pure-integer `rf_gfx`
+| Item | Finding |
+|---|---|
+| vello_cpu 0.5.0 license | Apache-2.0 OR MIT (permissive; GPLv3-compatible combined work) ✅ |
+| Features inspected (crates.io) | default `["std","png","text","u8_pipeline"]`; `libm` feature present; `multithreading`/`png`/`text` pull `std` |
+| Target | `x86_64-nt-os.json` soft-float, no MMX/SSE/AVX, `#![no_std]`, edition 2021 workspace |
+| Spike attempt | `shell_ui` crate (`#![no_std]`, `default-features = false`, features `["libm","u8_pipeline"]`) built with `-Z build-std=core,alloc` |
+| **Result** | **`rustc-LLVM ERROR: Do not know how to split the result of this operator!` (exit 101)** compiling `vello_common`/`vello_cpu` — LLVM cannot lower the crate's SIMD (`fearless_simd`) code on this target without SSE/x87 |
+| **Gate outcome** | **STOP.** vello_cpu **not adopted**. `shell_ui` crate + `vello_cpu` dependency removed from repo. |
+| **Pivot (Option b.1)** | Extend the existing pure-integer `win32k::rf_*` renderer (`rf_gfx.rs`: Q8 SDF rounded fills, specular borders, bilinear frosted glass, drop shadows, AA text via `ntfont`) for kernel-mode compositing with dirty-rect (`DamageSet`/`copy_damage_to_framebuffer`) redraw at 1920×1080. Approximate Mica/Acrylic via layered alpha-tinted neutral surfaces + pre-tinted wallpaper (no real-time Gaussian blur at 1080p under QEMU TCG). |
+
+### QEMU/OVMF 1080p boot command (configured; not yet run — QEMU absent on this host)
+`tools/boot_test.py` updated:
+- `-m 256M` → `-m 512M` (1080p double buffer + heap headroom)
+- `-vga none` + `-device virtio-gpu-pci,edid=on,xres=1920,yres=1080` (OVMF GOP via VirtIO-GPU; verify QEMU/OVMF compatibility)
+- `-monitor tcp:127.0.0.1:4445,server,nowait` (headless `screendump`; connect `nc 127.0.0.1 4445` → `screendump target/boot-screen.ppm` → `quit`)
+- `-display none` default; optional `--gui` passes `-display sdl`
+- Serial TCP 127.0.0.1:4444, debugcon `target/boot-debug.log`, unchanged.
+
+Canonical headless boot:
+  py -3 tools\make_esp.py target\esp.img target\x86_64-unknown-uefi\debug\uefi-bootloader.efi target\x86_64-nt-os\debug\ntoskrnl
+  py -3 tools\boot_test.py --seconds 90
+
+Interactive GUI boot:
+  py -3 tools\boot_test.py --gui --seconds 90
+
+### Next planned task (resume point for `"continue"`)
+**Phase 2 — Decoupled `display_hal` + `shell_ui` on pure-integer `rf_gfx`:**
+1. Finalize `display_hal` traits (runtime resolution/stride/scale, presentation, pixel-format conversion, dirty-rect flushing, double buffering, monotonic ticks, keyboard/pointer routing) building on `win32k::fb::{FramebufferInfo, GopSink, PixelSink, DamageSet}`.
+2. Re-implement `shell_ui` (`#![no_std]`, `alloc`) on top of `rf_gfx`/`rf_theme`/`rf_wallpaper` (no vello_cpu): rounded Fluent-2/Obsidian-glass window chrome, dirty-region updates, viewport-relative sizing.
+3. Window manager: z-order, focus, drag, resize, minimize/maximize/restore, edge snap from live work area (`width`, `height - taskbar_height`).
+4. Phase 3: 1080p wallpaper, desktop icons, centered taskbar, floating Start menu, tray + quick-settings, dark/light toggle.
+5. Phase 4: File Explorer / Terminal / System Monitor / Notepad wired to real VFS/process telemetry, typed stubs (`N/A`) elsewhere.
+6. Capture + inspect a headless 1920×1080 `screendump`; smoke test at 1280×720 fallback; then update tracking files.

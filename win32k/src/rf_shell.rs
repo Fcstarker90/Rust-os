@@ -2354,7 +2354,7 @@ mod tests {
         render_obsidian_wallpaper(0, &mut wp, W, H);
         blur_wallpaper_3pass(&wp, W, H, &mut blur, BW, BH);
 
-        let info = FramebufferInfo::new(0x1000, W as u32, H as u32, (W * 4) as u32, 32).unwrap();
+        let info = FramebufferInfo::new(0x1000, W as u32, H as u32, (W * 4) as u32, 32, 1).unwrap();
         let full = ClipRect::full(W as u32, H as u32);
         let pal = RfPalette::obsidian(0, 2);
         let mut mem = std::vec![0u8; W * H * 4];

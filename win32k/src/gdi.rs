@@ -796,7 +796,7 @@ mod tests {
     }
     impl TestSink {
         fn new(w: u32, h: u32) -> Self {
-            let info = FramebufferInfo::new(0x1000, w, h, w * 4, 32).unwrap();
+            let info = FramebufferInfo::new(0x1000, w, h, w * 4, 32, 1).unwrap();
             let mut mem = Vec::new();
             mem.resize((w * h * 4) as usize, 0);
             Self { info, mem }

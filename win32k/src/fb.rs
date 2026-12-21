@@ -16,6 +16,10 @@ pub struct FramebufferInfo {
     pub height: u32,
     pub pitch_bytes: u32,
     pub bpp: u32,
+    /// Firmware GOP pixel format (`bootinfo::PixelFormat` raw u32):
+    /// `0`=Rgb, `1`=Bgr (kernel word `0x00RRGGBB` → bytes B,G,R,0),
+    /// `2`=Bitmask, `3`=BltOnly, `4`=Unknown. `0` when undetermined.
+    pub pixel_format: u32,
 }
 
 impl FramebufferInfo {
@@ -26,6 +30,7 @@ impl FramebufferInfo {
         height: u32,
         pitch_bytes: u32,
         bpp: u32,
+        pixel_format: u32,
     ) -> KernelResult<Self> {
         if base == 0 || width == 0 || height == 0 || bpp != 32 {
             return Err(NtStatus::INVALID_PARAMETER);
@@ -43,6 +48,7 @@ impl FramebufferInfo {
             height,
             pitch_bytes,
             bpp,
+            pixel_format,
         })
     }
 
@@ -1417,7 +1423,7 @@ mod tests {
     }
     impl TestSink {
         fn new(w: u32, h: u32) -> Self {
-            let info = FramebufferInfo::new(0x1000, w, h, w * 4, 32).unwrap();
+            let info = FramebufferInfo::new(0x1000, w, h, w * 4, 32, 1).unwrap();
             let mut mem = Vec::new();
             mem.resize((w * h * 4) as usize, 0xEE);
             Self { info, mem }
@@ -1449,12 +1455,12 @@ mod tests {
 
     #[test]
     fn geometry_validation() {
-        assert!(FramebufferInfo::new(0x1000, 800, 600, 3200, 32).is_ok());
-        assert!(FramebufferInfo::new(0, 800, 600, 3200, 32).is_err());
-        assert!(FramebufferInfo::new(0x1000, 800, 600, 3196, 32).is_err()); // pitch < w*4
-        assert!(FramebufferInfo::new(0x1000, 800, 600, 3202, 32).is_err()); // pitch %4
-        assert!(FramebufferInfo::new(0x1000, 800, 600, 3200, 24).is_err()); // bpp
-        assert!(FramebufferInfo::new(0x1000, u32::MAX, 600, 3200, 32).is_err());
+        assert!(FramebufferInfo::new(0x1000, 800, 600, 3200, 32, 1).is_ok());
+        assert!(FramebufferInfo::new(0, 800, 600, 3200, 32, 1).is_err());
+        assert!(FramebufferInfo::new(0x1000, 800, 600, 3196, 32, 1).is_err()); // pitch < w*4
+        assert!(FramebufferInfo::new(0x1000, 800, 600, 3202, 32, 1).is_err()); // pitch %4
+        assert!(FramebufferInfo::new(0x1000, 800, 600, 3200, 24, 1).is_err()); // bpp
+        assert!(FramebufferInfo::new(0x1000, u32::MAX, 600, 3200, 32, 1).is_err());
         // overflow
     }
 
@@ -1545,6 +1551,7 @@ mod tests {
             height: 4,
             pitch_bytes: 40,
             bpp: 32,
+            pixel_format: 1,
         };
         let total = info.total_bytes() as usize;
         assert_eq!(total, 160);
@@ -1836,7 +1843,7 @@ mod tests {
         for (x, y, w, h) in cases {
             let mut expected = TestSink::new(16, 16);
             let n_expected = fill_rect(&mut expected, x, y, w, h, 0x0012_3456);
-            let info = FramebufferInfo::new(0x1000, 16, 16, 64, 32).unwrap();
+            let info = FramebufferInfo::new(0x1000, 16, 16, 64, 32, 1).unwrap();
             let mut buf = Vec::new();
             buf.resize((16 * 16 * 4) as usize, 0xEE);
             let mut sink = GopSink::new(info, &mut buf).unwrap();
@@ -1855,7 +1862,7 @@ mod tests {
         // Pitch wider than width*4: pixel area matches fill_rect on
         // a tight-pitch sink; stride padding stays poison.
         let (w, h, pitch) = (10u32, 8u32, 48u32);
-        let info = FramebufferInfo::new(0x1000, w, h, pitch, 32).unwrap();
+        let info = FramebufferInfo::new(0x1000, w, h, pitch, 32, 1).unwrap();
         let mut buf = Vec::new();
         buf.resize(info.total_bytes() as usize, 0xEE);
         let mut sink = GopSink::new(info, &mut buf).unwrap();

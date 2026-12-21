@@ -1081,7 +1081,7 @@ mod tests {
         use crate::fb::{FramebufferInfo, GopSink};
         use crate::rf_theme::RfPalette;
         let (w, h) = (720usize, 520usize);
-        let info = FramebufferInfo::new(0x1000, w as u32, h as u32, (w * 4) as u32, 32).unwrap();
+        let info = FramebufferInfo::new(0x1000, w as u32, h as u32, (w * 4) as u32, 32, 1).unwrap();
         let mut mem = std::vec![0u8; w * h * 4];
         for px in mem.chunks_exact_mut(4) {
             px.copy_from_slice(&0x000C0C0Du32.to_le_bytes());

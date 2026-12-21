@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn rounded_rect_and_border_blend_cleanly_over_backbuffer() {
-        let info = FramebufferInfo::new(0x1000, 64, 64, 64 * 4, 32).unwrap();
+        let info = FramebufferInfo::new(0x1000, 64, 64, 64 * 4, 32, 1).unwrap();
         let mut mem = [0u8; 64 * 64 * 4];
         let mut sink = GopSink::new(info, &mut mem).unwrap();
         let full = ClipRect::full(64, 64);

@@ -20,7 +20,7 @@
 
 use bootinfo::{
     elf64_load_plan, find_rsdp_in_config_table, gop_framebuffer_from_mode_bytes,
-    gop_mode_is_desktop, BootInfo, MemoryMapBuilder, MemoryRegionKind,
+    gop_mode_is_usable, BootInfo, MemoryMapBuilder, MemoryRegionKind,
 };
 use core::ffi::c_void;
 use core::panic::PanicInfo;
@@ -205,7 +205,9 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
     unsafe { BOOT_SERVICES = bs };
 
     // --- GOP framebuffer ---
-    let (fb_base, fb_width, fb_height, fb_pitch) = query_gop(bs);
+    let gop = query_gop(bs);
+    let (fb_base, fb_width, fb_height, fb_pitch) =
+        (gop.fb_base, gop.width, gop.height, gop.pitch_bytes);
     serial::write_str("NTOS bootloader: GOP framebuffer located\n");
 
     // --- ACPI RSDP via configuration table ---
@@ -255,6 +257,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
             info.framebuffer_height = fb_height;
             info.framebuffer_pitch = fb_pitch;
             info.framebuffer_bpp = 32;
+            info.framebuffer_pixel_format = gop.pixel_format;
             info.rsdp_ptr = rsdp_ptr;
             info.uefi_system_table_ptr = system_table as u64;
             info.kernel_load_base = kernel_phys;
@@ -306,9 +309,37 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
     }
 }
 
-/// Locate GOP, return (base, width, height, pitch-bytes). Died on failure:
-/// M1 has no fallback display path.
-fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
+/// Result of GOP mode selection: framebuffer geometry plus the firmware
+/// pixel format, propagated into `BootInfo.framebuffer_pixel_format`.
+#[derive(Clone, Copy, Debug)]
+struct GopResult {
+    fb_base: u64,
+    width: u32,
+    height: u32,
+    pitch_bytes: u32,
+    pixel_format: u32,
+}
+
+/// Score a usable GOP mode: 1920x1080 is the primary target and always
+/// wins; fallbacks prefer larger area but are capped at WUXGA (1920x1200)
+/// so an absurd 8K mode never gets selected over a sane desktop mode.
+fn gop_mode_score(width: u32, height: u32) -> u64 {
+    let target_bonus = if (width, height) == (1920, 1080) {
+        10_000_000u64
+    } else {
+        0
+    };
+    let max_area = 1920u64 * 1200;
+    let area = (width as u64) * (height as u64);
+    let area = if area <= max_area { area } else { 0 };
+    target_bonus + area
+}
+
+/// Locate GOP, enumerate modes, and select 1920x1080 when available with a
+/// clean fallback order (1280x800 -> 1280x720 -> largest usable direct
+/// 32-bpp mode). Returns framebuffer geometry + pixel format. Dies on
+/// failure: M1 has no fallback display path.
+fn query_gop(bs: *mut u8) -> GopResult {
     let locate_addr = unsafe { bs_raw(bs, BS_LOCATE_PROTOCOL) };
     serial::write_str("NTOS bootloader: LocateProtocol fn=");
     serial::write_u64_hex(locate_addr as u64);
@@ -355,10 +386,16 @@ fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
             read_u32(mode_ptr, MODE_CURRENT_MODE),
         )
     };
+    serial::write_str("NTOS bootloader: GOP max_mode=");
+    serial::write_u64_dec(max_mode as u64);
+    serial::write_str(" current_mode=");
+    serial::write_u64_dec(current_mode as u64);
+    serial::write_str("\n");
 
-    // Prefer the exact desktop mode (1280x800, direct pixel format).
-    // QueryMode allocates ModeInfo; every successful query is freed.
-    let mut selected: Option<u32> = None;
+    // Enumerate every mode and score them; prefer 1920x1080, then the
+    // documented fallbacks, then the largest usable mode. QueryMode
+    // allocates ModeInfo; every successful query is freed.
+    let mut best: Option<(u64, u32, u32, u32, u32)> = None; // (score, mode, w, h, fmt)
     for mode in 0..=max_mode.min(256) {
         let mut size_of_info = 0usize;
         let mut info: *mut u8 = core::ptr::null_mut();
@@ -375,31 +412,49 @@ fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
                     read_u32(info, INFO_PIXELS_PER_SCANLINE),
                 )
             };
-            if gop_mode_is_desktop(w, h, fmt, pitch_px) {
-                selected = Some(mode);
+            if bootinfo::gop_mode_is_usable(fmt, pitch_px, w) {
+                let score = gop_mode_score(w, h);
+                let better = best
+                    .map(|(bs, _, _, _, _)| score > bs)
+                    .unwrap_or(true);
+                if better {
+                    best = Some((score, mode, w, h, fmt));
+                    serial::write_str("NTOS bootloader: GOP candidate mode=");
+                    serial::write_u64_dec(mode as u64);
+                    serial::write_str(" ");
+                    serial::write_u64_dec(w as u64);
+                    serial::write_str("x");
+                    serial::write_u64_dec(h as u64);
+                    serial::write_str(" fmt=");
+                    serial::write_u64_dec(fmt as u64);
+                    serial::write_str(" pitch=");
+                    serial::write_u64_dec(pitch_px as u64);
+                    serial::write_str(" score=");
+                    serial::write_u64_dec(score);
+                    serial::write_str("\n");
+                }
             }
             // SAFETY: QueryMode's Info is pool memory owned by caller.
             let _ = unsafe { free_pool(info as *mut c_void) };
-            if selected.is_some() {
-                break;
-            }
         }
     }
-    if let Some(mode) = selected {
-        if mode != current_mode {
-            // SAFETY: efiapi SetMode with a QueryMode-validated index.
-            let sstatus = unsafe { set_mode(gop_iface, mode) };
-            serial::write_str("NTOS bootloader: GOP SetMode status=");
-            serial::write_u64_hex(sstatus as u64);
-            serial::write_str(" mode=");
-            serial::write_u64_dec(mode as u64);
-            serial::write_str("\n");
-            if sstatus == EFI_SUCCESS {
-                // Mode may be reallocated/updated by SetMode: re-read.
-                mode_ptr = unsafe { read_u64(gop, GOP_MODE) as *const u8 };
-                if mode_ptr.is_null() {
-                    die("NTOS bootloader: GOP Mode is null after SetMode\n");
-                }
+    let (_, selected_mode, _, _, _) = best.unwrap_or_else(|| {
+        die("NTOS bootloader: no usable direct 32-bpp GOP mode found\n");
+    });
+
+    if selected_mode != current_mode {
+        // SAFETY: efiapi SetMode with a QueryMode-validated index.
+        let sstatus = unsafe { set_mode(gop_iface, selected_mode) };
+        serial::write_str("NTOS bootloader: GOP SetMode status=");
+        serial::write_u64_hex(sstatus as u64);
+        serial::write_str(" mode=");
+        serial::write_u64_dec(selected_mode as u64);
+        serial::write_str("\n");
+        if sstatus == EFI_SUCCESS {
+            // Mode may be reallocated/updated by SetMode: re-read.
+            mode_ptr = unsafe { read_u64(gop, GOP_MODE) as *const u8 };
+            if mode_ptr.is_null() {
+                die("NTOS bootloader: GOP Mode is null after SetMode\n");
             }
         }
     }
@@ -411,10 +466,10 @@ fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
     // SAFETY: fixed 40-byte Mode struct is firmware-owned until
     // ExitBootServices.
     let mode_bytes = unsafe { core::slice::from_raw_parts(mode_ptr, 40) };
-    let (fb_base, fb_size) = gop_framebuffer_from_mode_bytes(mode_bytes)
+    let (fb_base, _fb_size) = gop_framebuffer_from_mode_bytes(mode_bytes)
         .unwrap_or_else(|| die("NTOS bootloader: GOP Mode struct truncated\n"));
     // SAFETY: Mode/Info are firmware-owned structs per §12.9 layouts.
-    let (width, height, pitch_px, current_after) = unsafe {
+    let (width, height, pitch_px, pixel_format, current_after) = unsafe {
         let info = read_u64(mode_ptr, MODE_INFO) as *const u8;
         if info.is_null() {
             die("NTOS bootloader: GOP ModeInfo is null\n");
@@ -423,6 +478,7 @@ fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
             read_u32(info, INFO_H_RES),
             read_u32(info, INFO_V_RES),
             read_u32(info, INFO_PIXELS_PER_SCANLINE),
+            read_u32(info, INFO_PIXEL_FORMAT),
             read_u32(mode_ptr, MODE_CURRENT_MODE),
         )
     };
@@ -431,12 +487,22 @@ fn query_gop(bs: *mut u8) -> (u64, u32, u32, u32) {
     }
     serial::write_str("NTOS bootloader: GOP mode=");
     serial::write_u64_dec(current_after as u64);
+    serial::write_str(" selected=");
+    serial::write_u64_dec(selected_mode as u64);
     serial::write_str(" fb=");
     serial::write_u64_hex(fb_base);
     serial::write_str(" size=");
-    serial::write_u64_hex(fb_size);
+    serial::write_u64_hex(width as u64 * height as u64 * 4);
+    serial::write_str(" fmt=");
+    serial::write_u64_dec(pixel_format as u64);
     serial::write_str("\n");
-    (fb_base, width, height, pitch_px * 4)
+    GopResult {
+        fb_base,
+        width,
+        height,
+        pitch_bytes: pitch_px * 4,
+        pixel_format,
+    }
 }
 
 /// Open `\ntoskrnl.elf` on the boot volume, load it by ELF delta plan to

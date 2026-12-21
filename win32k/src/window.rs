@@ -699,7 +699,7 @@ mod tests {
     }
     impl TestSink {
         fn new(w: u32, h: u32) -> Self {
-            let info = crate::fb::FramebufferInfo::new(0x1000, w, h, w * 4, 32).unwrap();
+            let info = crate::fb::FramebufferInfo::new(0x1000, w, h, w * 4, 32, 1).unwrap();
             Self {
                 info,
                 mem: std::vec![0xEEu8; (w * h * 4) as usize],

@@ -13,6 +13,20 @@ pub const BOOT_INFO_MAGIC: u32 = 0x4F54_4E54;
 /// Current `BootInfo` version.
 pub const BOOT_INFO_VERSION: u32 = 1;
 
+/// UEFI GOP pixel format (`EFI_GRAPHICS_OUTPUT_PROTOCOL_PIXEL_FORMAT`).
+/// Stored as the raw UEFI enum value so the firmware pixel layout is
+/// preserved across the handoff; the kernel draws `0x00RRGGBB` words
+/// LE which, for `Bgr`, materialize as bytes B,G,R,0 on screen.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb = 0,      // PixelRedGreenBlueReserved8BitPerColor
+    Bgr = 1,      // PixelBlueGreenRedReserved8BitPerColor (kernel word 0x00RRGGBB)
+    Bitmask = 2,  // PixelBitMask
+    BltOnly = 3,  // PixelBltOnly (no usable framebuffer)
+    Unknown = 4,
+}
+
 /// Normalized physical-memory region kind (UEFI types are mapped to these by
 /// the bootloader; the kernel never sees raw UEFI descriptor values).
 /// Values are frozen in `ABI_MAP.md` §3.2.
@@ -98,6 +112,10 @@ pub struct BootInfo {
     /// plan). Added during M1 before the v1 freeze had any consumers;
     /// recorded in `ABI_MAP.md` §3.1.
     pub kernel_image_size: u64,
+    /// GOP pixel format as reported by the firmware (`PixelFormat`).
+    /// `0` if the bootloader could not determine it; consumers assume
+    /// `0x00RRGGBB` little-endian words (BGRX byte order) when unknown.
+    pub framebuffer_pixel_format: u32,
 }
 
 impl BootInfo {
@@ -122,6 +140,7 @@ impl BootInfo {
             command_line_ptr: 0,
             command_line_len: 0,
             kernel_image_size: 0,
+            framebuffer_pixel_format: 0,
         }
     }
 
@@ -513,6 +532,24 @@ pub fn gop_mode_is_desktop(
         && pixels_per_scanline >= width
 }
 
+/// General usability predicate for a GOP mode of any geometry: width > 0
+/// and a scanline pitch that can hold the width. Accepts any UEFI pixel
+/// format (Rgb=0, Bgr=1, BitMask=2, BltOnly=3) because some firmware/GOP
+/// implementations (notably OVMF + virtio-gpu-pci) report BltOnly while
+/// still exposing a valid linear `FrameBufferBase`. The actual format is
+/// carried in `BootInfo.framebuffer_pixel_format` so the kernel can handle
+/// it; `fb_base != 0` is validated separately before use.
+pub fn gop_mode_is_usable(
+    pixel_format: u32,
+    pixels_per_scanline: u32,
+    width: u32,
+) -> bool {
+    // Reject BltOnly-with-invalid-geometry and Unknown-only-as-a-last-resort
+    // is handled by the caller preferring scored modes; here we only gate
+    // on geometry since fb_base validity is checked by the bootloader.
+    pixels_per_scanline >= width && width > 0
+}
+
 /// Extract `(FrameBufferBase, FrameBufferSize)` from raw
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE` bytes (UEFI §12.9: base@24,
 /// size@32). Pure so the offset contract is host-testable; the
@@ -545,7 +582,7 @@ pub fn gop_framebuffer_from_mode_bytes(mode_bytes: &[u8]) -> Option<(u64, u64)> 
 }
 
 // --- Compile-time layout contract (ABI_MAP.md §3.1–3.2) ---
-const _: () = assert!(size_of::<BootInfo>() == 112);
+const _: () = assert!(size_of::<BootInfo>() == 120);
 const _: () = assert!(align_of::<BootInfo>() == 8);
 const _: () = assert!(offset_of!(BootInfo, memory_map_ptr) == 16);
 const _: () = assert!(offset_of!(BootInfo, framebuffer_ptr) == 40);
@@ -553,6 +590,7 @@ const _: () = assert!(offset_of!(BootInfo, framebuffer_width) == 48);
 const _: () = assert!(offset_of!(BootInfo, rsdp_ptr) == 64);
 const _: () = assert!(offset_of!(BootInfo, command_line_ptr) == 88);
 const _: () = assert!(offset_of!(BootInfo, kernel_image_size) == 104);
+const _: () = assert!(offset_of!(BootInfo, framebuffer_pixel_format) == 112);
 const _: () = assert!(size_of::<MemoryRegion>() == 24);
 const _: () = assert!(align_of::<MemoryRegion>() == 8);
 const _: () = assert!(offset_of!(MemoryRegion, kind) == 16);
@@ -576,7 +614,8 @@ mod tests {
         assert_eq!(offset_of!(BootInfo, kernel_load_base), 80);
         assert_eq!(offset_of!(BootInfo, command_line_len), 96);
         assert_eq!(offset_of!(BootInfo, kernel_image_size), 104);
-        assert_eq!(size_of::<BootInfo>(), 112);
+        assert_eq!(offset_of!(BootInfo, framebuffer_pixel_format), 112);
+        assert_eq!(size_of::<BootInfo>(), 120);
     }
 
     #[test]
@@ -627,6 +666,17 @@ mod tests {
         assert!(!gop_mode_is_desktop(1280, 800, 2, 1280)); // bit-mask
         assert!(!gop_mode_is_desktop(1280, 800, 3, 1280)); // Blt-only
         assert!(!gop_mode_is_desktop(1280, 800, 1, 1279)); // short pitch
+    }
+
+    #[test]
+    fn gop_mode_is_usable_predicate() {
+        assert!(gop_mode_is_usable(1, 1920, 1920)); // 1080p Bgr
+        assert!(gop_mode_is_usable(0, 1280, 1280)); // Rgb
+        assert!(gop_mode_is_usable(3, 1920, 1920)); // BltOnly (virtio-gpu/OVMF)
+        assert!(gop_mode_is_usable(2, 1920, 1920)); // BitMask
+        assert!(gop_mode_is_usable(1, 2560, 1920)); // padded pitch ok
+        assert!(!gop_mode_is_usable(1, 1919, 1920)); // short pitch
+        assert!(!gop_mode_is_usable(1, 1920, 0)); // zero width
     }
 
     #[test]
@@ -781,5 +831,14 @@ mod tests {
         assert_eq!(find_rsdp_in_config_table(&table), None);
         table[0..16].copy_from_slice(&ACPI_RSDP_GUID_BYTES);
         assert_eq!(find_rsdp_in_config_table(&table), Some(0x3333));
+    }
+
+    #[test]
+    fn pixel_format_enum_matches_uefi_order() {
+        assert_eq!(PixelFormat::Rgb as u32, 0);
+        assert_eq!(PixelFormat::Bgr as u32, 1);
+        assert_eq!(PixelFormat::Bitmask as u32, 2);
+        assert_eq!(PixelFormat::BltOnly as u32, 3);
+        assert_eq!(PixelFormat::Unknown as u32, 4);
     }
 }

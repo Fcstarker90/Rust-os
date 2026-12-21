@@ -149,10 +149,13 @@ pub struct BootInfo {
     pub command_line_ptr: u64,           // offset 88  -> UTF-16LE, may be 0
     pub command_line_len: u64,           // offset 96  bytes
     pub kernel_image_size: u64,          // offset 104 bytes (ELF span, M1)
+    pub framebuffer_pixel_format: u32,   // offset 112 PixelFormat raw u32:
+                                            // 0=Rgb, 1=Bgr (kernel word 0x00RRGGBB),
+                                            // 2=Bitmask, 3=BltOnly, 4=Unknown
 }
 ```
 
-- `size_of::<BootInfo>() == 112`, `align_of == 8` (compile-time asserted).
+- `size_of::<BootInfo>() == 120`, `align_of == 8` (compile-time asserted).
 - C reference: **none — original contract**, documented here as canonical.
 - Status: **frozen for M1** (v1). `kernel_image_size` was appended during M1
   before v1 had any shipped consumer (104 → 112 only at the tail; all
@@ -165,6 +168,15 @@ pub struct BootInfo {
   screendump, fixed post-v1.0 with QueryMode/SetMode selection of the
   1280×800 direct-format mode; pure helpers `gop_framebuffer_from_
   mode_bytes`/`gop_mode_is_desktop` in `crates/bootinfo`, host-tested).
+- `framebuffer_pixel_format` (offset 112) = `PixelFormat` raw UEFI
+  enum value stored as `u32`:
+  `0`=Rgb (`PixelRedGreenBlueReserved8BitPerColor`), `1`=Bgr
+  (`PixelBlueGreenRedReserved8BitPerColor`; kernel draws `0x00RRGGBB`
+  LE words → bytes B,G,R,0 on screen), `2`=BitMask, `3`=BltOnly,
+  `4`=Unknown. `0` when the bootloader could not determine it. The
+  bootloader enumerates GOP modes preferring 1920×1080 (fallback
+  1280×800 → 1280×720 → largest usable direct 32-bpp mode) and writes
+  the selected mode's format here; `win32k::FramebufferInfo` mirrors it.
 
 ### 3.2 `MemoryRegion` — normalized memory-map entry (`crates/bootinfo`)
 
@@ -404,7 +416,7 @@ Reference: `IMAGE_*` structs in `Win11Src-main/NT/public/sdk/inc/winnt.h`
 
 | Item | Contract |
 |---|---|
-| `FramebufferInfo` | base≠0, bpp=32, pitch ≥ width×4 and %4=0, pitch×height checked (overflow → `STATUS_INVALID_PARAMETER`); pixel word 0x00RRGGBB (BGRX assumed, S14) |
+| `FramebufferInfo` | base≠0, bpp=32, pitch ≥ width×4 and %4=0, pitch×height checked (overflow → `STATUS_INVALID_PARAMETER`); pixel word 0x00RRGGBB (BGRX byte order); `pixel_format` = BootInfo `PixelFormat` raw u32 (0=Rgb, 1=Bgr default, 2=BitMask, 3=BltOnly, 4=Unknown); `stride = pitch_bytes` must never be assumed == width×4 |
 | `Msg` | `#[repr(C)]` 32B: hwnd@0 u32, message@4 u32, wparam@8 u64, lparam@16 u64, time@24 u32 |
 | WM codes | DESTROY=2, PAINT=0xF, QUIT=0x12, KEYDOWN=0x100, CHAR=0x102, USER=0x400 |
 | PS/2 keyboard | Scancode set 2; make/break (0xF0), extended (0xE0); shift L/R + caps folding in decoder; port I/O 0x60/0x64 status-poll bounded (16 B/IRQ) |

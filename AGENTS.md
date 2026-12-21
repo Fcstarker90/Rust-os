@@ -122,6 +122,17 @@ cargo +nightly-x86_64-pc-windows-gnu fmt --all
 cargo +nightly-x86_64-pc-windows-gnu clippy -p bootinfo -p ntabi
 ```
 
+### 1080p Display & shell_ui baseline (Phase 0/1 — in progress)
+- **Active resolution:** `1920×1080` (16:9, 100% scale); fallback order `1280×800` → `1280×720` → largest usable direct 32-bpp GOP mode. Never hardcode `800×600`/`1024×768` or assume `stride == width`.
+- **Pixel format:** kernel draws `0x00RRGGBB` little-endian words → bytes B,G,R,0 on screen (UEFI `Bgr` = `1`). `BootInfo.framebuffer_pixel_format` (offset 112, `BootInfo` size now 120) and `win32k::FramebufferInfo.pixel_format` carry the firmware format; stride = `pitch_bytes` (not necessarily width×4).
+- **Framebuffer memory:** single 32-bpp 1080p buffer ≈ **7.9 MiB**; double-buffered ≈ **15.8 MiB**. QEMU RAM bumped to `512M` in `tools/boot_test.py`.
+- **`alloc`:** NOT yet wired into the kernel (no `build-std=core,alloc`, no `#[global_allocator]`). Kernel uses static BSS arenas (`HEAP_ARENA` 256 KiB) + `mm::Pool` + `FrameAllocator`. Plan: `-Z build-std=core,alloc` + a `#[global_allocator]` backed by `FrameAllocator` via `DIRECT_MAP_BASE`, sized explicitly when a renderer needs `alloc`.
+- **vello_cpu gate (FAILED → pivot):** vello_cpu 0.5.0 (Apache-2.0 OR MIT) fails to compile on the soft-float, no-SSE `x86_64-nt-os` target: `rustc-LLVM ERROR: Do not know how to split the result of this operator!` (exit 101) on its SIMD (`fearless_simd`) code. **Not adopted.** `shell_ui` will be built on the existing pure-integer `win32k::rf_*` renderer (`rf_gfx` Q8 SDF glass/SDF borders/bilinear blur + `ntfont` AA text) with dirty-rect `DamageSet`/`copy_damage_to_framebuffer` compositing at 1080p; Mica/Acrylic approximated via layered alpha-tinted surfaces + pre-tinted wallpaper.
+- **QEMU/OVMF 1080p boot (configured, not yet run — QEMU absent on this host):**
+  `py -3 tools\make_esp.py target\esp.img target\x86_64-unknown-uefi\debug\uefi-bootloader.efi target\x86_64-nt-os\debug\ntoskrnl`
+  `py -3 tools\boot_test.py --seconds 90` (headless, `-display none`, `-m 512M`, `-device virtio-gpu-pci,edid=on,xres=1920,yres=1080`, monitor TCP `127.0.0.1:4445` for `screendump`; `--gui` → `-display sdl`).
+  QEMU 11.1.0 + bundled OVMF (`share\edk2-x86_64-code.fd` → `target/OVMF_CODE.fd`, single read-only pflash); `$QEMU_BIN` or PATH.
+
 Notes:
 
 - No default target in `.cargo/config.toml` — host crates must keep building

@@ -2,13 +2,16 @@
 """Drive a QEMU boot over a TCP serial socket for interactive triage.
 
 Usage:
-  py -3 tools/boot_test.py [--seconds N] [--gdb] [shell commands...]
+  py -3 tools/boot_test.py [--seconds N] [--gdb] [--gui] [shell commands...]
 
-QEMU launches headless (OVMF pflash + ESP ide drive), serial is a
-TCP server on 127.0.0.1:4444. The script connects, skips the shell
-countdown, sends each command, collects serial output + debugcon
-(port 0xE9) to target/boot-serial.log / target/boot-debug.log, then
-kills QEMU. Exit code is QEMU's (killed = 0 for harness purposes).
+QEMU launches headless (OVMF pflash + ESP ide drive) at 1920x1080 via
+virtio-gpu-pci (-m 512M), serial is a TCP server on 127.0.0.1:4444, and a
+QEMU monitor TCP socket on 127.0.0.1:4445 supports headless `screendump`
+capture (`nc 127.0.0.1 4445` -> `screendump target/boot-screen.ppm`).
+Pass --gui for an interactive SDL window (-display sdl). The script
+connects, skips the shell countdown, sends each command, collects serial
+output + debugcon (port 0xE9) to target/boot-serial.log / target/boot-debug.log,
+then kills QEMU. Exit code is QEMU's (killed = 0 for harness purposes).
 """
 import os
 import re
@@ -25,6 +28,10 @@ QEMU = os.environ.get("QEMU_BIN") or shutil.which("qemu-system-x86_64") or "qemu
 SERIAL_PORT = 4444
 GDB_PORT = 1235
 NET_PORT = 12345
+# QEMU monitor TCP socket (headless, -display none) used for automated
+# `screendump` captures (writes a PPM of the live video RAM). Connect with
+# `nc 127.0.0.1 4445` and run `screendump target/boot-screen.ppm`, then `quit`.
+MONITOR_PORT = 4445
 
 # --- Socket-netdev peer (DHCP + ARP responder) ---------------------
 # This QEMU build's `user` (slirp) backend never answers DHCP/ARP
@@ -138,6 +145,7 @@ def strip_ansi(text: str) -> str:
 def main(argv) -> int:
     seconds = 40
     gdb = False
+    gui = False
     commands = []
     it = iter(range(len(argv)))
     for i in it:
@@ -150,6 +158,8 @@ def main(argv) -> int:
         elif a == "--gdb-stop":
             gdb = True
             commands.append("__GDB_STOP__")
+        elif a == "--gui":
+            gui = True
         elif a.startswith("@"):
             with open(a[1:], encoding="utf-8") as f:
                 commands.extend(
@@ -169,10 +179,16 @@ def main(argv) -> int:
         write_image("target/blk-test.img")
         print("created target/blk-test.img (FAT32)", flush=True)
 
+    # 512 MiB: headroom for a 1920x1080 32-bpp double buffer (~15.8 MiB)
+    # plus the kernel heap, frame allocator, and GOP MMIO mapping.
+    display_arg = ["-display", "sdl"] if gui else ["-display", "none"]
     args = [
         QEMU,
         "-machine", "q35",
-        "-m", "256M",
+        "-m", "512M",
+        # Headless monitor socket for automated screendump (connect with
+        # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
+        "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
         "-drive", "if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd",
         "-drive", "format=raw,file=target/esp.img,if=ide,index=0",
         "-drive", "format=raw,file=target/blk-test.img,if=none,id=blk0",
@@ -182,7 +198,7 @@ def main(argv) -> int:
         "-object", "filter-dump,id=f1,netdev=n0,file=target/net.pcap",
         "-serial", f"tcp:127.0.0.1:{SERIAL_PORT},server,nowait",
         "-debugcon", "file:target/boot-debug.log",
-        "-display", "none",
+    ] + display_arg + [
         "-no-reboot",
         "-d", "int,cpu_reset",
         "-D", "target/qemu-debug.log",
