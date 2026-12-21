@@ -34,9 +34,9 @@ All modern GUI code lives in `crates/ntfont` + `win32k/src/rf_*.rs` and is wired
 
 1. **True Windows 11 Typography (`crates/ntfont`)**
    - `crates/ntfont/gen_atlas.py` + `crates/ntfont/src/lib.rs` (13 pre-baked `.bin` AA glyph atlases, 118 KB total, zero runtime allocation):
-     - Segoe UI Regular (`segoeui.ttf`): `12, 13, 14, 16, 20, 24` px
-     - **True Semibold (`seguisb.ttf`)**: `12, 13, 14, 16, 20` px *(previously misused bold `segoeuib.ttf` — fixed!)*
-     - Consolas Mono (`consola.ttf`): `13, 14` px
+     - Inter Regular (vendored OFL `Inter-Variable.ttf`): `12, 13, 14, 16, 20, 24` px
+     - **Inter SemiBold** (same variable font): `12, 13, 14, 16, 20` px
+     - JetBrains Mono (vendored OFL `JetBrainsMono-Variable.ttf`): `13, 16` px
    - Note: `aa_size_fallback_uses_nearest_atlas_without_panic` asserts `FontFace(Regular, 1)` clamps to `12`; keep `12` as the smallest Regular size.
 
 2. **8×-Supersampled Anti-Aliased Icon Atlases (`win32k/gen_icons.py`, `win32k/src/rf_icons.rs`)**
@@ -86,8 +86,8 @@ The user explicitly replaced the previous UI because an earlier AI kept recreati
 
 1. **NEVER paint opaque flat `fill_rect` backgrounds inside windows, sidebars, or popups.** That was the #1 bug that destroyed frosted glass. Always alpha-blend over `fill_glass_surface` using `rf_gfx::*` (`blend_rect`, `fill_rounded_rect_blend`, `fill_glass_pill_lens`).
 2. **NEVER revert to the bright blue bloom wallpaper, harsh `#2F6FDE` blue sidebar pills, or blue/purple tinted window chrome.** Keep neutral obsidian dark glass (`#0C0C0D`..`#141416`) + monochrome Obsidian Silk ribbons + subtle white glass pill lens + Lavender `#B88CFF` / Ferry Orange `#FF6B1A` accents only where RustyFiles uses them.
-3. **NEVER draw 5×7 bitmap text, stroke-font UI labels, or raw 16×16 binary dot-array icons.** Every UI glyph MUST use `ntfont` Segoe UI (`Regular`/`Semibold`) and every UI icon MUST come from the 8×-supersampled `win32k/gen_icons.py` atlases (`rf_icons.rs`).
-4. **NEVER replace `seguisb.ttf` with bold `segoeuib.ttf`.** Semibold MUST stay crisp `seguisb.ttf`.
+3. **NEVER draw 5×7 bitmap text, stroke-font UI labels, or raw 16×16 binary dot-array icons.** Every UI glyph MUST use `ntfont` Inter (`Regular`/`Semibold`) and every UI icon MUST come from the 8×-supersampled `win32k/gen_icons.py` atlases (`rf_icons.rs`).
+4. **NEVER ship Segoe UI/Consolas-derived glyph bitmaps** (proprietary Microsoft fonts - takedown risk). Atlases come only from the vendored OFL Inter/JetBrains Mono variable fonts.
 5. **NEVER use hyphens (`-`) as UI metadata separators** — use `rf_gfx::draw_middot` (`·`).
 6. **NEVER clip radial glows to a tight rectangle** (creates a visible rectangular edge) and **NEVER pass a sibling control's rect as the clip rect to `draw_text_vcenter`** (silently clips labels drawn outside that rect, like `"On"` beside a switch).
 7. **NEVER double-add `mv.x` when computing column X offsets** in tables, and **NEVER draw two highlight boxes at once** in menus/toolbars at rest.
@@ -133,6 +133,6 @@ py -3 tools\boot_test.py --seconds 40
 
 ## 6. Suggested Next Priorities
 1. **Live QEMU Boot Verification**: Once QEMU is installed, build `--release` `ntoskrnl` → repack `target/esp.img` → run `boot_test.py` + interactive SDL boot → verify zero regressions and upgrade the 2026-12-15 GUI entry in `STATE.md` from `BUILT_UNBOOTED` to `VERIFIED`.
-2. **Polish remaining in-kernel app interiors onto `win32k::rf_*`**: Bring Terminal, System Monitor, Notepad, and Calculator interiors up to the exact same obsidian glass + Segoe UI/Consolas + `rf_gfx` standard (zero legacy `ntui`/`5×7` visuals).
+2. **Polish remaining in-kernel app interiors onto `win32k::rf_*`**: Bring Terminal, System Monitor, Notepad, and Calculator interiors up to the exact same obsidian glass + Inter/JetBrains Mono + `rf_gfx` standard (zero legacy `ntui`/`5×7` visuals).
 3. **Advance Windows 11 App / Game Compatibility Roadmap** (from `STATE.md` Backlog): real Win32 PE/DLL loader & API coverage (`kernel32`/`user32`/`gdi32`/NT syscalls), per-process VM/demand paging (`S6`), FAT32 LFN + cluster freeing (`S11b`), VirtIO-GPU hardware-accelerated display path, and full N-process scheduling (`S7`).
 ```

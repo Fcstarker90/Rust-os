@@ -1,4 +1,5 @@
 /target/
+/win32k/target/
 # Reference trees are read-only inputs, never build artifacts of this repo.
 /Win11Src-main/
 /Windows-11-main/

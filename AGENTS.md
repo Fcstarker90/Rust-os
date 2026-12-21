@@ -65,7 +65,7 @@ Ours (Cargo workspace at root):
 | `crates/bootinfo/` | `bootinfo` | Shared bootloader↔kernel `#[repr(C)] BootInfo` contract |
 | `crates/ntabi/` | `ntabi` | `NTSTATUS`, `UNICODE_STRING`, `LARGE_INTEGER`, `KernelResult` |
 | `crates/ntgfx/` | `ntgfx` | Pure `#![no_std]` 2D pixel helpers (alpha blend, rounded/blur/shadow primitives) |
-| `crates/ntfont/` | `ntfont` | Pre-baked Windows 11 Segoe UI (`segoeui.ttf`/`seguisb.ttf`) + Consolas AA glyph atlases (`gen_atlas.py`, 13 `.bin` atlases, zero-alloc `BlendSink`) |
+| `crates/ntfont/` | `ntfont` | Pre-baked Inter (Regular/SemiBold) + JetBrains Mono AA glyph atlases (`gen_atlas.py` from OFL variable fonts vendored in `crates/ntfont/vendor/`, 13 `.bin` atlases, zero-alloc `BlendSink`) — **never** redistribute Segoe UI/Consolas-derived bitmaps (proprietary fonts) |
 | `crates/ntui/` | `ntui` | Pure widget primitives (Button/Toggle/Progress/Tabs/ScrollBar/TextInput) |
 | `kernel/` | `ntoskrnl` | Kernel binary (`#![no_std]`, `#![no_main]`, panic → BugCheck, persistent RustyFiles desktop shell) |
 | `hal/` | `hal` | GDT/IDT/MSRs/APIC/IOAPIC/ACPI/PCIe/UART, IRQL abstraction |
@@ -154,8 +154,9 @@ selection fills, 5×7 bitmap text, or raw binary 16×16 dot-array icons:
   `stroke_rounded_rect_specular`, `fill_glass_pill_lens`, `drop_shadow_blend`)
   over the 3-pass Gaussian-blurred `Obsidian Silk` wallpaper — **never** cover
   glass with opaque `fill_rect` panels.
-- **Typography (`crates/ntfont`)**: Use Segoe UI Regular (`12/13/14/16/20/24`)
-  and true Semibold (`seguisb.ttf`, `12/13/14/16/20`, never bold `segoeuib.ttf`)
+- **Typography (`crates/ntfont`)**: Use Inter Regular (`12/13/14/16/20/24`)
+  and Inter SemiBold (`12/13/14/16/20`) from the vendored OFL variable fonts
+  (Segoe UI/Consolas are proprietary — never ship their glyph bitmaps)
   via `rf_gfx::draw_text_aa_clipped` / `draw_text_vcenter` / `draw_text_ellipsis`
   and `draw_middot` for `·` separators (never ASCII `-`).
 - **Icons (`win32k/gen_icons.py`, `rf_icons.rs`)**: Add new icons to the

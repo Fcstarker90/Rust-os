@@ -3,6 +3,12 @@
 
 Run from repo root:  py -3 crates\\ntfont\\gen_atlas.py
 
+Source fonts are the OFL-licensed variable fonts vendored in
+``crates/ntfont/vendor/`` (Inter for UI text, JetBrains Mono for mono),
+so the generated atlases may be redistributed with this repository.
+(Previously generated from system Segoe UI / Consolas, whose licenses do
+not permit redistribution of derived bitmaps.)
+
 Output per (font, size): crates/ntfont/assets/{reg,semi,mono}{size}.bin
 Format (all little-endian):
   header:  ascent u16le, descent u16le            (font.getmetrics())
@@ -25,10 +31,12 @@ from PIL import ImageFont
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
 
+VENDOR = HERE / "vendor"
+# (prefix, variable-font file, named variation or None, sizes)
 FONTS = [
-    ("reg", r"C:\Windows\Fonts\segoeui.ttf", [12, 13, 14, 16, 20, 24]),
-    ("semi", r"C:\Windows\Fonts\seguisb.ttf", [12, 13, 14, 16, 20]),
-    ("mono", r"C:\Windows\Fonts\consola.ttf", [13, 16]),
+    ("reg", VENDOR / "Inter-Variable.ttf", "Regular", [12, 13, 14, 16, 20, 24]),
+    ("semi", VENDOR / "Inter-Variable.ttf", "SemiBold", [12, 13, 14, 16, 20]),
+    ("mono", VENDOR / "JetBrainsMono-Variable.ttf", None, [13, 16]),
 ]
 
 FIRST, LAST = 32, 126  # inclusive; 95 glyphs
@@ -44,9 +52,11 @@ def main() -> int:
     ASSETS.mkdir(parents=True, exist_ok=True)
     total_bytes = 0
     print(f"Pillow atlas generation -> {ASSETS}")
-    for prefix, path, sizes in FONTS:
+    for prefix, path, variation, sizes in FONTS:
         for size in sizes:
             font = ImageFont.truetype(path, size)
+            if variation is not None:
+                font.set_variation_by_name(variation)
             ascent, descent = font.getmetrics()
             check_range("ascent", ascent, 0, 0xFFFF)
             check_range("descent", descent, 0, 0xFFFF)
@@ -76,7 +86,7 @@ def main() -> int:
                 f"ascent={ascent} descent={descent} line={ascent + descent}  "
                 f"font={Path(path).name} size={size}"
             )
-    print(f"summary: {sum(len(s) for _, _, s in FONTS)} files, {total_bytes} bytes total")
+    print(f"summary: {sum(len(s) for _, _, _, s in FONTS)} files, {total_bytes} bytes total")
     return 0
 
 

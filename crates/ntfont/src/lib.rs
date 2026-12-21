@@ -54,8 +54,9 @@
 //! In addition to the stroke font, real anti-aliased TrueType text is
 //! available from pre-rasterized glyph atlases (`assets/*.bin`, generated
 //! offline by `gen_atlas.py` with PIL/FreeType and embedded via
-//! `include_bytes!`): Segoe UI regular (12/14/16/20/24), semibold (14/16/20)
-//! and Consolas mono (13/16), ASCII 32..=126. At runtime there is no TTF
+//! `include_bytes!`): Inter regular (12/13/14/16/20/24), Inter semibold (12/13/14/16/20)
+//! and JetBrains Mono (13/16), ASCII 32..=126 — OFL-licensed fonts
+//! vendored in `vendor/` so the atlases are freely redistributable. At runtime there is no TTF
 //! parsing and no allocation — glyph alpha masks are blitted through
 //! [`BlendSink`]. [`FontFace`] selects weight + nominal size; a missing size
 //! falls back to the nearest available atlas size (ties go smaller), and
@@ -309,7 +310,8 @@ pub const fn text_height(scale: i32) -> i32 {
 // Anti-aliased TrueType text (pre-rasterized glyph atlas).
 //
 // Atlases under `assets/*.bin` are generated offline by `gen_atlas.py`
-// (PIL/FreeType from Segoe UI / Consola) and embedded with `include_bytes!`.
+// (PIL/FreeType from the OFL Inter / JetBrains Mono variable fonts in
+// `vendor/`) and embedded with `include_bytes!`.
 // Runtime performs zero TTF parsing and zero allocation: glyph records are
 // parsed in place from the embedded bytes. Atlas format (little-endian):
 // header `ascent u16, descent u16`, then 95 records for ASCII 32..=126, each
@@ -348,11 +350,11 @@ pub trait BlendSink {
 /// Font family/weight for [`draw_text_aa`] atlases.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Weight {
-    /// Segoe UI regular (`segoeui.ttf`): sizes 12, 14, 16, 20, 24.
+    /// Inter regular (vendored `Inter-Variable.ttf`): sizes 12, 13, 14, 16, 20, 24.
     Regular,
-    /// Segoe UI semibold/bold (`segoeuib.ttf`): sizes 14, 16, 20.
+    /// Inter semibold (vendored `Inter-Variable.ttf` SemiBold): sizes 12, 13, 14, 16, 20.
     Semibold,
-    /// Consolas (`consola.ttf`): sizes 13, 16. Uniform advance per char.
+    /// JetBrains Mono (vendored `JetBrainsMono-Variable.ttf`): sizes 13, 16. Uniform advance per char.
     Mono,
 }
 
