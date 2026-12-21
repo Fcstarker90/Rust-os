@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned nightly toolchain
+        run: >
+          rustup toolchain install nightly
+          --component rust-src,rustfmt
+          --target x86_64-unknown-uefi
+          --profile minimal
+
+      - name: Host tests (pure crates)
+        run: cargo +nightly test
+
+      - name: Kernel (custom bare-metal target, release)
+        run: >
+          cargo +nightly build -Z build-std=core
+          -Z build-std-features=compiler-builtins-mem
+          -Zjson-target-spec
+          --target targets/x86_64-nt-os.json -p ntoskrnl --release
+
+      - name: UEFI bootloader
+        run: cargo +nightly build --target x86_64-unknown-uefi -p uefi-bootloader
