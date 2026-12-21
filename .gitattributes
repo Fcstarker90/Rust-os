@@ -1,0 +1,10 @@
+# Normalize text files to LF on commit/checkout across platforms.
+* text=auto
+
+# Binary assets and disk/firmware images.
+*.bin binary
+*.efi binary
+*.fd binary
+*.img binary
+*.png binary
+*.ico binary
