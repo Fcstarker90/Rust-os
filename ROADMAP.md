@@ -1,9 +1,11 @@
 # ROADMAP.md — Master Milestone Progress Map
 
-Live status table for the autonomous execution loop (see `AGENTS.md` →
-"Autonomous Execution"). Statuses: `NOT_STARTED` | `IN_PROGRESS` |
+Long-term direction lives in the **Official Phase Plan** below (Phases 1–4);
+the M0–M15 milestone table is the completed v1.0 history beneath it. Statuses:
+`NOT_STARTED` | `IN_PROGRESS` |
 `BUILT_UNBOOTED` (compiles + host tests pass, QEMU boot not yet run) |
-`VERIFIED` (boot-tested under QEMU/OVMF or equivalent hardware evidence).
+`VERIFIED` (boot-tested under QEMU/OVMF or equivalent hardware evidence) |
+`📋 Planned` (not started).
 
 Verification: full workspace builds with documented flags
 (`-Zjson-target-spec`; `compiler-builtins-mem` for the kernel target
@@ -19,15 +21,77 @@ M15 (FAT32 write path on VirtIO-Blk) closed the v1.0 roadmap; **560 host tests
 green**, `esp.img` + 800 MiB SPC=8 `blk-test.img` built. No M16: remaining items
 live in the Post-v1.0 Backlog (`STATE.md` → Next Planned Task), picked up on
 direction. Post-v1.0 desktop shell now implements the 1:1 RustyFiles Obsidian
-Glass UI (`win32k::rf_*`, `ntfont` `seguisb.ttf`, 8×-supersampled AA icon
+Glass UI (`win32k::rf_*`, `ntfont` OFL Inter/JetBrains Mono atlases, 8×-supersampled AA icon
 atlases, Q12 Obsidian Silk wallpaper, Explorer List/Grid/Details, Settings +
 Toast, Dock/Tray/Start/Spotlight/Control Center) — `VERIFIED` via live QEMU
 boots (2026-12-15). As of 2026-12-21, GTA III (`gta3.exe`) is **visible and
 playable zero-GDB**: menu → Start New Game → Liberty City loading → intro
 cutscene/gameplay rendered by the `win32k::d3d8_sw` software D3D8 rasterizer
 (SSDT 41) into the GOP framebuffer at `state=9`, zero `FAILED` /
-`regions.alloc fail` (remaining polish: culling/Z-perspective fill-rate,
-texture-eviction artifacts — see `STATE.md`).
+`regions.alloc fail` (backface culling, frame-bound texture-eviction protection, and vertex
+lighting landed 2026-12-21 — see `STATE.md`; perspective-correct Z remains).
+
+## Official Phase Plan (long-term direction)
+
+The project is organized into four official phases, executed top-down. Phase 2
+is deliberately **game-driven**: each GTA title forces the compatibility layer
+(audio, threading, DirectX, virtual memory) forward further than any synthetic
+test suite would. Phase 1 is a standing commitment — the OS stays the lightest
+and fastest possible at every point.
+
+### Phase 1 — Ultra-Light Core OS & Essential Utilities
+
+**Goal:** minimal RAM/CPU overhead and a zero-lag compositor, with the built-in
+daily-driver utilities rounded out.
+
+| Item | Status |
+|---|---|
+| Task Manager (Processes + Performance; End Task; live CPU graph/uptime) | ✅ **Done** (2026-12-21) |
+| Event Viewer (kernel serial-log ring, subsystem filters) | ✅ **Done** (2026-12-21) |
+| Device Manager (live PCIe ECAM inventory, enable/disable) | ✅ **Done** (2026-12-21) |
+| Settings | 📋 Planned (completion/polish pass) |
+| Disk Cleanup / Disk Properties | 📋 Planned |
+| Terminal / Explorer polish | 📋 Planned (ongoing) |
+| Lightness & zero-lag compositor (minimal RAM/CPU footprint) | 🚧 Standing requirement — applied in every phase |
+
+### Phase 2 — Progressive Windows Compatibility (Game-Driven)
+
+| # | Target | Key work | Status |
+|---|---|---|---|
+| 1 | **GTA III** | WoW64 32-bit execution path, synthetic 32/64-bit thunk DLLs (kernel32/user32/mss32/d3d8/ddraw/dinput8/...), `win32k::d3d8_sw` software D3D8 rasterizer (SSDT 41) | ✅ **Done** — playable zero-GDB (2026-12-21, `state=9`; menu → Liberty City → intro cutscene/gameplay) |
+| 2 | **GTA: San Andreas** | Direct3D9, expanded audio/threading/streaming | 📋 Planned — next up |
+| 3 | **GTA IV** | Multi-core scheduling, advanced Win32 sync, Direct3D9Ex / shaders | 📋 Planned |
+| 4 | **GTA V** | x86_64 PE32+ loader path, Direct3D11, full virtual memory & modern NT parity | 📋 Planned |
+| 5 | **Popular Windows desktop apps** | Browsers, editors, productivity tools | 📋 Planned |
+
+GTA III polish log (tracked in `STATE.md`): backface culling, frame-bound
+texture-eviction protection, and vertex lighting (ambient + directional) landed
+2026-12-21, and the bring-up trace logs were retired. Still open:
+perspective-correct Z (fill-rate).
+
+### Phase 3 — One-Click Built-In Emulation & Recompilation Hub
+
+**Goal:** zero-setup cores built directly into the OS — no external downloads,
+no configuration. Games from other platforms launch with **one click** from the
+desktop.
+
+- **NES** core (first)
+- **PS1** core
+- **PS2** core
+- **ANYPS5 / binary recompilation** layers
+
+Status: 📋 Planned (long-term). Scope and core selection to be finalized when
+Phase 2 lands; cores ship in-tree, wired into the shell as first-class apps.
+
+### Phase 4 — Native Android App Support
+
+**Goal:** a lightweight compatibility/execution layer to run **Android apps
+(APKs)** directly inside the Rust-OS desktop, with minimal RAM/CPU usage.
+
+Status: 📋 Planned (long-term). Builds on the virtual-memory and Win32-compat
+work from Phase 2 (mapping/loader machinery, scheduler, input routing).
+
+## Milestone History (M0–M15) — v1.0 Complete
 
 | ID | Milestone | Target Crates | Status | Exit Criteria |
 |---|---|---|---|---|
@@ -44,7 +108,7 @@ texture-eviction artifacts — see `STATE.md`).
 | M10 | Core Win32 Console Subsystem | `subsystems/kernelbase`, `subsystems/kernel32` | VERIFIED | `kernelbase`/`kernel32` over `ntdll` syscalls; dynamically linked Win32 console `.exe` runs |
 | M11 | Input, Display & Win32 GUI Compositor | `win32k/`, `subsystems/user32`, `subsystems/gdi32` | VERIFIED | PS/2 keyboard/mouse + GOP/VirtIO-GPU framebuffer, window manager, message queues, basic GDI 2D + font rendering |
 | M12 | Networking Stack | `net/` | VERIFIED | VirtIO-Net / e1000 NIC driver, TCP/IP (`smoltcp` or native) behind NT AFD/Winsock interfaces (transport + DHCP boot-verified 2026-12-13 over socket-peer harness; this build's slirp never answers — pcap-proven) |
-| M13 | Desktop Shell / Interactive Polish (post-roadmap) | `win32k/`, `crates/ntfont/`, `subsystems/user32`, `drivers/` (PS/2 mouse) | VERIFIED (v1.0 + RustyFiles 1:1 GUI, live QEMU 2026-12-15) | Interactive windowed shell on GOP FB: multi-window compositor (z-order), mouse+keyboard input; M13.1–M13.5 + persistent graphical desktop boot-verified 2026-12-13..15. On 2026-12-15, GUI rebuilt 1:1 to RustyFiles Obsidian Glass (`win32k::rf_*`, 56 mono + 10 file + 10 app (incl. GTA III) 8×-AA icons, true `seguisb.ttf` atlases, Q12 Obsidian Silk wallpaper, Explorer List/Grid/Details, Settings + Toast, Dock/Tray/Start/Spotlight/Control Center) — 541 tests green + 4×1280×800 GopSink PNGs verified PASS + live QEMU boots audited 2026-12-15 (`boot_test` clean, `rf_live_check` PASS, `rf_stability_check` PASS zero slow-compose; PE32 loader + WoW64 compat spike + 32-bit thunk DLL + synthetic USER32 (64-bit + 32-bit thunk, SSDT 18–29 window services, GUI test exe `WIN32-GUI-OK`) + synthetic stub DLLs (mss32/advapi32/ole32/winmm/ddraw/dinput8/d3d8, COM1-logging honest stubs) + GTA III desktop/Start launcher (real FAT32 check + diagnostic dialog) + compositor painter's-exclusion perf pass + GTA III scoreboard **172/172** same day; GTA III staged at Desktop\GTA3 on C: (256 MiB SPC8 priority subset, display-path cwd) + compat launch machinery (DllMain sequence, syscall budget + fault-abort hook) + real compat threads (SSDT 30-38 cooperative; cdvd worker runs) + D3D8/DInput8 COM shims + window-open perf root-cause (`keys_dirty` stuck-flag fix, text clip cull, drag fast-glass) same day; GTA III visible+playable via software D3D8 rasterizer (`d3d8_sw`, SSDT 41) 2026-12-21; Task Manager app (Processes/Performance, End Task, Start/search/taskbar access) added 2026-12-21; Event Viewer (serial log ring, subsystem filters) + Device Manager (live PCIe ECAM inventory, enable/disable) added 2026-12-21 |
+| M13 | Desktop Shell / Interactive Polish (post-roadmap) | `win32k/`, `crates/ntfont/`, `subsystems/user32`, `drivers/` (PS/2 mouse) | VERIFIED (v1.0 + RustyFiles 1:1 GUI, live QEMU 2026-12-15) | Interactive windowed shell on GOP FB: multi-window compositor (z-order), mouse+keyboard input; M13.1–M13.5 + persistent graphical desktop boot-verified 2026-12-13..15. On 2026-12-15, GUI rebuilt 1:1 to RustyFiles Obsidian Glass (`win32k::rf_*`, 56 mono + 10 file + 10 app (incl. GTA III) 8×-AA icons, true OFL Inter atlases (Segoe-derived atlases purged 2026-12-21), Q12 Obsidian Silk wallpaper, Explorer List/Grid/Details, Settings + Toast, Dock/Tray/Start/Spotlight/Control Center) — 541 tests green + 4×1280×800 GopSink PNGs verified PASS + live QEMU boots audited 2026-12-15 (`boot_test` clean, `rf_live_check` PASS, `rf_stability_check` PASS zero slow-compose; PE32 loader + WoW64 compat spike + 32-bit thunk DLL + synthetic USER32 (64-bit + 32-bit thunk, SSDT 18–29 window services, GUI test exe `WIN32-GUI-OK`) + synthetic stub DLLs (mss32/advapi32/ole32/winmm/ddraw/dinput8/d3d8, COM1-logging honest stubs) + GTA III desktop/Start launcher (real FAT32 check + diagnostic dialog) + compositor painter's-exclusion perf pass + GTA III scoreboard **172/172** same day; GTA III staged at Desktop\GTA3 on C: (256 MiB SPC8 priority subset, display-path cwd) + compat launch machinery (DllMain sequence, syscall budget + fault-abort hook) + real compat threads (SSDT 30-38 cooperative; cdvd worker runs) + D3D8/DInput8 COM shims + window-open perf root-cause (`keys_dirty` stuck-flag fix, text clip cull, drag fast-glass) same day; GTA III visible+playable via software D3D8 rasterizer (`d3d8_sw`, SSDT 41) 2026-12-21; Task Manager app (Processes/Performance, End Task, Start/search/taskbar access) added 2026-12-21; Event Viewer (serial log ring, subsystem filters) + Device Manager (live PCIe ECAM inventory, enable/disable) added 2026-12-21 |
 | M14 | Multi-Process Scheduling & Teardown (post-roadmap) | `ke/`, `ps/`, `kernel/`, `nt/` | VERIFIED | Wait queues, ring-3⇄ring-3 rotation (two threads, one CR3), clean teardown (VM regions, handles, logged frames) — boot-verified 2026-12-13 |
 | M15 | FAT32 Write Path on VirtIO-Blk (final milestone) | `fs/`, `drivers/`, `io/` | VERIFIED | Create/write/flush/remount-readback on FAT32-over-blk via BlockIrpDriver transport, bounds/error handling — boot-verified 2026-12-13. **v1.0 Complete** |
 
@@ -64,6 +128,9 @@ Full rules in `AGENTS.md`. Summary of what the 2026-12-12 scan actually found:
 
 ## Session Resume
 
-`"continue"` resumes at the first milestone not `BUILT_UNBOOTED`/`VERIFIED`.
+`"continue"` resumes at the first outstanding item in the Official Phase Plan
+above (Phase 1 remainder → Phase 2.2 GTA: San Andreas, unless redirected), or
+at the first milestone not `BUILT_UNBOOTED`/`VERIFIED` in the M0–M15 history.
 `STATE.md` holds stub ledger + verification evidence; `ABI_MAP.md` holds all
-frozen ABI contracts. Keep all three in sync at every milestone boundary.
+frozen ABI contracts. Keep all tracking files in sync at every milestone
+boundary.
