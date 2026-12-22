@@ -23,7 +23,7 @@ jobs:
 
       - name: Kernel (custom bare-metal target, release)
         run: >
-          cargo +nightly build -Z build-std=core
+          cargo +nightly build -Z build-std=core,alloc
           -Z build-std-features=compiler-builtins-mem
           -Zjson-target-spec
           --target targets/x86_64-nt-os.json -p ntoskrnl --release
