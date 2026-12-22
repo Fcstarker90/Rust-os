@@ -384,3 +384,55 @@ scope: the shell is being rebuilt on **Slint** (see handoff phases), not `rf_gfx
    user-space compositor target + kernel FPU/SSE context-switch audit,
    (b) target-spec change).)
 4. **Phase 5** — full report; PAUSE for user review after the Slint spike.
+
+## Fluent 2 Visual Quality Overhaul — shell_ui + compositor (2026-12-22)
+
+Complete and QEMU-verified (release ESP, `--gui`, 1920×1080). No PIL-drawn
+shapes or custom bitmap-font blobs remain in the shell path.
+
+- **Fonts:** genuine OFL TTFs in `shell_ui/assets/fonts/` (Inter Regular /
+  Medium / SemiBold instanced via fontTools, JetBrains Mono Regular) imported
+  in `ui/main.slint` and embedded by `slint-build` (`EmbedForSoftwareRenderer`).
+  Fluent 2 text tokens: `#F3F3F3` / `#C5C5C5` / `#8E8E8E`; headers 18–20 px
+  SemiBold, body 14 px, desktop labels 12–13 px with 1 px dark drop-shadow.
+- **Icons:** genuine Fluent UI System Icons (MIT) SVGs + hand-authored
+  Fluent-style colored SVGs, rasterized with `resvg 0.49` / `usvg 0.49`
+  (standalone `tools/icon_raster`, excluded from the workspace) — never PIL —
+  at exact 1:1 sizes: 48 desktop / 32 Start / 24 taskbar / 16 chrome.
+  Desktop tiles are explicit 80×88 with icon + label centered.
+- **Mica + shadows:** `WALLPAPER_CACHE` (1920×1080×4 BSS static, sharp) and
+  `MICA_TINTED_SLINT` (320×200, downscale→blur→upscale, 82% `#202020` tint,
+  built once at session start). `composite_dirty` samples the Mica backdrop
+  at absolute screen coordinates for translucent pixels only, dirty-rects
+  only. Windows/Start carry a 4-layer concentric drop-shadow stack.
+  **Memory budget:** wallpaper caches are BSS statics (7.9 MiB + 256 KiB),
+  not heap; Slint's premultiplied-RGBA backbuffer (~7.9 MiB) is the only
+  framebuffer-sized heap allocation, well inside the 48 MiB heap — no heap
+  bump needed.
+- **Fluent 2 tokens/geometry:** Mica `#202020`, cards `#2C2C2C`, accent
+  `#60CDFF`; 48 px full-width taskbar with 40×40 buttons + 6/16 px running
+  pills and a 2-line clock; 600×640 Start (12 px above taskbar, pill search,
+  4×2 grid of 96×84 tiles, 56 px user/power footer); 8 px window radius,
+  40 px tabbed / 32 px standard titlebars, 46×32 caption buttons, close
+  hover `#C42B1C`.
+- **Apps:** Explorer (210 px sidebar, nav/address/command bars, `#1E1E1E`
+  file pane, status bar) backed by a kernel `sync_explorer_to_shell` bridge
+  (real FAT32 listing + DOS date/time); Terminal `#0C0C0C` 14 px mono;
+  Monitor 200 px rail + `#2C2C2C` cards + `N/A` for unimplemented counters;
+  Notepad 32 px menu strip + `UTF-8` status.
+- **Fixes found in verification:** root listing must use `\` (not `C:\`) —
+  `explorer_fs_path` rejects drive-prefixed paths (`OBJECT_NAME_INVALID`);
+  sidebar/details `VerticalLayout`s need `alignment: start`; Explorer
+  Type/Size columns overlapped at 1040 px window width; desktop icons
+  dismiss Start.
+- **Tooling:** `tools/boot_test.py` gains `--fullscreen` (implies `--gui`),
+  QMP socket 4446, `qemu-xhci` + `usb-tablet`; `--gui` defaults to the
+  release ESP. `target/drive.py` (HMP closed-loop mouse driver) drives the
+  guest for scripted screendumps — PS/2-only guest, so absolute QMP events
+  are ignored; press→micro-motion→release keeps press/release in separate
+  PS/2 drain batches.
+- **Verification:** host tests all green; debug + release kernel builds
+  clean; headless boot reaches `SLINT: first frame presented`; GUI
+  screendumps (1920×1080) inspected: idle desktop, Start (Recommended
+  populated), Explorer (populated list, details pane), Terminal.
+  `ABI_MAP.md` unchanged — no new syscalls, `NTSTATUS` codes, or ABI types.

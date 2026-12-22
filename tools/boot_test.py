@@ -21,6 +21,7 @@ connects, skips the shell countdown, sends each command, collects serial
 output + debugcon (port 0xE9) to target/boot-serial.log / target/boot-debug.log,
 then kills QEMU. Exit code is QEMU's (killed = 0 for harness purposes).
 """
+import contextlib
 import os
 import re
 import shutil
@@ -140,10 +141,8 @@ def _net_peer(stop: threading.Event):
     except (OSError, ValueError):
         return
     finally:
-        try:
+        with contextlib.suppress(OSError):
             conn.close()
-        except OSError:
-            pass
 
 
 def strip_ansi(text: str) -> str:
@@ -154,6 +153,7 @@ def main(argv) -> int:
     seconds = 40
     gdb = False
     gui = False
+    fullscreen = False
     debug_kernel = False
     debug_int = False
     whpx = False
@@ -171,6 +171,11 @@ def main(argv) -> int:
             commands.append("__GDB_STOP__")
         elif a == "--gui":
             gui = True
+        elif a == "--fullscreen":
+            # SDL full-screen: 1920x1080 presented 1:1 with no
+            # window-titlebar downscaling blur. Implies --gui.
+            gui = True
+            fullscreen = True
         elif a == "--debug-kernel":
             debug_kernel = True
         elif a == "--debug-int":
@@ -205,6 +210,8 @@ def main(argv) -> int:
     # 512 MiB: headroom for a 1920x1080 32-bpp double buffer (~15.8 MiB)
     # plus the kernel heap, frame allocator, and GOP MMIO mapping.
     display_arg = ["-display", "sdl"] if gui else ["-display", "none"]
+    if fullscreen:
+        display_arg += ["-full-screen"]
     # GUI runs default to the release-kernel ESP (software rendering at
     # opt-level 0 under TCG is unusably slow); --debug-kernel opts back
     # into target/esp.img. Headless runs keep using target/esp.img.
@@ -222,12 +229,18 @@ def main(argv) -> int:
         # Headless monitor socket for automated screendump (connect with
         # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
         "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
+        # QMP socket for absolute pointer injection (HMP mouse_move
+        # is relative-only): input-send-event with abs coordinates.
+        "-qmp", "tcp:127.0.0.1:4446,server,nowait",
         "-drive", "if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd",
         "-drive", f"format=raw,file={esp_img},if=ide,index=0",
         "-drive", "format=raw,file=target/blk-test.img,if=none,id=blk0",
         "-device", "virtio-blk-pci,drive=blk0",
         "-netdev", f"socket,id=n0,listen=:{NET_PORT}",
         "-device", "virtio-net-pci,netdev=n0",
+        # Absolute pointer for QMP input-send-event (scripted clicks).
+        "-device", "qemu-xhci",
+        "-device", "usb-tablet",
         "-object", "filter-dump,id=f1,netdev=n0,file=target/net.pcap",
         "-serial", f"tcp:127.0.0.1:{SERIAL_PORT},server,nowait",
         "-debugcon", "file:target/boot-debug.log",
@@ -269,7 +282,7 @@ def main(argv) -> int:
             data = sock.recv(65536)
             if data:
                 out += data
-        except socket.timeout:
+        except TimeoutError:
             pass
         except OSError:
             sock = None

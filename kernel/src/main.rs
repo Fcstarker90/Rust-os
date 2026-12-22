@@ -9743,6 +9743,31 @@ static mut MICA_CACHE: [u32; MICA_W * MICA_H] = [0; MICA_W * MICA_H];
 /// window client washes copy-stretch this instead of per-pixel
 /// SDF blending every frame (maximize/open latency fix).
 static mut MICA_TINTED: [u32; MICA_W * MICA_H] = [0; MICA_W * MICA_H];
+/// Slint-shell Mica backdrop: `MICA_CACHE` tinted at a fixed 82%
+/// #202020 (18% blurred-wallpaper bleed), built once at session
+/// start. `shell_ui::composite_dirty` samples it at absolute
+/// screen coordinates under translucent surfaces (dirty rects
+/// only -- no per-frame blur).
+static mut MICA_TINTED_SLINT: [u32; MICA_W * MICA_H] = [0; MICA_W * MICA_H];
+
+/// Build `MICA_TINTED_SLINT` from `MICA_CACHE` at 82% #202020.
+fn render_mica_slint() {
+    const ALPHA: u32 = 210; // 82% dark tint / 18% wallpaper bleed
+    let inv = 255 - ALPHA;
+    // SAFETY: both statics are desktop-session-owned (single CPU);
+    // indexes bounded by slice lengths; plain per-channel blend.
+    unsafe {
+        let src = &*core::ptr::addr_of!(MICA_CACHE);
+        let dst = &mut *core::ptr::addr_of_mut!(MICA_TINTED_SLINT);
+        for i in 0..dst.len() {
+            let b = src[i];
+            let r = ((0x20 * ALPHA + ((b >> 16) & 0xFF) * inv + 127) / 255) << 16;
+            let g = ((0x20 * ALPHA + ((b >> 8) & 0xFF) * inv + 127) / 255) << 8;
+            let bl = (0x20 * ALPHA + (b & 0xFF) * inv + 127) / 255;
+            dst[i] = r | g | bl;
+        }
+    }
+}
 
 /// Rebuild `MICA_TINTED` from the blurred cache at the current
 /// Settings glass alpha (min 185 = 73% dark tint).
@@ -14434,6 +14459,87 @@ const USE_SLINT_SHELL: bool = true;
 /// single 1920x1080 (or GOP-mode) window rendered by the software
 /// renderer into a premultiplied-RGBA buffer with dirty-region
 /// partial rendering. Dirty rects composite over the
+/// Format a DOS date/time word pair as `YYYY-MM-DD HH:MM` into
+/// `buf` (needs >= 16 bytes); returns length (0 when unset).
+fn fmt_dos_datetime_into(buf: &mut [u8], date: u16, time: u16) -> usize {
+    if date == 0 {
+        return 0;
+    }
+    let year = 1980 + ((date >> 9) & 0x7F) as u32;
+    let month = ((date >> 5) & 0x0F) as u32;
+    let day = (date & 0x1F) as u32;
+    let hour = ((time >> 11) & 0x1F) as u32;
+    let minute = ((time >> 5) & 0x3F) as u32;
+    let mut p = 0usize;
+    macro_rules! pad2 {
+        ($v:expr) => {{
+            buf[p] = b'0' + (($v / 10) % 10) as u8;
+            buf[p + 1] = b'0' + ($v % 10) as u8;
+            p += 2;
+        }};
+    }
+    // year (4 digits, no padding needed beyond 1980+)
+    buf[p] = b'0' + ((year / 1000) % 10) as u8;
+    buf[p + 1] = b'0' + ((year / 100) % 10) as u8;
+    buf[p + 2] = b'0' + ((year / 10) % 10) as u8;
+    buf[p + 3] = b'0' + (year % 10) as u8;
+    p += 4;
+    buf[p] = b'-';
+    p += 1;
+    pad2!(month);
+    buf[p] = b'-';
+    p += 1;
+    pad2!(day);
+    buf[p] = b' ';
+    p += 1;
+    pad2!(hour);
+    buf[p] = b':';
+    p += 1;
+    pad2!(minute);
+    p
+}
+
+/// Bridge the kernel-side ExplorerState listing into the Slint
+/// shell's `files` model (Explorer rows + Start Recommended) and
+/// the address/status properties. Called after every command that
+/// may have reloaded the listing (and once at session start).
+fn sync_explorer_to_shell(shell: &shell_ui::Shell, explorer: &win32k::explorer::ExplorerState) {
+    let mut files = alloc::vec::Vec::new();
+    for e in explorer.entries() {
+        let name = core::str::from_utf8(e.name()).unwrap_or("?");
+        let mut mod_buf = [0u8; 24];
+        let n = fmt_dos_datetime_into(&mut mod_buf, e.dos_date, e.dos_time);
+        let mut size_buf = [0u8; 24];
+        let sn = if e.is_dir {
+            size_buf[..5].copy_from_slice(b"<DIR>");
+            5
+        } else {
+            fmt_dec_into(&mut size_buf, e.size as u64)
+        };
+        files.push(shell_ui::FileEntry {
+            name: name.into(),
+            modified: core::str::from_utf8(&mod_buf[..n]).unwrap_or("").into(),
+            type_text: win32k::explorer::entry_type_label(e).into(),
+            size_text: core::str::from_utf8(&size_buf[..sn]).unwrap_or("").into(),
+            folder: e.is_dir,
+        });
+    }
+    shell.set_files(files);
+    // Display path: explorer state uses \DIR; the shell shows C:\DIR.
+    let p = explorer.path();
+    let mut disp = [0u8; 64];
+    let mut n = 0usize;
+    if p.first() == Some(&b'\\') {
+        disp[..2].copy_from_slice(b"C:");
+        n = 2;
+    }
+    let take = p.len().min(64 - n);
+    disp[n..n + take].copy_from_slice(&p[..take]);
+    n += take;
+    shell.set_exp_path(core::str::from_utf8(&disp[..n]).unwrap_or("C:\\"));
+    shell.request_redraw();
+}
+
 /// wallpaper-primed backbuffer and flush to GOP; the cursor keeps
 /// the proven save/restore patch path on top. Input comes from the
 /// same PS/2 drains the legacy desktop uses. Runs until the Start
@@ -14472,6 +14578,7 @@ fn init_desktop_slint() -> ! {
     // the desktop backdrop is visible while the first Slint frame
     // renders (it composites premultiplied UI over these pixels).
     render_wallpaper_cache();
+    render_mica_slint();
     draw_wallpaper_rect(
         &mut sink,
         win32k::ClipRect {
@@ -14522,10 +14629,15 @@ fn init_desktop_slint() -> ! {
     });
     shell.set_status_text("Slint software renderer - kernel heap online");
     {
-        let (tb, tn, _db, _dn) = tray_clock_strings();
+        let (tb, tn, db, dn) = tray_clock_strings();
         if tn > 0 {
             if let Ok(t) = core::str::from_utf8(&tb[..tn]) {
                 shell.set_clock_text(t);
+            }
+        }
+        if dn > 0 {
+            if let Ok(d) = core::str::from_utf8(&db[..dn]) {
+                shell.set_clock_date(d);
             }
         }
     }
@@ -14575,6 +14687,10 @@ fn init_desktop_slint() -> ! {
     let mut notepad = win32k::NotepadState::new();
     shell.set_notepad_text(core::str::from_utf8(notepad.text()).unwrap_or(""));
     shell.set_notepad_status("");
+    // Populate the file model at boot (Explorer rows + Start
+    // Recommended) from the FAT32 root listing.
+    load_explorer_listing(&mut explorer, b"\\", false);
+    sync_explorer_to_shell(&shell, &explorer);
 
     let mut prev_pos = (
         MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
@@ -14654,12 +14770,19 @@ fn init_desktop_slint() -> ! {
         // 1-second clock refresh (10 ms ticks).
         if tick.wrapping_sub(last_clock_tick) >= 100 {
             last_clock_tick = tick;
-            let (tb, tn, _db, _dn) = tray_clock_strings();
+            let (tb, tn, db, dn) = tray_clock_strings();
             if tn > 0 {
                 if let Ok(t) = core::str::from_utf8(&tb[..tn]) {
                     shell.set_clock_text(t);
-                    shell.request_redraw();
                 }
+            }
+            if dn > 0 {
+                if let Ok(d) = core::str::from_utf8(&db[..dn]) {
+                    shell.set_clock_date(d);
+                }
+            }
+            if tn > 0 || dn > 0 {
+                shell.request_redraw();
                 // Monitor telemetry refresh (once per second).
                 unsafe {
                     let sched = &*core::ptr::addr_of!(SCHEDULER);
@@ -14757,6 +14880,9 @@ fn init_desktop_slint() -> ! {
                     h: r.3 as i32,
                 };
                 draw_wallpaper_rect(&mut sink, clip, fb_h);
+                // SAFETY: MICA_TINTED_SLINT is desktop-session-owned;
+                // read-only borrow for the dirty-rect composite.
+                let mica = unsafe { &*core::ptr::addr_of!(MICA_TINTED_SLINT) };
                 shell_ui::composite_dirty(
                     shell.buffer(),
                     fb_info.width,
@@ -14765,6 +14891,7 @@ fn init_desktop_slint() -> ! {
                     sink.mem(),
                     pitch,
                     &[*r],
+                    Some((mica, MICA_W as u32, MICA_H as u32)),
                 );
             }
             for r in &out.rects[..out.count] {
@@ -14853,7 +14980,7 @@ fn init_desktop_slint() -> ! {
                     shell.set_active_win(1);
                     shell.set_explorer_open(true);
                     shell.set_explorer_min(false);
-                    load_explorer_listing(&mut explorer, b"C:\\", false);
+                    load_explorer_listing(&mut explorer, b"\\", false);
                     shell.set_exp_path("C:\\");
                     shell.set_exp_status("");
                 }
@@ -14870,7 +14997,9 @@ fn init_desktop_slint() -> ! {
                     shell.set_active_win(1);
                     shell.set_explorer_open(true);
                     shell.set_explorer_min(false);
-                    load_explorer_listing(&mut explorer, arg.as_bytes(), false);
+                    let on_ram = arg == "R:";
+                    load_explorer_listing(&mut explorer, b"\\", on_ram);
+                    explorer_on_ram = on_ram;
                     shell.set_exp_path(arg);
                     shell.set_exp_status("");
                 }
@@ -14990,6 +15119,7 @@ fn init_desktop_slint() -> ! {
                 }
                 _ => {}
             }
+            sync_explorer_to_shell(&shell, &explorer);
         }
 
         prev_pos = cur;

@@ -7,6 +7,7 @@
 // variable font, see gen_assets.py) embedded by slint-build.
 
 import "../assets/fonts/Inter-Regular.ttf";
+import "../assets/fonts/Inter-Medium.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
 import "../assets/fonts/JetBrainsMono-Regular.ttf";
 
@@ -22,29 +23,47 @@ component DesktopIcon inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     callback clicked;
-    width: 96px;
+    // Fixed 80x88 hit target; icon and label explicitly centered so
+    // they can never drift apart (explicit x/y, not layout-driven).
+    width: 80px;
     height: 88px;
-    border-radius: 10px;
+    border-radius: 6px;
     background: touch.pressed ? #ffffff26 : touch.has-hover ? #ffffff14 : #00000000;
     touch := TouchArea {
         clicked => { clicked(); }
     }
-    VerticalLayout {
-        padding-top: 8px;
-        spacing: 4px;
-        alignment: center;
-        Image {
-            source: icon;
-            width: 40px;
-            height: 40px;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: label;
-            color: #f5f5f7;
-            font-size: 12px;
-            horizontal-alignment: center;
-        }
+    Image {
+        source: icon;
+        x: 16px;
+        y: 6px;
+        width: 48px;
+        height: 48px;
+    }
+    // 1px dark drop-shadow copy behind the label for legibility over
+    // bright wallpaper curves, then the crisp primary label.
+    Text {
+        x: 1px;
+        y: 57px;
+        width: 80px;
+        height: 16px;
+        text: label;
+        color: #00000099;
+        font-size: 12px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 0px;
+        y: 56px;
+        width: 80px;
+        height: 16px;
+        text: label;
+        color: #f3f3f3;
+        font-size: 12px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
@@ -53,37 +72,39 @@ component TaskbarButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> running: false;
     callback clicked;
-    width: 44px;
+    // 40x40 Fluent taskbar button; running indicator pill at the
+    // bottom (6px inactive / 16px active, #60CDFF).
+    width: 40px;
     height: 40px;
-    border-radius: 10px;
+    border-radius: 4px;
     background: touch.pressed ? #ffffff33 : touch.has-hover ? #ffffff1f : active ? #ffffff14 : #00000000;
     touch := TouchArea {
         clicked => { clicked(); }
     }
     Image {
         source: icon;
-        x: 10px;
+        x: 8px;
         y: 8px;
         width: 24px;
         height: 24px;
     }
     Rectangle {
         visible: running && !active;
-        x: 20px;
-        y: 37px;
-        width: 4px;
+        x: 17px;
+        y: 44px;
+        width: 6px;
         height: 3px;
         border-radius: 1px;
         background: #8a8a92;
     }
     Rectangle {
         visible: active;
-        x: 18px;
-        y: 37px;
-        width: 8px;
+        x: 12px;
+        y: 44px;
+        width: 16px;
         height: 3px;
         border-radius: 1px;
-        background: #b88cff;
+        background: #60cdff;
     }
 }
 
@@ -95,25 +116,25 @@ component StartTile inherits Rectangle {
     in property <color> text-col: #e8e8ea;
     callback clicked;
     // Fixed tile geometry (explicit positioning, not layout-driven):
-    // the panel packs 4x2 of these at 132x84 with 24px column gaps.
-    width: 132px;
+    // the Start panel packs 4x2 of these at 96x84 with 12px gaps.
+    width: 96px;
     height: 84px;
-    border-radius: 10px;
+    border-radius: 8px;
     background: touch.pressed ? pressed-bg : touch.has-hover ? hover-bg : #00000000;
     touch := TouchArea {
         clicked => { clicked(); }
     }
     Image {
         source: icon;
-        x: 50px;
+        x: 32px;
         y: 10px;
         width: 32px;
         height: 32px;
     }
     Text {
         x: 4px;
-        y: 50px;
-        width: 124px;
+        y: 48px;
+        width: 88px;
         height: 16px;
         text: label;
         color: text-col;
@@ -143,6 +164,9 @@ component AppWindow inherits Rectangle {
     in property <int> z-base: 0;
     in property <length> min-w: 360px;
     in property <length> min-h: 260px;
+    // Titlebar height: 40px tabbed (Explorer/Terminal/Notepad),
+    // 32px standard (Monitor/Settings/About).
+    in property <length> title-h: 40px;
     in-out property <length> win-x;
     in-out property <length> win-y;
     in-out property <length> win-w;
@@ -208,19 +232,54 @@ component AppWindow inherits Rectangle {
     height: win-h;
     visible: open && !minimized;
     z: active ? 500 + z-base : 100 + z-base;
-    border-radius: maximized ? 0px : 12px;
-    background: bg;
-    border-width: 1px;
-    border-color: border-col;
-    clip: true;
+    border-radius: maximized ? 0px : 8px;
+
+    // 9-slice-style drop shadow: concentric rounded rects with
+    // decaying alpha behind the window body (pure Slint, tracks
+    // position/size for free; suppressed when maximized).
+    if !maximized: Rectangle {
+        x: -16px; y: -16px;
+        width: root.win-w + 32px; height: root.win-h + 32px;
+        border-radius: 20px;
+        background: #0000000d;
+    }
+    if !maximized: Rectangle {
+        x: -12px; y: -12px;
+        width: root.win-w + 24px; height: root.win-h + 24px;
+        border-radius: 18px;
+        background: #00000014;
+    }
+    if !maximized: Rectangle {
+        x: -8px; y: -8px;
+        width: root.win-w + 16px; height: root.win-h + 16px;
+        border-radius: 16px;
+        background: #00000026;
+    }
+    if !maximized: Rectangle {
+        x: -4px; y: -4px;
+        width: root.win-w + 8px; height: root.win-h + 8px;
+        border-radius: 12px;
+        background: #00000040;
+    }
+    // Window body (bg + border + clip; children paint over it).
+    Rectangle {
+        x: 0px; y: 0px;
+        width: root.win-w;
+        height: root.win-h;
+        border-radius: maximized ? 0px : 8px;
+        background: bg;
+        border-width: 1px;
+        border-color: border-col;
+        clip: true;
+    }
 
     // Click-to-focus surface under the content (content controls on
     // top still receive their own events first).
     Rectangle {
         x: 0px;
-        y: 42px;
+        y: root.title-h;
         width: root.win-w;
-        height: root.win-h - 42px;
+        height: root.win-h - root.title-h;
         touch := TouchArea {
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
@@ -235,7 +294,7 @@ component AppWindow inherits Rectangle {
         x: 0px;
         y: 0px;
         width: root.win-w;
-        height: 42px;
+        height: root.title-h;
         background: root.active ? root.title-active-bg : root.title-inactive-bg;
         drag-touch := TouchArea {
             pointer-event(event) => {
@@ -270,55 +329,55 @@ component AppWindow inherits Rectangle {
         }
         Rectangle {
             x: 0px;
-            y: 41px;
+            y: root.title-h - 1px;
             width: root.win-w;
             height: 1px;
             background: root.border-col;
         }
         Image {
             source: root.icon;
-            x: 10px;
-            y: 10px;
-            width: 22px;
-            height: 22px;
+            x: 12px;
+            y: (root.title-h - 16px) / 2;
+            width: 16px;
+            height: 16px;
         }
         Text {
-            x: 40px;
+            x: 36px;
             y: 0px;
-            height: 42px;
-            width: root.win-w - 190px;
+            height: root.title-h;
+            width: root.win-w - 180px;
             text: root.title;
             color: root.active ? root.fg : root.fg-dim;
-            font-size: 13px;
+            font-size: 14px;
             font-weight: 600;
             vertical-alignment: center;
             wrap: no-wrap;
             overflow: elide;
         }
-        // Minimize button.
+        // Minimize button (46x32, vertically centered).
         Rectangle {
             x: root.win-w - 138px;
-            y: 0px;
+            y: (root.title-h - 32px) / 2;
             width: 46px;
-            height: 42px;
+            height: 32px;
             background: min-touch.pressed ? #ffffff2e : min-touch.has-hover ? #ffffff14 : #00000000;
             min-touch := TouchArea {
                 clicked => { root.minimized = true; }
             }
             Rectangle {
                 x: 17px;
-                y: 20px;
+                y: 15px;
                 width: 12px;
                 height: 2px;
                 background: root.fg-dim;
             }
         }
-        // Maximize / restore button.
+        // Maximize / restore button (46x32, vertically centered).
         Rectangle {
             x: root.win-w - 92px;
-            y: 0px;
+            y: (root.title-h - 32px) / 2;
             width: 46px;
-            height: 42px;
+            height: 32px;
             background: max-touch.pressed ? #ffffff2e : max-touch.has-hover ? #ffffff14 : #00000000;
             max-touch := TouchArea {
                 clicked => { root.toggle-maximize(); }
@@ -326,7 +385,7 @@ component AppWindow inherits Rectangle {
             Rectangle {
                 visible: !root.maximized;
                 x: 17px;
-                y: 15px;
+                y: 10px;
                 width: 11px;
                 height: 11px;
                 border-width: 1.5px;
@@ -336,7 +395,7 @@ component AppWindow inherits Rectangle {
             Rectangle {
                 visible: root.maximized;
                 x: 19px;
-                y: 13px;
+                y: 9px;
                 width: 10px;
                 height: 10px;
                 border-width: 1.5px;
@@ -346,7 +405,7 @@ component AppWindow inherits Rectangle {
             Rectangle {
                 visible: root.maximized;
                 x: 16px;
-                y: 16px;
+                y: 12px;
                 width: 10px;
                 height: 10px;
                 border-width: 1.5px;
@@ -354,12 +413,12 @@ component AppWindow inherits Rectangle {
                 background: root.title-active-bg;
             }
         }
-        // Close button (red hover).
+        // Close button (red hover, 46x32).
         Rectangle {
             x: root.win-w - 46px;
-            y: 0px;
+            y: (root.title-h - 32px) / 2;
             width: 46px;
-            height: 42px;
+            height: 32px;
             background: close-touch.pressed ? #b00020 : close-touch.has-hover ? #e81123 : #00000000;
             close-touch := TouchArea {
                 clicked => {
@@ -371,7 +430,7 @@ component AppWindow inherits Rectangle {
                 x: 0px;
                 y: 0px;
                 width: 46px;
-                height: 42px;
+                height: 32px;
                 text: "×";
                 color: close-touch.has-hover ? #ffffff : root.fg-dim;
                 font-size: 18px;
@@ -387,9 +446,9 @@ component AppWindow inherits Rectangle {
     Rectangle {
         visible: !root.maximized;
         x: root.win-w - 14px;
-        y: 42px;
+        y: root.title-h;
         width: 14px;
-        height: root.win-h - 58px;
+        height: root.win-h - root.title-h - 16px;
         grip-r := TouchArea {
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
@@ -444,6 +503,7 @@ component AppWindow inherits Rectangle {
 
 export component MainWindow inherits Window {
     in property <string> clock-text: "00:00";
+    in property <string> clock-date: "";
     in property <string> status-text: "Slint shell";
     in-out property <bool> start-open: false;
     in-out property <bool> qs-open: false;
@@ -498,18 +558,29 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-min: false;
 
     // Theme (dark default; light via quick-settings flyout / Settings).
+    // Fluent 2 Dark tokens: primary #F3F3F3, secondary #C5C5C5,
+    // muted #8E8E8E; Mica base #202020 over blurred wallpaper;
+    // canvas #1C1C1C, cards #272727, elevated #2C2C2C (hover
+    // #353535, pressed #252525); accent #60CDFF.
     in-out property <bool> light-theme: false;
-    property <color> c-panel-bg: light-theme ? #f9f9fbee : #101012f2;
-    property <color> c-window-bg: light-theme ? #f3f3f5 : #17171a;
-    property <color> c-title-active: light-theme ? #e9e9ee : #1d1d21;
-    property <color> c-title-inactive: light-theme ? #f3f3f5 : #141416;
-    property <color> c-text: light-theme ? #1b1b1f : #f0f0f2;
-    property <color> c-text-dim: light-theme ? #5a5a62 : #9a9aa2;
-    property <color> c-border: light-theme ? #0000001f : #ffffff1f;
-    property <color> c-taskbar-bg: light-theme ? #f6f6f8d9 : #141416d9;
-    property <color> c-tile-hover: light-theme ? #0000000f : #ffffff1a;
-    property <color> c-tile-pressed: light-theme ? #0000001f : #ffffff2e;
-    property <color> c-input-bg: light-theme ? #ffffff : #1c1c1fee;
+    property <color> c-panel-bg: light-theme ? #f9f9fbee : #202020d9;
+    property <color> c-window-bg: light-theme ? #f3f3f5 : #202020cc;
+    property <color> c-title-active: light-theme ? #e9e9ee : #202020e6;
+    property <color> c-title-inactive: light-theme ? #f3f3f5 : #1c1c1c;
+    property <color> c-text: light-theme ? #1b1b1f : #f3f3f3;
+    property <color> c-text-dim: light-theme ? #3f3f46 : #c5c5c5;
+    property <color> c-text-muted: light-theme ? #71717a : #8e8e8e;
+    property <color> c-border: light-theme ? #0000002e : #00000073;
+    property <color> c-specular: light-theme ? #0000000d : #ffffff14;
+    property <color> c-specular-top: light-theme ? #00000014 : #ffffff1c;
+    property <color> c-taskbar-bg: light-theme ? #f6f6f8d9 : #202020d9;
+    property <color> c-tile-hover: light-theme ? #0000000f : #353535;
+    property <color> c-tile-pressed: light-theme ? #0000001f : #252525;
+    property <color> c-input-bg: light-theme ? #ffffff : #272727;
+    property <color> c-card: light-theme ? #f3f3f3 : #2c2c2c;
+    property <color> c-accent: #60cdff;
+    property <color> c-accent-hover: #7ad6ff;
+    property <color> c-accent-pressed: #4cc2ff;
     property <length> work-w: root.width - 16px;
     property <length> work-h: root.height - 84px;
 
@@ -526,36 +597,40 @@ export component MainWindow inherits Window {
         y: 20px;
         spacing: 12px;
         DesktopIcon {
-            icon: @image-url("../assets/icons/folder.png");
+            icon: @image-url("../assets/icons/folder-48.png");
             label: "Explorer";
             clicked => {
+                root.start-open = false;
                 explorer-win.open = true;
                 explorer-win.minimized = false;
                 root.active-win = 1;
             }
         }
         DesktopIcon {
-            icon: @image-url("../assets/icons/terminal.png");
+            icon: @image-url("../assets/icons/terminal-48.png");
             label: "Terminal";
             clicked => {
+                root.start-open = false;
                 terminal-win.open = true;
                 terminal-win.minimized = false;
                 root.active-win = 2;
             }
         }
         DesktopIcon {
-            icon: @image-url("../assets/icons/monitor.png");
+            icon: @image-url("../assets/icons/monitor-48.png");
             label: "Monitor";
             clicked => {
+                root.start-open = false;
                 monitor-win.open = true;
                 monitor-win.minimized = false;
                 root.active-win = 3;
             }
         }
         DesktopIcon {
-            icon: @image-url("../assets/icons/notepad.png");
+            icon: @image-url("../assets/icons/notepad-48.png");
             label: "Notepad";
             clicked => {
+                root.start-open = false;
                 notepad-win.open = true;
                 notepad-win.minimized = false;
                 root.active-win = 4;
@@ -567,7 +642,7 @@ export component MainWindow inherits Window {
 
     explorer-win := AppWindow {
         title: "File Explorer";
-        icon: @image-url("../assets/icons/folder.png");
+        icon: @image-url("../assets/icons/folder-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -591,14 +666,15 @@ export component MainWindow inherits Window {
         // Sidebar (drives).
         Rectangle {
             x: 0px;
-            y: 42px;
-            width: 176px;
-            height: parent.height - 42px - 28px;
+            y: 40px;
+            width: 210px;
+            height: parent.height - 40px - 28px;
             VerticalLayout {
                 x: 12px;
-                y: 54px;
-                width: 152px;
+                y: 52px;
+                width: 186px;
                 spacing: 6px;
+                alignment: start;
                 Text {
                     text: "Pinned";
                     color: root.c-text-dim;
@@ -610,7 +686,8 @@ export component MainWindow inherits Window {
                     border-radius: 8px;
                     background: side-home.pressed ? root.c-tile-pressed : side-home.has-hover ? root.c-tile-hover : #00000000;
                     side-home := TouchArea { clicked => { app-activated("explorer-drive:C:"); } }
-                    Text { x: 12px; y: 8px; text: "Home"; color: root.c-text; font-size: 13px; }
+                    Image { source: @image-url("../assets/icons/home-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; }
+                    Text { x: 32px; y: 8px; text: "Home"; color: root.c-text; font-size: 13px; }
                 }
                 Text {
                     text: "Drives";
@@ -623,18 +700,20 @@ export component MainWindow inherits Window {
                     border-radius: 8px;
                     background: side-c.pressed ? root.c-tile-pressed : side-c.has-hover ? root.c-tile-hover : #00000000;
                     side-c := TouchArea { clicked => { app-activated("explorer-drive:C:"); } }
-                    Text { x: 12px; y: 8px; text: "Data (C:)"; color: root.c-text; font-size: 13px; }
+                    Image { source: @image-url("../assets/icons/drive-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; }
+                    Text { x: 32px; y: 8px; text: "Data (C:)"; color: root.c-text; font-size: 13px; }
                 }
                 Rectangle {
                     height: 32px;
                     border-radius: 8px;
                     background: side-r.pressed ? root.c-tile-pressed : side-r.has-hover ? root.c-tile-hover : #00000000;
                     side-r := TouchArea { clicked => { app-activated("explorer-drive:R:"); } }
-                    Text { x: 12px; y: 8px; text: "RamDisk (R:)"; color: root.c-text; font-size: 13px; }
+                    Image { source: @image-url("../assets/icons/drive-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; }
+                    Text { x: 32px; y: 8px; text: "RamDisk (R:)"; color: root.c-text; font-size: 13px; }
                 }
             }
             Rectangle {
-                x: 175px;
+                x: 209px;
                 y: 0px;
                 width: 1px;
                 height: parent.height;
@@ -644,38 +723,38 @@ export component MainWindow inherits Window {
 
         // Toolbar: nav buttons, breadcrumb path, search.
         Rectangle {
-            x: 188px;
-            y: 54px;
+            x: 222px;
+            y: 52px;
             width: 32px;
             height: 32px;
             border-radius: 8px;
             background: back-t.pressed ? root.c-tile-pressed : back-t.has-hover ? root.c-tile-hover : #00000000;
             back-t := TouchArea { clicked => { app-activated("explorer-back"); } }
-            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "←"; color: root.c-text; font-size: 16px; }
+            Image { source: @image-url("../assets/icons/back-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; }
         }
         Rectangle {
-            x: 224px;
-            y: 54px;
+            x: 258px;
+            y: 52px;
             width: 32px;
             height: 32px;
             border-radius: 8px;
             background: #00000000;
-            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "→"; color: root.c-text-dim; font-size: 16px; }
+            Image { source: @image-url("../assets/icons/forward-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; opacity: 0.5; }
         }
         Rectangle {
-            x: 260px;
-            y: 54px;
+            x: 294px;
+            y: 52px;
             width: 32px;
             height: 32px;
             border-radius: 8px;
             background: up-t.pressed ? root.c-tile-pressed : up-t.has-hover ? root.c-tile-hover : #00000000;
             up-t := TouchArea { clicked => { app-activated("explorer-up"); } }
-            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "↑"; color: root.c-text; font-size: 16px; }
+            Image { source: @image-url("../assets/icons/up-16.png"); x: 8px; y: 8px; width: 16px; height: 16px; }
         }
         Rectangle {
-            x: 300px;
-            y: 54px;
-            width: parent.width - 300px - 248px - 240px;
+            x: 334px;
+            y: 52px;
+            width: parent.width - 334px - 248px - 240px;
             height: 32px;
             border-radius: 8px;
             background: root.c-input-bg;
@@ -694,7 +773,7 @@ export component MainWindow inherits Window {
         }
         Rectangle {
             x: parent.width - 248px - 228px;
-            y: 54px;
+            y: 52px;
             width: 220px;
             height: 32px;
             border-radius: 8px;
@@ -727,24 +806,24 @@ export component MainWindow inherits Window {
         }
 
         // Column headers (list area between sidebar and details pane).
-        Text { x: 220px; y: 98px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: 512px; y: 98px; text: "Date modified"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: 672px; y: 98px; text: "Type"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: parent.width - 248px - 140px; y: 98px; width: 120px; horizontal-alignment: right; text: "Size"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: 254px; y: 96px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: 546px; y: 96px; text: "Date modified"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: 666px; y: 96px; text: "Type"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: parent.width - 248px - 100px; y: 96px; width: 92px; horizontal-alignment: right; text: "Size"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
         Rectangle {
-            x: 188px;
-            y: 118px;
-            width: parent.width - 188px - 248px;
+            x: 222px;
+            y: 116px;
+            width: parent.width - 222px - 248px;
             height: 1px;
             background: root.c-border;
         }
 
         // File rows.
         Flickable {
-            x: 184px;
-            y: 122px;
-            width: parent.width - 184px - 248px - 6px;
-            height: parent.height - 122px - 30px;
+            x: 218px;
+            y: 120px;
+            width: parent.width - 218px - 248px - 6px;
+            height: parent.height - 120px - 30px;
             content-height: root.files.length * 32px;
             rows := VerticalLayout {
                 width: parent.width;
@@ -752,7 +831,15 @@ export component MainWindow inherits Window {
                 for entry[idx] in root.files: Rectangle {
                     height: 32px;
                     width: parent.width;
-                    background: idx == root.exp-selected ? #b88cff2e : row-touch.has-hover ? root.c-tile-hover : #00000000;
+                    background: idx == root.exp-selected ? #60cdff24 : row-touch.has-hover ? #ffffff0f : #00000000;
+                    Rectangle {
+                        visible: idx == root.exp-selected;
+                        x: 0px;
+                        y: 0px;
+                        width: 3px;
+                        height: 32px;
+                        background: #60cdff;
+                    }
                     row-touch := TouchArea {
                         clicked => { root.exp-selected = idx; }
                         double-clicked => {
@@ -761,7 +848,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     Image {
-                        source: entry.folder ? @image-url("../assets/icons/folder.png") : @image-url("../assets/icons/file.png");
+                        source: entry.folder ? @image-url("../assets/icons/folder-16.png") : @image-url("../assets/icons/file-16.png");
                         x: 8px;
                         y: 6px;
                         width: 20px;
@@ -769,8 +856,8 @@ export component MainWindow inherits Window {
                     }
                     Text { x: 36px; y: 8px; width: 280px; text: entry.name; color: root.c-text; font-size: 13px; wrap: no-wrap; overflow: elide; }
                     Text { x: 328px; y: 9px; width: 150px; text: entry.modified; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
-                    Text { x: 488px; y: 9px; width: 110px; text: entry.type-text; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
-                    Text { x: parent.width - 128px; y: 9px; width: 120px; horizontal-alignment: right; text: entry.size-text; color: root.c-text; font-size: 13px; }
+                    Text { x: 448px; y: 9px; width: 100px; text: entry.type-text; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
+                    Text { x: parent.width - 100px; y: 9px; width: 92px; horizontal-alignment: right; text: entry.size-text; color: root.c-text; font-size: 13px; }
                 }
             }
         }
@@ -778,9 +865,9 @@ export component MainWindow inherits Window {
         // Details pane.
         Rectangle {
             x: parent.width - 248px;
-            y: 42px;
+            y: 40px;
             width: 248px;
-            height: parent.height - 42px - 28px;
+            height: parent.height - 40px - 28px;
             Rectangle {
                 x: 0px;
                 y: 0px;
@@ -790,11 +877,12 @@ export component MainWindow inherits Window {
             }
             if root.exp-selected >= 0 && root.exp-selected < root.files.length: VerticalLayout {
                 x: 16px;
-                y: 58px;
+                y: 56px;
                 width: 216px;
                 spacing: 10px;
+                alignment: start;
                 Image {
-                    source: root.files[root.exp-selected].folder ? @image-url("../assets/icons/folder.png") : @image-url("../assets/icons/file.png");
+                    source: root.files[root.exp-selected].folder ? @image-url("../assets/icons/folder-48.png") : @image-url("../assets/icons/file-48.png");
                     width: 48px;
                     height: 48px;
                 }
@@ -839,7 +927,7 @@ export component MainWindow inherits Window {
 
     terminal-win := AppWindow {
         title: "Terminal";
-        icon: @image-url("../assets/icons/terminal.png");
+        icon: @image-url("../assets/icons/terminal-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -862,11 +950,11 @@ export component MainWindow inherits Window {
 
         Rectangle {
             x: 12px;
-            y: 50px;
+            y: 48px;
             width: 150px;
             height: 26px;
             border-radius: 8px;
-            background: #b88cff26;
+            background: #60cdff26;
             border-width: 1px;
             border-color: root.c-border;
             Text {
@@ -882,7 +970,7 @@ export component MainWindow inherits Window {
         }
         Rectangle {
             x: 168px;
-            y: 50px;
+            y: 48px;
             width: 26px;
             height: 26px;
             border-radius: 8px;
@@ -900,13 +988,20 @@ export component MainWindow inherits Window {
                 font-size: 16px;
             }
         }
+        Rectangle {
+            x: 0px;
+            y: 82px;
+            width: parent.width;
+            height: parent.height - 82px - 40px;
+            background: #0c0c0c;
+        }
         Flickable {
             x: 0px;
-            y: 84px;
+            y: 82px;
             width: parent.width;
-            height: parent.height - 84px - 40px;
+            height: parent.height - 82px - 40px;
             content-height: term-text.height;
-            content-y: max(-(term-text.height - (parent.height - 84px - 40px)), 0px);
+            content-y: max(-(term-text.height - (parent.height - 82px - 40px)), 0px);
             term-text := Text {
                 x: 12px;
                 y: 0px;
@@ -914,7 +1009,7 @@ export component MainWindow inherits Window {
                 text: root.term-output;
                 color: root.c-text;
                 font-family: "JetBrains Mono";
-                font-size: 13px;
+                font-size: 14px;
                 wrap: word-wrap;
             }
         }
@@ -934,7 +1029,7 @@ export component MainWindow inherits Window {
                 x: 12px;
                 y: 10px;
                 text: ">";
-                color: #b88cff;
+                color: #60cdff;
                 font-family: "JetBrains Mono";
                 font-size: 14px;
                 font-weight: 600;
@@ -946,7 +1041,7 @@ export component MainWindow inherits Window {
                 height: 20px;
                 color: root.c-text;
                 font-family: "JetBrains Mono";
-                font-size: 13px;
+                font-size: 14px;
                 single-line: true;
                 text: root.term-input;
                 edited => { root.term-input = self.text; }
@@ -961,7 +1056,7 @@ export component MainWindow inherits Window {
 
     monitor-win := AppWindow {
         title: "System Monitor";
-        icon: @image-url("../assets/icons/monitor.png");
+        icon: @image-url("../assets/icons/monitor-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -973,6 +1068,7 @@ export component MainWindow inherits Window {
         z-base: 3;
         min-w: 560px;
         min-h: 380px;
+        title-h: 32px;
         win-x: 420px;
         win-y: 130px;
         win-w: 760px;
@@ -984,86 +1080,100 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             x: 12px;
-            y: 56px;
-            width: 150px;
+            y: 46px;
+            width: 178px;
             spacing: 6px;
             Rectangle {
                 height: 36px;
                 border-radius: 8px;
-                background: root.mon-tab == 0 ? #b88cff26 : (tab0-t.has-hover ? root.c-tile-hover : #00000000);
+                background: root.mon-tab == 0 ? #60cdff26 : (tab0-t.has-hover ? root.c-tile-hover : #00000000);
                 tab0-t := TouchArea { clicked => { root.mon-tab = 0; } }
                 Text { x: 12px; y: 10px; text: "Processes"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 0 ? 600 : 400; }
             }
             Rectangle {
                 height: 36px;
                 border-radius: 8px;
-                background: root.mon-tab == 1 ? #b88cff26 : (tab1-t.has-hover ? root.c-tile-hover : #00000000);
+                background: root.mon-tab == 1 ? #60cdff26 : (tab1-t.has-hover ? root.c-tile-hover : #00000000);
                 tab1-t := TouchArea { clicked => { root.mon-tab = 1; } }
                 Text { x: 12px; y: 10px; text: "Performance"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 1 ? 600 : 400; }
             }
             Rectangle {
                 height: 36px;
                 border-radius: 8px;
-                background: root.mon-tab == 2 ? #b88cff26 : (tab2-t.has-hover ? root.c-tile-hover : #00000000);
+                background: root.mon-tab == 2 ? #60cdff26 : (tab2-t.has-hover ? root.c-tile-hover : #00000000);
                 tab2-t := TouchArea { clicked => { root.mon-tab = 2; } }
                 Text { x: 12px; y: 10px; text: "Memory"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 2 ? 600 : 400; }
             }
         }
         Rectangle {
-            x: 170px;
-            y: 42px;
+            x: 198px;
+            y: 32px;
             width: 1px;
-            height: parent.height - 42px;
+            height: parent.height - 32px;
             background: root.c-border;
         }
         if root.mon-tab == 0: Text {
-            x: 186px;
-            y: 58px;
-            width: parent.width - 202px;
+            x: 214px;
+            y: 48px;
+            width: parent.width - 230px;
             text: root.mon-processes;
             color: root.c-text;
             font-family: "JetBrains Mono";
             font-size: 12px;
         }
         if root.mon-tab == 1: VerticalLayout {
-            x: 186px;
-            y: 58px;
-            width: parent.width - 202px;
+            x: 214px;
+            y: 48px;
+            width: parent.width - 230px;
             spacing: 18px;
             Text { text: "Performance"; color: root.c-text; font-size: 18px; font-weight: 600; }
-            VerticalLayout {
-                spacing: 6px;
-                Text { text: "Kernel heap — " + root.mon-heap-text; color: root.c-text; font-size: 13px; }
-                Rectangle {
-                    width: 320px;
-                    height: 14px;
-                    border-radius: 7px;
-                    background: root.c-tile-hover;
+            Rectangle {
+                border-radius: 8px;
+                background: root.c-card;
+                border-width: 1px;
+                border-color: root.c-border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Kernel heap — " + root.mon-heap-text; color: root.c-text; font-size: 14px; font-weight: 500; }
                     Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: 320px * root.mon-heap-pct / 100;
+                        width: 320px;
                         height: 14px;
                         border-radius: 7px;
-                        background: #b88cff;
+                        background: #ffffff14;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 320px * root.mon-heap-pct / 100;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: #60cdff;
+                        }
                     }
                 }
             }
-            VerticalLayout {
-                spacing: 6px;
-                Text { text: "Physical frames — " + root.mon-frames-text; color: root.c-text; font-size: 13px; }
-                Rectangle {
-                    width: 320px;
-                    height: 14px;
-                    border-radius: 7px;
-                    background: root.c-tile-hover;
+            Rectangle {
+                border-radius: 8px;
+                background: root.c-card;
+                border-width: 1px;
+                border-color: root.c-border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Physical frames — " + root.mon-frames-text; color: root.c-text; font-size: 14px; font-weight: 500; }
                     Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: 320px * root.mon-frames-pct / 100;
+                        width: 320px;
                         height: 14px;
                         border-radius: 7px;
-                        background: #ff6b1a;
+                        background: #ffffff14;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 320px * root.mon-frames-pct / 100;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: #60cdff;
+                        }
                     }
                 }
             }
@@ -1076,9 +1186,9 @@ export component MainWindow inherits Window {
             Text { text: "Uptime: " + root.mon-uptime; color: root.c-text; font-size: 13px; }
         }
         if root.mon-tab == 2: VerticalLayout {
-            x: 186px;
-            y: 58px;
-            width: parent.width - 202px;
+            x: 214px;
+            y: 48px;
+            width: parent.width - 230px;
             spacing: 14px;
             Text { text: "Memory"; color: root.c-text; font-size: 18px; font-weight: 600; }
             Text { text: root.mon-heap-text; color: root.c-text; font-size: 13px; }
@@ -1094,7 +1204,7 @@ export component MainWindow inherits Window {
 
     notepad-win := AppWindow {
         title: "Notepad";
-        icon: @image-url("../assets/icons/notepad.png");
+        icon: @image-url("../assets/icons/notepad-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -1117,13 +1227,27 @@ export component MainWindow inherits Window {
 
         HorizontalLayout {
             x: 12px;
-            y: 52px;
+            y: 50px;
             spacing: 8px;
+            Text {
+                vertical-alignment: center;
+                text: "File";
+                color: root.c-text;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            Text {
+                vertical-alignment: center;
+                text: "Edit";
+                color: root.c-text;
+                font-size: 13px;
+                font-weight: 500;
+            }
             Rectangle {
                 width: 84px;
                 height: 28px;
                 border-radius: 8px;
-                background: #b88cff;
+                background: save-t.has-hover ? root.c-accent-hover : #60cdff;
                 save-t := TouchArea {
                     clicked => { app-activated("notepad-save:" + root.notepad-text); }
                 }
@@ -1170,11 +1294,11 @@ export component MainWindow inherits Window {
         }
         Rectangle {
             x: 12px;
-            y: 88px;
+            y: 86px;
             width: parent.width - 24px;
-            height: parent.height - 88px - 34px;
+            height: parent.height - 86px - 34px;
             border-radius: 8px;
-            background: root.c-input-bg;
+            background: #1e1e1e;
             border-width: 1px;
             border-color: root.c-border;
             notepad-input := TextInput {
@@ -1209,12 +1333,21 @@ export component MainWindow inherits Window {
                 color: root.c-text-dim;
                 font-size: 12px;
             }
+            Text {
+                x: parent.width - 56px;
+                y: 6px;
+                width: 44px;
+                horizontal-alignment: right;
+                text: "UTF-8";
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
         }
     }
 
     about-win := AppWindow {
         title: "About NTOS";
-        icon: @image-url("../assets/icons/cpu.png");
+        icon: @image-url("../assets/icons/cpu-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -1226,6 +1359,7 @@ export component MainWindow inherits Window {
         z-base: 5;
         min-w: 400px;
         min-h: 280px;
+        title-h: 32px;
         win-x: 500px;
         win-y: 230px;
         win-w: 520px;
@@ -1237,7 +1371,7 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             x: 24px;
-            y: 66px;
+            y: 56px;
             width: parent.width - 48px;
             spacing: 12px;
             Text { text: "NTOS"; color: root.c-text; font-size: 24px; font-weight: 600; }
@@ -1251,7 +1385,7 @@ export component MainWindow inherits Window {
 
     settings-win := AppWindow {
         title: "Settings";
-        icon: @image-url("../assets/icons/settings.png");
+        icon: @image-url("../assets/icons/settings-16.png");
         bg: root.c-window-bg;
         fg: root.c-text;
         fg-dim: root.c-text-dim;
@@ -1263,6 +1397,7 @@ export component MainWindow inherits Window {
         z-base: 6;
         min-w: 440px;
         min-h: 320px;
+        title-h: 32px;
         win-x: 460px;
         win-y: 210px;
         win-w: 560px;
@@ -1274,7 +1409,7 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             x: 24px;
-            y: 66px;
+            y: 56px;
             width: parent.width - 48px;
             spacing: 18px;
             Text { text: "Settings"; color: root.c-text; font-size: 20px; font-weight: 600; }
@@ -1285,7 +1420,7 @@ export component MainWindow inherits Window {
                     width: 120px;
                     height: 34px;
                     border-radius: 8px;
-                    background: #b88cff;
+                    background: #60cdff;
                     theme-t := TouchArea {
                         clicked => { root.light-theme = !root.light-theme; }
                     }
@@ -1307,44 +1442,42 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Floating Start panel. Height is content-tight (356px):
-    // padding 40 + search 36 + pinned ~18 + tiles 178 + footer 32
-    // + separators/spacings -- no empty void under "Pinned".
+    // Floating Start panel: 600x640 Mica, 12px above the taskbar.
     if start-open: Rectangle {
-        x: (root.width - 640px) / 2;
-        y: root.height - 436px;
-        width: 640px;
-        height: 356px;
-        border-radius: 16px;
+        x: (root.width - 600px) / 2;
+        y: root.height - 48px - 12px - 640px;
+        width: 600px;
+        height: 640px;
+        border-radius: 8px;
         background: root.c-panel-bg;
         border-width: 1px;
         border-color: root.c-border;
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 24px;
+            spacing: 16px;
             Rectangle {
                 height: 36px;
-                border-radius: 8px;
+                border-radius: 18px;
                 background: root.c-input-bg;
                 border-width: 1px;
-                border-color: root.c-border;
+                border-color: search-input.has-focus ? root.c-accent : root.c-border;
                 Image {
-                    source: @image-url("../assets/icons/search.png");
-                    x: 10px;
-                    y: 8px;
-                    width: 20px;
-                    height: 20px;
+                    source: @image-url("../assets/icons/search-16.png");
+                    x: 12px;
+                    y: 10px;
+                    width: 16px;
+                    height: 16px;
                 }
                 Text {
                     visible: search-text == "";
-                    x: 38px;
+                    x: 36px;
                     y: 10px;
                     text: "Search apps";
-                    color: root.c-text-dim;
+                    color: root.c-text-muted;
                     font-size: 13px;
                 }
                 search-input := TextInput {
-                    x: 38px;
+                    x: 36px;
                     y: 8px;
                     width: parent.width - 48px;
                     height: 20px;
@@ -1354,6 +1487,14 @@ export component MainWindow inherits Window {
                     text: search-text;
                     edited => { search-text = self.text; }
                 }
+                Rectangle {
+                    visible: search-input.has-focus;
+                    x: 0px;
+                    y: 34px;
+                    width: parent.width;
+                    height: 2px;
+                    background: root.c-accent;
+                }
                 TouchArea {
                     clicked => { search-input.focus(); }
                 }
@@ -1361,17 +1502,17 @@ export component MainWindow inherits Window {
             Text {
                 text: "Pinned";
                 color: root.c-text;
-                font-size: 14px;
+                font-size: 15px;
                 font-weight: 600;
             }
             VerticalLayout {
-                spacing: 10px;
+                spacing: 12px;
                 HorizontalLayout {
                     height: 84px;
-                    spacing: 24px;
+                    spacing: 12px;
                     alignment: center;
                     StartTile {
-                        icon: @image-url("../assets/icons/folder.png");
+                        icon: @image-url("../assets/icons/folder-32.png");
                         label: "Explorer";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1382,7 +1523,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/terminal.png");
+                        icon: @image-url("../assets/icons/terminal-32.png");
                         label: "Terminal";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1393,7 +1534,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/monitor.png");
+                        icon: @image-url("../assets/icons/monitor-32.png");
                         label: "Monitor";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1404,7 +1545,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/notepad.png");
+                        icon: @image-url("../assets/icons/notepad-32.png");
                         label: "Notepad";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1417,10 +1558,10 @@ export component MainWindow inherits Window {
                 }
                 HorizontalLayout {
                     height: 84px;
-                    spacing: 24px;
+                    spacing: 12px;
                     alignment: center;
                     StartTile {
-                        icon: @image-url("../assets/icons/cpu.png");
+                        icon: @image-url("../assets/icons/cpu-32.png");
                         label: "Task Manager";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1431,7 +1572,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/settings.png");
+                        icon: @image-url("../assets/icons/settings-32.png");
                         label: "Settings";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1442,7 +1583,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/file.png");
+                        icon: @image-url("../assets/icons/file-32.png");
                         label: "About";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1453,7 +1594,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     StartTile {
-                        icon: @image-url("../assets/icons/wifi.png");
+                        icon: @image-url("../assets/icons/wifi-32.png");
                         label: "Network";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
@@ -1469,8 +1610,62 @@ export component MainWindow inherits Window {
                 height: 1px;
                 background: root.c-border;
             }
+            Text {
+                text: "Recommended";
+                color: root.c-text;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            VerticalLayout {
+                spacing: 4px;
+                for entry in root.files: Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: rec-touch.has-hover ? root.c-tile-hover : #00000000;
+                    rec-touch := TouchArea {
+                        clicked => { app-activated("explorer"); start-open = false; }
+                    }
+                    Image {
+                        source: entry.folder ? @image-url("../assets/icons/folder-16.png") : @image-url("../assets/icons/file-16.png");
+                        x: 8px;
+                        y: 8px;
+                        width: 16px;
+                        height: 16px;
+                    }
+                    Text {
+                        x: 32px;
+                        y: 8px;
+                        text: entry.name;
+                        color: root.c-text;
+                        font-size: 13px;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: parent.width - 120px;
+                        y: 8px;
+                        width: 108px;
+                        horizontal-alignment: right;
+                        text: entry.size-text;
+                        color: root.c-text-muted;
+                        font-size: 12px;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: root.c-border;
+            }
             HorizontalLayout {
-                height: 32px;
+                height: 56px;
+                Image {
+                    source: @image-url("../assets/icons/user-16.png");
+                    width: 16px;
+                    height: 16px;
+                    vertical-alignment: center;
+                }
                 Text {
                     text: "NTOS User";
                     color: root.c-text;
@@ -1482,44 +1677,50 @@ export component MainWindow inherits Window {
                     background: #00000000;
                 }
                 Rectangle {
-                    width: 32px;
+                    width: 40px;
                     height: 32px;
-                    border-radius: 8px;
+                    border-radius: 6px;
                     background: touch.pressed ? root.c-tile-pressed : touch.has-hover ? root.c-tile-hover : #00000000;
                     touch := TouchArea {
                         clicked => { app-activated("shutdown"); start-open = false; }
                     }
                     Image {
-                        source: @image-url("../assets/icons/power.png");
-                        x: 6px;
-                        y: 6px;
-                        width: 20px;
-                        height: 20px;
+                        source: @image-url("../assets/icons/power-16.png");
+                        x: 12px;
+                        y: 8px;
+                        width: 16px;
+                        height: 16px;
                     }
                 }
             }
         }
     }
 
-    // Centered floating taskbar (running/active indicators drive the WM).
+    // Full-width 48px Mica taskbar (running/active indicators drive
+    // the WM): centered 40x40 icon buttons, right-aligned system
+    // tray with Wi-Fi/volume and a two-line clock.
     Rectangle {
-        x: (root.width - 640px) / 2;
-        y: root.height - 68px;
-        width: 640px;
-        height: 56px;
-        border-radius: 16px;
+        x: 0px;
+        y: root.height - 48px;
+        width: root.width;
+        height: 48px;
         background: root.c-taskbar-bg;
         border-width: 1px;
         border-color: root.c-border;
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: 1px;
+            background: root.c-specular-top;
+        }
         HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            padding-top: 8px;
-            padding-bottom: 8px;
-            spacing: 8px;
-            alignment: center;
+            x: (root.width - 260px) / 2;
+            y: 4px;
+            height: 40px;
+            spacing: 4px;
             TaskbarButton {
-                icon: @image-url("../assets/icons/start.png");
+                icon: @image-url("../assets/icons/start-24.png");
                 active: root.start-open;
                 clicked => {
                     root.start-open = !root.start-open;
@@ -1527,45 +1728,90 @@ export component MainWindow inherits Window {
                 }
             }
             TaskbarButton {
-                icon: @image-url("../assets/icons/folder.png");
+                icon: @image-url("../assets/icons/folder-24.png");
                 running: explorer-win.open;
                 active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
                 clicked => { app-activated("explorer"); }
             }
             TaskbarButton {
-                icon: @image-url("../assets/icons/terminal.png");
+                icon: @image-url("../assets/icons/terminal-24.png");
                 running: terminal-win.open;
                 active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
                 clicked => { app-activated("terminal"); }
             }
             TaskbarButton {
-                icon: @image-url("../assets/icons/monitor.png");
+                icon: @image-url("../assets/icons/monitor-24.png");
                 running: monitor-win.open;
                 active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
                 clicked => { app-activated("monitor"); }
             }
             TaskbarButton {
-                icon: @image-url("../assets/icons/notepad.png");
+                icon: @image-url("../assets/icons/notepad-24.png");
                 running: notepad-win.open;
                 active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
                 clicked => { app-activated("notepad"); }
             }
             TaskbarButton {
-                icon: @image-url("../assets/icons/settings.png");
+                icon: @image-url("../assets/icons/settings-24.png");
                 running: settings-win.open;
                 active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
                 clicked => { app-activated("settings"); }
             }
         }
+        // System tray (click toggles quick settings).
+        Rectangle {
+            x: root.width - 196px;
+            y: 0px;
+            width: 196px;
+            height: 48px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: center;
+                Image {
+                    source: @image-url("../assets/icons/wifi-16.png");
+                    width: 16px;
+                    height: 16px;
+                }
+                Image {
+                    source: @image-url("../assets/icons/volume-16.png");
+                    width: 16px;
+                    height: 16px;
+                }
+                VerticalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: clock-text;
+                        color: root.c-text;
+                        font-size: 13px;
+                        font-weight: 500;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: clock-date;
+                        color: root.c-text-dim;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+            TouchArea {
+                clicked => {
+                    root.qs-open = !root.qs-open;
+                    root.start-open = false;
+                }
+            }
+        }
     }
 
-    // Quick-settings flyout (tray click).
+    // Quick-settings flyout (tray click), anchored above the tray.
     if root.qs-open: Rectangle {
-        x: root.width - 260px;
-        y: root.height - 68px - 168px;
+        x: root.width - 256px;
+        y: root.height - 48px - 8px - 156px;
         width: 244px;
         height: 156px;
-        border-radius: 16px;
+        border-radius: 8px;
         background: root.c-panel-bg;
         border-width: 1px;
         border-color: root.c-border;
@@ -1585,7 +1831,7 @@ export component MainWindow inherits Window {
                     width: 110px;
                     height: 32px;
                     border-radius: 8px;
-                    background: #b88cff;
+                    background: #60cdff;
                     qs-theme-t := TouchArea {
                         clicked => { root.light-theme = !root.light-theme; }
                     }
@@ -1611,40 +1857,6 @@ export component MainWindow inherits Window {
                 text: root.display-text;
                 color: root.c-text-dim;
                 font-size: 12px;
-            }
-        }
-    }
-
-    // Tray island, bottom-right (click toggles quick settings).
-    Rectangle {
-        x: root.width - 196px;
-        y: root.height - 68px;
-        width: 180px;
-        height: 56px;
-        border-radius: 16px;
-        background: root.c-taskbar-bg;
-        border-width: 1px;
-        border-color: root.c-border;
-        HorizontalLayout {
-            padding: 10px;
-            spacing: 10px;
-            alignment: center;
-            Image {
-                source: @image-url("../assets/icons/wifi.png");
-                width: 24px;
-                height: 24px;
-            }
-            Text {
-                text: clock-text;
-                color: root.c-text;
-                font-size: 13px;
-                vertical-alignment: center;
-            }
-        }
-        TouchArea {
-            clicked => {
-                root.qs-open = !root.qs-open;
-                root.start-open = false;
             }
         }
     }

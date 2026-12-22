@@ -2,6 +2,9 @@
 # Reference trees (Win11Src-main/, Windows-11-main/, tiny os/) are NOT members.
 [workspace]
 resolver = "2"
+# tools/icon_raster is a standalone asset-prep tool (resvg), not a
+# workspace member: keep it out of `cargo test` / CI workspace builds.
+exclude = ["tools/icon_raster"]
 members = [
     "crates/bootinfo",
     "crates/ntabi",

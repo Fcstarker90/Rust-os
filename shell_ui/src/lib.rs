@@ -113,6 +113,10 @@ impl Shell {
         self.app.set_clock_text(text.into());
     }
 
+    pub fn set_clock_date(&self, text: &str) {
+        self.app.set_clock_date(text.into());
+    }
+
     pub fn set_status_text(&self, text: &str) {
         self.app.set_status_text(text.into());
     }
@@ -306,6 +310,13 @@ impl Shell {
 /// blends. Returns pixels written. All coordinates clipped;
 /// out-of-range pixels are skipped (never panics).
 ///
+/// `mica` (when `Some`) is a blurred+tinted backdrop sampled at
+/// the pixel's absolute screen coordinates: translucent pixels
+/// blend over the Mica sample instead of over `dst`, so taskbar /
+/// Start / flyout surfaces show the blurred wallpaper glow under
+/// their alpha while opaque pixels still overwrite. Dirty-rect
+/// only -- no per-frame blur ever runs.
+///
 /// Audit (2026-12-22 text-noise bug): `src` channels are ALREADY
 /// premultiplied (`PremultipliedRgbaColor` fields), so the blend is
 /// `out = src + dst*(255-a)/255` with NO second multiply by alpha;
@@ -320,6 +331,7 @@ pub fn composite_dirty(
     dst: &mut [u8],
     pitch_bytes: usize,
     rects: &[PxRect],
+    mica: Option<(&[u32], u32, u32)>,
 ) -> u32 {
     let mut written: u32 = 0;
     let pitch_px = pitch_bytes / 4;
@@ -356,6 +368,21 @@ pub fn composite_dirty(
                     dst[off + 3] = 0;
                 } else {
                     let inv = 255 - a;
+                    if let Some((mica_buf, mw, mh)) = mica {
+                        let mx = (xx as u64 * mw as u64 / src_w as u64) as usize;
+                        let my = (yy as u64 * mh as u64 / src_h as u64) as usize;
+                        if let Some(&mp) = mica_buf.get(my * mw as usize + mx) {
+                            let blend = |s: u8, m: u8| -> u8 {
+                                (s as u32 + m as u32 * inv / 255) as u8
+                            };
+                            dst[off] = blend(px.blue, (mp & 0xFF) as u8);
+                            dst[off + 1] = blend(px.green, ((mp >> 8) & 0xFF) as u8);
+                            dst[off + 2] = blend(px.red, ((mp >> 16) & 0xFF) as u8);
+                            dst[off + 3] = 0;
+                            written += 1;
+                            continue;
+                        }
+                    }
                     let blend = |s: u8, d: u8| -> u8 { (s as u32 + d as u32 * inv / 255) as u8 };
                     dst[off] = blend(px.blue, dst[off]);
                     dst[off + 1] = blend(px.green, dst[off + 1]);
@@ -400,7 +427,7 @@ mod tests {
                 alpha: 128,
             },
         ];
-        let n = composite_dirty(&src, 3, 3, 1, &mut dst, 16, &[(0, 0, 3, 1)]);
+        let n = composite_dirty(&src, 3, 3, 1, &mut dst, 16, &[(0, 0, 3, 1)], None);
         assert_eq!(n, 2, "transparent pixel must not count/write");
         assert_eq!(dst[0..4], [0x30, 0x20, 0x10, 0]);
         assert_eq!(dst[4..8], [0, 0, 255, 0]);
@@ -421,19 +448,45 @@ mod tests {
             blue: 44,
             alpha: 217,
         };
-        composite_dirty(&hover, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)]);
+        composite_dirty(&hover, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None);
         assert_ne!(dst2[4..8], orig[4..8], "hover must paint");
         dst2[4..8].copy_from_slice(&orig[4..8]); // wallpaper restore
         let cleared = [PremultipliedRgbaColor::default(); 4];
-        composite_dirty(&cleared, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)]);
+        composite_dirty(&cleared, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None);
         assert_eq!(dst2, orig, "unhover must restore exact wallpaper");
         // dst holding only the transparent first pixel: nothing written
         let mut tiny = vec![0u8; 4];
         assert_eq!(
-            composite_dirty(&src, 3, 3, 1, &mut tiny, 16, &[(0, 0, 3, 1)]),
+            composite_dirty(&src, 3, 3, 1, &mut tiny, 16, &[(0, 0, 3, 1)], None),
             0
         );
         let _ = dst;
+    }
+
+    #[test]
+    fn composite_dirty_mica_backdrop() {
+        // Translucent pixel must blend over the Mica sample (not over
+        // the dst wallpaper), at the pixel's absolute coordinates.
+        let mut dst = vec![0u8; 4 * 2 * 4];
+        for px_ in dst.chunks_exact_mut(4) {
+            px_.copy_from_slice(&[0x30, 0x20, 0x10, 0]); // sharp wallpaper
+        }
+        // 2x1 mica cache: left 0x00102030 (dim), right 0x00C0C8D0 (bright).
+        let mica: [u32; 2] = [0x0010_2030, 0x00C0_C8D0];
+        let src = [PremultipliedRgbaColor {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 128,
+        }; 4];
+        let n = composite_dirty(&src, 4, 4, 1, &mut dst, 16, &[(0, 0, 4, 1)], Some((&mica, 2, 1)));
+        assert_eq!(n, 4);
+        // x=0,1 sample mica[0] (B=0x30,G=0x20,R=0x10): blend = 0 + m*127/255
+        assert_eq!(dst[0], (0x30u32 * 127 / 255) as u8);
+        assert_eq!(dst[2], (0x10u32 * 127 / 255) as u8);
+        // x=2,3 sample mica[1] (B=0xD0,G=0xC8,R=0xC0)
+        assert_eq!(dst[8], (0xD0u32 * 127 / 255) as u8);
+        assert_eq!(dst[10], (0xC0u32 * 127 / 255) as u8);
     }
 
     #[test]
