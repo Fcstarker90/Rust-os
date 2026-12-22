@@ -449,6 +449,7 @@ export component MainWindow inherits Window {
     in-out property <bool> qs-open: false;
     in-out property <string> search-text: "";
     callback app-activated(string);
+    callback term-exec(string);
 
     // Explorer data (kernel VFS).
     in property <[FileEntry]> files;
@@ -456,16 +457,10 @@ export component MainWindow inherits Window {
     in property <string> exp-status: "";
     in-out property <int> exp-selected: 0;
     in-out property <string> exp-search: "";
-    callback explorer-open(string);
-    callback explorer-back;
-    callback explorer-up;
-    callback explorer-drive(string);
-    callback explorer-search(string);
 
     // Terminal.
     in property <string> term-output: "";
     in-out property <string> term-input: "";
-    callback term-exec(string);
 
     // System Monitor.
     in-out property <int> mon-tab: 1;
@@ -480,17 +475,27 @@ export component MainWindow inherits Window {
     // Notepad.
     in-out property <string> notepad-text: "";
     in property <string> notepad-status: "";
-    callback notepad-save(string);
-    callback notepad-open;
-    callback notepad-changed(string);
 
     // Shell info (kernel-fed).
     in property <string> display-text: "";
     in property <string> net-text: "";
 
     // Window-manager state: 0 none, 1 explorer, 2 terminal, 3 monitor,
-    // 4 notepad, 5 about, 6 settings.
+    // 4 notepad, 5 about, 6 settings. Owned by the kernel via the
+    // app-activated callback; the UI only reflects it.
     in-out property <int> active-win: 0;
+    in-out property <bool> explorer-open: false;
+    in-out property <bool> explorer-min: false;
+    in-out property <bool> terminal-open: false;
+    in-out property <bool> terminal-min: false;
+    in-out property <bool> monitor-open: false;
+    in-out property <bool> monitor-min: false;
+    in-out property <bool> notepad-open: false;
+    in-out property <bool> notepad-min: false;
+    in-out property <bool> about-open: false;
+    in-out property <bool> about-min: false;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> settings-min: false;
 
     // Theme (dark default; light via quick-settings flyout / Settings).
     in-out property <bool> light-theme: false;
@@ -578,6 +583,8 @@ export component MainWindow inherits Window {
         win-y: 90px;
         win-w: 1040px;
         win-h: 640px;
+        open: root.explorer-open;
+        minimized: root.explorer-min;
         active: root.active-win == 1;
         focus-requested => { root.active-win = 1; }
 
@@ -602,7 +609,7 @@ export component MainWindow inherits Window {
                     height: 32px;
                     border-radius: 8px;
                     background: side-home.pressed ? root.c-tile-pressed : side-home.has-hover ? root.c-tile-hover : #00000000;
-                    side-home := TouchArea { clicked => { root.explorer-drive("C:"); } }
+                    side-home := TouchArea { clicked => { app-activated("explorer-drive:C:"); } }
                     Text { x: 12px; y: 8px; text: "Home"; color: root.c-text; font-size: 13px; }
                 }
                 Text {
@@ -615,14 +622,14 @@ export component MainWindow inherits Window {
                     height: 32px;
                     border-radius: 8px;
                     background: side-c.pressed ? root.c-tile-pressed : side-c.has-hover ? root.c-tile-hover : #00000000;
-                    side-c := TouchArea { clicked => { root.explorer-drive("C:"); } }
+                    side-c := TouchArea { clicked => { app-activated("explorer-drive:C:"); } }
                     Text { x: 12px; y: 8px; text: "Data (C:)"; color: root.c-text; font-size: 13px; }
                 }
                 Rectangle {
                     height: 32px;
                     border-radius: 8px;
                     background: side-r.pressed ? root.c-tile-pressed : side-r.has-hover ? root.c-tile-hover : #00000000;
-                    side-r := TouchArea { clicked => { root.explorer-drive("R:"); } }
+                    side-r := TouchArea { clicked => { app-activated("explorer-drive:R:"); } }
                     Text { x: 12px; y: 8px; text: "RamDisk (R:)"; color: root.c-text; font-size: 13px; }
                 }
             }
@@ -643,7 +650,7 @@ export component MainWindow inherits Window {
             height: 32px;
             border-radius: 8px;
             background: back-t.pressed ? root.c-tile-pressed : back-t.has-hover ? root.c-tile-hover : #00000000;
-            back-t := TouchArea { clicked => { root.explorer-back(); } }
+            back-t := TouchArea { clicked => { app-activated("explorer-back"); } }
             Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "←"; color: root.c-text; font-size: 16px; }
         }
         Rectangle {
@@ -662,7 +669,7 @@ export component MainWindow inherits Window {
             height: 32px;
             border-radius: 8px;
             background: up-t.pressed ? root.c-tile-pressed : up-t.has-hover ? root.c-tile-hover : #00000000;
-            up-t := TouchArea { clicked => { root.explorer-up(); } }
+            up-t := TouchArea { clicked => { app-activated("explorer-up"); } }
             Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "↑"; color: root.c-text; font-size: 16px; }
         }
         Rectangle {
@@ -713,7 +720,7 @@ export component MainWindow inherits Window {
                 text: root.exp-search;
                 edited => {
                     root.exp-search = self.text;
-                    root.explorer-search(self.text);
+                    app-activated("explorer-search:" + self.text);
                 }
             }
             TouchArea { clicked => { exp-search-input.focus(); } }
@@ -750,7 +757,7 @@ export component MainWindow inherits Window {
                         clicked => { root.exp-selected = idx; }
                         double-clicked => {
                             root.exp-selected = idx;
-                            root.explorer-open(entry.name);
+                            app-activated("explorer:" + entry.name);
                         }
                     }
                     Image {
@@ -848,6 +855,8 @@ export component MainWindow inherits Window {
         win-y: 170px;
         win-w: 760px;
         win-h: 480px;
+        open: root.terminal-open;
+        minimized: root.terminal-min;
         active: root.active-win == 2;
         focus-requested => { root.active-win = 2; }
 
@@ -968,6 +977,8 @@ export component MainWindow inherits Window {
         win-y: 130px;
         win-w: 760px;
         win-h: 540px;
+        open: root.monitor-open;
+        minimized: root.monitor-min;
         active: root.active-win == 3;
         focus-requested => { root.active-win = 3; }
 
@@ -1099,6 +1110,8 @@ export component MainWindow inherits Window {
         win-y: 160px;
         win-w: 640px;
         win-h: 520px;
+        open: root.notepad-open;
+        minimized: root.notepad-min;
         active: root.active-win == 4;
         focus-requested => { root.active-win = 4; }
 
@@ -1112,7 +1125,7 @@ export component MainWindow inherits Window {
                 border-radius: 8px;
                 background: #b88cff;
                 save-t := TouchArea {
-                    clicked => { root.notepad-save(root.notepad-text); }
+                    clicked => { app-activated("notepad-save:" + root.notepad-text); }
                 }
                 Text {
                     x: 0px;
@@ -1131,7 +1144,7 @@ export component MainWindow inherits Window {
                 border-radius: 8px;
                 background: reload-t.pressed ? root.c-tile-pressed : reload-t.has-hover ? root.c-tile-hover : #00000000;
                 reload-t := TouchArea {
-                    clicked => { root.notepad-open(); }
+                    clicked => { app-activated("notepad-open"); }
                 }
                 Text {
                     x: 0px;
@@ -1174,7 +1187,6 @@ export component MainWindow inherits Window {
                 text: root.notepad-text;
                 edited => {
                     root.notepad-text = self.text;
-                    root.notepad-changed(self.text);
                 }
             }
         }
@@ -1218,6 +1230,8 @@ export component MainWindow inherits Window {
         win-y: 230px;
         win-w: 520px;
         win-h: 350px;
+        open: root.about-open;
+        minimized: root.about-min;
         active: root.active-win == 5;
         focus-requested => { root.active-win = 5; }
 
@@ -1253,6 +1267,8 @@ export component MainWindow inherits Window {
         win-y: 210px;
         win-w: 560px;
         win-h: 400px;
+        open: root.settings-open;
+        minimized: root.settings-min;
         active: root.active-win == 6;
         focus-requested => { root.active-win = 6; }
 
@@ -1362,9 +1378,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("explorer");
-                            explorer-win.open = true;
-                            explorer-win.minimized = false;
-                            root.active-win = 1;
                             start-open = false;
                         }
                     }
@@ -1376,9 +1389,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("terminal");
-                            terminal-win.open = true;
-                            terminal-win.minimized = false;
-                            root.active-win = 2;
                             start-open = false;
                         }
                     }
@@ -1390,10 +1400,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("monitor");
-                            root.mon-tab = 1;
-                            monitor-win.open = true;
-                            monitor-win.minimized = false;
-                            root.active-win = 3;
                             start-open = false;
                         }
                     }
@@ -1405,9 +1411,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("notepad");
-                            notepad-win.open = true;
-                            notepad-win.minimized = false;
-                            root.active-win = 4;
                             start-open = false;
                         }
                     }
@@ -1424,10 +1427,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("taskmgr");
-                            root.mon-tab = 0;
-                            monitor-win.open = true;
-                            monitor-win.minimized = false;
-                            root.active-win = 3;
                             start-open = false;
                         }
                     }
@@ -1439,9 +1438,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("settings");
-                            settings-win.open = true;
-                            settings-win.minimized = false;
-                            root.active-win = 6;
                             start-open = false;
                         }
                     }
@@ -1453,9 +1449,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("about");
-                            about-win.open = true;
-                            about-win.minimized = false;
-                            root.active-win = 5;
                             start-open = false;
                         }
                     }
@@ -1467,10 +1460,6 @@ export component MainWindow inherits Window {
                         text-col: root.c-text;
                         clicked => {
                             app-activated("network");
-                            root.mon-tab = 1;
-                            monitor-win.open = true;
-                            monitor-win.minimized = false;
-                            root.active-win = 3;
                             start-open = false;
                         }
                     }
@@ -1541,91 +1530,31 @@ export component MainWindow inherits Window {
                 icon: @image-url("../assets/icons/folder.png");
                 running: explorer-win.open;
                 active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
-                clicked => {
-                    app-activated("explorer");
-                    if !explorer-win.open {
-                        explorer-win.open = true;
-                        explorer-win.minimized = false;
-                        root.active-win = 1;
-                    } else if root.active-win == 1 && !explorer-win.minimized {
-                        explorer-win.minimized = true;
-                    } else {
-                        explorer-win.minimized = false;
-                        root.active-win = 1;
-                    }
-                }
+                clicked => { app-activated("explorer"); }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/terminal.png");
                 running: terminal-win.open;
                 active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
-                clicked => {
-                    app-activated("terminal");
-                    if !terminal-win.open {
-                        terminal-win.open = true;
-                        terminal-win.minimized = false;
-                        root.active-win = 2;
-                    } else if root.active-win == 2 && !terminal-win.minimized {
-                        terminal-win.minimized = true;
-                    } else {
-                        terminal-win.minimized = false;
-                        root.active-win = 2;
-                    }
-                }
+                clicked => { app-activated("terminal"); }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/monitor.png");
                 running: monitor-win.open;
                 active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
-                clicked => {
-                    app-activated("monitor");
-                    if !monitor-win.open {
-                        monitor-win.open = true;
-                        monitor-win.minimized = false;
-                        root.active-win = 3;
-                    } else if root.active-win == 3 && !monitor-win.minimized {
-                        monitor-win.minimized = true;
-                    } else {
-                        monitor-win.minimized = false;
-                        root.active-win = 3;
-                    }
-                }
+                clicked => { app-activated("monitor"); }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/notepad.png");
                 running: notepad-win.open;
                 active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
-                clicked => {
-                    app-activated("notepad");
-                    if !notepad-win.open {
-                        notepad-win.open = true;
-                        notepad-win.minimized = false;
-                        root.active-win = 4;
-                    } else if root.active-win == 4 && !notepad-win.minimized {
-                        notepad-win.minimized = true;
-                    } else {
-                        notepad-win.minimized = false;
-                        root.active-win = 4;
-                    }
-                }
+                clicked => { app-activated("notepad"); }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/settings.png");
                 running: settings-win.open;
                 active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
-                clicked => {
-                    app-activated("settings");
-                    if !settings-win.open {
-                        settings-win.open = true;
-                        settings-win.minimized = false;
-                        root.active-win = 6;
-                    } else if root.active-win == 6 && !settings-win.minimized {
-                        settings-win.minimized = true;
-                    } else {
-                        settings-win.minimized = false;
-                        root.active-win = 6;
-                    }
-                }
+                clicked => { app-activated("settings"); }
             }
         }
     }

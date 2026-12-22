@@ -1885,6 +1885,30 @@ fn display_push(
 /// against the kernel cwd. Drive prefix (`C:`) and separators are
 /// stripped; `.` skipped, `..` pops. `None` when the result is empty
 /// (root only), a component is not 8.3-clean, or >16 components.
+/// Parent directory of a display path (static buffer; single-threaded).
+fn parent_path(path: &[u8]) -> &'static [u8] {
+    static mut BUF: [u8; 64] = [0; 64];
+    unsafe {
+        let n = path.len().min(63);
+        BUF[..n].copy_from_slice(&path[..n]);
+        let mut end = n;
+        while end > 0 && BUF[end - 1] == 0x5Cu8 {
+            end -= 1;
+        }
+        if end == 0 {
+            return b"\\";
+        }
+        let mut e = end;
+        while e > 0 && BUF[e - 1] != 0x5Cu8 {
+            e -= 1;
+        }
+        if e == 0 {
+            return b"C:\\";
+        }
+        &BUF[..e]
+    }
+}
+
 fn display_path(path: &[u8], out: &mut [u8; 96]) -> Option<usize> {
     let mut marks = [(0usize, 0usize); 16];
     let (mut nm, mut len) = (0usize, 0usize);
@@ -11506,6 +11530,34 @@ static mut CURSOR_SAVE: [u32; CURSOR_PATCH_W * CURSOR_PATCH_H] = [0; CURSOR_PATC
 static mut CURSOR_SAVE_POS: (i32, i32) = (0, 0);
 static mut CURSOR_SAVE_VALID: bool = false;
 
+// Command delivered from the Slint shell during render (the callback runs
+// with &shell borrowed, so we stash the bytes here and process them on the
+// next loop iteration with &mut shell available).
+static mut PENDING_CMD: Option<[u8; 128]> = None;
+static mut PENDING_CMD_LEN: usize = 0;
+
+// Terminal output captured for the Slint terminal window.
+static mut TERM_OUT: [u8; 4096] = [0; 4096];
+static mut TERM_OUT_LEN: usize = 0;
+
+/// Push one line of text into TERM_OUT (not NUL-terminated, lines separated
+// by '\n'). Never truncates mid-line; silent drop when full.
+unsafe fn term_out_push_line(line: &[u8]) {
+    let mut len = TERM_OUT_LEN;
+    let rem = 4096usize.saturating_sub(len);
+    if rem == 0 {
+        return;
+    }
+    let n = line.len().min(rem.saturating_sub(1));
+    TERM_OUT[len..len + n].copy_from_slice(&line[..n]);
+    len += n;
+    if len < 4096 {
+        TERM_OUT[len] = b'\n';
+        len += 1;
+    }
+    TERM_OUT_LEN = len;
+}
+
 /// Framebuffer-clipped footprint of the cursor sprite at (cx, cy).
 fn cursor_footprint(cx: i32, cy: i32, fb_w: i32, fb_h: i32) -> Option<win32k::ClipRect> {
     let full = win32k::ClipRect::full(fb_w as u32, fb_h as u32);
@@ -14456,6 +14508,13 @@ fn init_desktop_slint() -> ! {
         serial::write_str("SLINT: app-activated '");
         serial::write_str(&name);
         serial::write_str("'\n");
+        let b = name.as_bytes();
+        let n = b.len().min(128);
+        unsafe {
+            PENDING_CMD_LEN = n;
+            PENDING_CMD = Some([0; 128]);
+            PENDING_CMD.as_mut().unwrap()[..n].copy_from_slice(&b[..n]);
+        }
         if &*name == "shutdown" {
             serial::write_str("SLINT: shutdown requested\n");
             halt_forever()
@@ -14471,11 +14530,54 @@ fn init_desktop_slint() -> ! {
         }
     }
     shell.request_redraw();
+
+    // Slint-shell state: Explorer volume state, terminal line buffer,
+    // and Notepad state (each independent of the legacy `init_desktop`
+    // instance above).
+    let mut explorer = win32k::explorer::ExplorerState::new();
+    let mut explorer_on_ram = false;
+    let mut clines = [[0u8; 56]; 16];
+    let mut clens = [0usize; 16];
+    let mut ccount = 0usize;
+    let mut notepad = win32k::NotepadState::new();
+    shell.set_notepad_text(core::str::from_utf8(notepad.text()).unwrap_or(""));
+    shell.set_notepad_status("");
     serial::write_str("SLINT: shell online ");
     serial::write_u64_dec(fb_info.width as u64);
     serial::write_str("x");
     serial::write_u64_dec(fb_info.height as u64);
     serial::write_str("\n");
+
+    // Notepad: load the saved note from FAT32 if present.
+    shell.set_notepad_status("");
+    shell.set_display_text("NTOS · Slint shell · 1920x1080");
+    let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
+    if ip != 0 {
+        let mut sbuf = [0u8; 16];
+        let mut p = 0usize;
+        for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
+            if i > 0 {
+                sbuf[p] = b'.';
+                p += 1;
+            }
+            p += fmt_dec_into(&mut sbuf[p..], ((ip >> shift) & 0xFF) as u64);
+        }
+        sbuf[p..p + 12].copy_from_slice(b" DHCP lease");
+        shell.set_net_text(core::str::from_utf8(&sbuf[..p + 12]).unwrap_or(""));
+    } else {
+        shell.set_net_text("network: no DHCP lease");
+    }
+
+    // Slint-shell state: Explorer volume state, terminal line buffer,
+    // and Notepad state (independent of the legacy `init_desktop` instance).
+    let mut explorer = win32k::explorer::ExplorerState::new();
+    let mut explorer_on_ram = false;
+    let mut clines = [[0u8; 56]; 16];
+    let mut clens = [0usize; 16];
+    let mut ccount = 0usize;
+    let mut notepad = win32k::NotepadState::new();
+    shell.set_notepad_text(core::str::from_utf8(notepad.text()).unwrap_or(""));
+    shell.set_notepad_status("");
 
     let mut prev_pos = (
         MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
@@ -14560,6 +14662,76 @@ fn init_desktop_slint() -> ! {
                 if let Ok(t) = core::str::from_utf8(&tb[..tn]) {
                     shell.set_clock_text(t);
                     shell.request_redraw();
+                }
+                // Monitor telemetry refresh (once per second).
+                unsafe {
+                    let sched = &*core::ptr::addr_of!(SCHEDULER);
+                    let mut raw = [(0u32, 0u8, ke::scheduler::ThreadState::Terminated); 16];
+                    let n = sched.snapshot(&mut raw);
+                    let mut running: u32 = 0;
+                    for &(_, _, st) in &raw[..n] {
+                        if st == ke::scheduler::ThreadState::Running {
+                            running += 1;
+                        }
+                    }
+                    let mut sbuf = [0u8; 48];
+                    let mut pos = fmt_dec_into(&mut sbuf, n as u64);
+                    sbuf[pos..pos + 10].copy_from_slice(b" threads, ");
+                    pos += 10;
+                    let pos2 = fmt_dec_into(&mut sbuf[pos..], running as u64);
+                    sbuf[pos + pos2..pos + pos2 + 8].copy_from_slice(b" running");
+                    shell.set_mon_processes(core::str::from_utf8(&sbuf[..pos + pos2 + 8]).unwrap_or(""));
+                    let st = (&*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+                    let total = st.total_frames;
+                    let used = total.saturating_sub(st.free_frames);
+                    let fpct = if total > 0 {
+                        (used as u64) * 100 / total
+                    } else {
+                        0
+                    };
+                    shell.set_mon_frames_pct(fpct as i32);
+                    let mut sbuf2 = [0u8; 48];
+                    let mut p = fmt_dec_into(&mut sbuf2, used as u64);
+                    sbuf2[p..p + 9].copy_from_slice(b" / frames");
+                    p += 9;
+                    let p2 = fmt_dec_into(&mut sbuf2[p..], total as u64);
+                    sbuf2[p + p2..p + p2 + 6].copy_from_slice(b" total");
+                    shell.set_mon_frames_text(core::str::from_utf8(&sbuf2[..p + p2 + 6]).unwrap_or(""));
+                    let hs = kheap::stats();
+                    let hpct = if hs.used_bytes > 0 {
+                        (hs.used_bytes as u64) * 100 / (kheap::HEAP_SIZE as u64)
+                    } else {
+                        0
+                    };
+                    shell.set_mon_heap_pct(hpct as i32);
+                    let mut sbuf3 = [0u8; 48];
+                    let mut p = fmt_dec_into(&mut sbuf3, hs.used_bytes as u64);
+                    sbuf3[p..p + 3].copy_from_slice(b" / ");
+                    p += 3;
+                    let p2 = fmt_dec_into(&mut sbuf3[p..], kheap::HEAP_SIZE as u64);
+                    sbuf3[p + p2..p + p2 + 6].copy_from_slice(b" bytes");
+                    shell.set_mon_heap_text(core::str::from_utf8(&sbuf3[..p + p2 + 6]).unwrap_or(""));
+                    let sec = tick / 100;
+                    let mut sbuf4 = [0u8; 16];
+                    let p = fmt_dec_into(&mut sbuf4, sec);
+                    sbuf4[p..p + 1].copy_from_slice(b"s");
+                    shell.set_mon_uptime(core::str::from_utf8(&sbuf4[..p + 1]).unwrap_or("0s"));
+                    let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
+                    if ip != 0 {
+                        let mut sbuf5 = [0u8; 16];
+                        let mut p = 0usize;
+                        for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
+                            if i > 0 {
+                                sbuf5[p] = b'.';
+                                p += 1;
+                            }
+                            p += fmt_dec_into(&mut sbuf5[p..], ((ip >> shift) & 0xFF) as u64);
+                        }
+                        sbuf5[p..p + 10].copy_from_slice(b" DHCP lease");
+                        shell.set_net_text(core::str::from_utf8(&sbuf5[..p + 10]).unwrap_or(""));
+                    } else {
+                        shell.set_net_text("network: no DHCP lease");
+                    }
                 }
             }
         }
@@ -14666,6 +14838,164 @@ fn init_desktop_slint() -> ! {
             serial::write_str("\n");
             pending_cycles = 0;
             pending_dirty_px = 0;
+        }
+
+        // Process one command delivered by the Slint shell during the last
+        // render (the callback borrowed &shell, so we deferred the work).
+        if unsafe { PENDING_CMD.is_some() } {
+            let cmd = unsafe {
+                let c = PENDING_CMD.take().unwrap();
+                let len = PENDING_CMD_LEN;
+                alloc::string::String::from(core::str::from_utf8(&c[..len]).unwrap_or(""))
+            };
+            let cmd_str = cmd.as_str();
+            let (cmd, arg) = match cmd_str.find(':') {
+                Some(i) => (&cmd_str[..i], &cmd_str[i + 1..]),
+                None => (cmd_str, ""),
+            };
+            match cmd {
+                "shutdown" => {}
+                "explorer" => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    load_explorer_listing(&mut explorer, b"C:\\", false);
+                    shell.set_exp_path("C:\\");
+                    shell.set_exp_status("");
+                }
+                s if s.starts_with("explorer:") => {
+                    let path = &s[9..];
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    load_explorer_listing(&mut explorer, path.as_bytes(), false);
+                    shell.set_exp_path(path);
+                    shell.set_exp_status("");
+                }
+                "explorer-drive" => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    load_explorer_listing(&mut explorer, arg.as_bytes(), false);
+                    shell.set_exp_path(arg);
+                    shell.set_exp_status("");
+                }
+                "explorer-back" => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    let mut path_buf = [0u8; 64];
+                    let path = explorer.path();
+                    let n = path.len().min(path_buf.len());
+                    path_buf[..n].copy_from_slice(&path[..n]);
+                    load_explorer_listing(&mut explorer, &path_buf[..n], false);
+                }
+                "explorer-up" => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    let p = parent_path(explorer.path());
+                    load_explorer_listing(&mut explorer, p, false);
+                    shell.set_exp_path(core::str::from_utf8(p).unwrap_or("C:\\"));
+                }
+                "explorer-search" => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    let mut path_buf = [0u8; 64];
+                    let path = explorer.path();
+                    let n = path.len().min(path_buf.len());
+                    path_buf[..n].copy_from_slice(&path[..n]);
+                    load_explorer_listing(&mut explorer, &path_buf[..n], false);
+                }
+                s if s.starts_with("explorer-search:") => {
+                    shell.set_active_win(1);
+                    shell.set_explorer_open(true);
+                    shell.set_explorer_min(false);
+                    let mut path_buf = [0u8; 64];
+                    let path = explorer.path();
+                    let n = path.len().min(path_buf.len());
+                    path_buf[..n].copy_from_slice(&path[..n]);
+                    load_explorer_listing(&mut explorer, &path_buf[..n], false);
+                }
+                "terminal" => {
+                    shell.set_active_win(2);
+                    shell.set_terminal_open(true);
+                    shell.set_terminal_min(false);
+                    unsafe {
+                        TERM_OUT_LEN = 0;
+                        for i in 0..ccount {
+                            let l = &clines[i][..clens[i]];
+                            term_out_push_line(l);
+                        }
+                        shell.set_term_output(core::str::from_utf8(
+                            &TERM_OUT[..TERM_OUT_LEN],
+                        )
+                        .unwrap_or(""));
+                    }
+                }
+                "monitor" => {
+                    shell.set_active_win(3);
+                    shell.set_monitor_open(true);
+                    shell.set_monitor_min(false);
+                    shell.set_mon_tab(1);
+                }
+                "taskmgr" => {
+                    shell.set_active_win(3);
+                    shell.set_monitor_open(true);
+                    shell.set_monitor_min(false);
+                    shell.set_mon_tab(0);
+                }
+                "notepad" => {
+                    shell.set_active_win(4);
+                    shell.set_notepad_open(true);
+                    shell.set_notepad_min(false);
+                    shell.set_notepad_text(core::str::from_utf8(notepad.text()).unwrap_or(""));
+                    shell.set_notepad_status("");
+                }
+                "notepad-open" => {
+                    shell.set_notepad_text(core::str::from_utf8(notepad.text()).unwrap_or(""));
+                    shell.set_notepad_status("");
+                }
+                s if s.starts_with("notepad-save:") => {
+                    let text = &s[13..];
+                    let saved: Result<(), ntabi::NtStatus> =
+                        with_explorer_dev(false, |dev| {
+                            fs::fat32::mount(dev, 0).and_then(|vol| {
+                                vol.create_root_file(dev, "NOTEPAD.TXT", text.as_bytes())
+                            })
+                        })
+                        .unwrap_or(Err(ntabi::NtStatus::UNSUCCESSFUL));
+                    if saved.is_ok() {
+                        let mut sbuf = [0u8; 32];
+                        let n = fmt_dec_into(&mut sbuf, text.len() as u64);
+                        sbuf[n..n + 13].copy_from_slice(b" bytes saved");
+                        shell.set_notepad_status(core::str::from_utf8(
+                            &sbuf[..n + 13],
+                        )
+                        .unwrap_or("saved"));
+                    } else {
+                        shell.set_notepad_status("save failed");
+                    }
+                }
+                "settings" => {
+                    shell.set_active_win(6);
+                    shell.set_settings_open(true);
+                    shell.set_settings_min(false);
+                }
+                "about" => {
+                    shell.set_active_win(5);
+                    shell.set_about_open(true);
+                    shell.set_about_min(false);
+                }
+                "network" => {
+                    shell.set_active_win(3);
+                    shell.set_monitor_open(true);
+                    shell.set_monitor_min(false);
+                    shell.set_mon_tab(1);
+                }
+                _ => {}
+            }
         }
 
         prev_pos = cur;

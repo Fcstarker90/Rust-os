@@ -156,6 +156,9 @@ impl Shell {
     pub fn set_mon_net(&self, s: &str) {
         self.app.set_mon_net(s.into());
     }
+    pub fn set_mon_tab(&self, n: i32) {
+        self.app.set_mon_tab(n);
+    }
     pub fn set_mon_heap_pct(&self, pct: i32) {
         self.app.set_mon_heap_pct(pct);
     }
@@ -169,33 +172,52 @@ impl Shell {
         self.app.set_net_text(s.into());
     }
 
-    // -- App-window callbacks (kernel handlers registered once) --
-    pub fn on_explorer_open<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
-        self.app.on_explorer_open(f);
+    // -- Window state owned by the kernel (single source of truth) --
+    pub fn set_active_win(&self, n: i32) {
+        self.app.set_active_win(n);
     }
-    pub fn on_explorer_back<F: Fn() + 'static>(&self, f: F) {
-        self.app.on_explorer_back(f);
+    pub fn set_explorer_open(&self, open: bool) {
+        self.app.set_explorer_open(open);
     }
-    pub fn on_explorer_up<F: Fn() + 'static>(&self, f: F) {
-        self.app.on_explorer_up(f);
+    pub fn set_explorer_min(&self, m: bool) {
+        self.app.set_explorer_min(m);
     }
-    pub fn on_explorer_drive<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
-        self.app.on_explorer_drive(f);
+    pub fn set_terminal_open(&self, open: bool) {
+        self.app.set_terminal_open(open);
     }
-    pub fn on_explorer_search<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
-        self.app.on_explorer_search(f);
+    pub fn set_terminal_min(&self, m: bool) {
+        self.app.set_terminal_min(m);
     }
+    pub fn set_monitor_open(&self, open: bool) {
+        self.app.set_monitor_open(open);
+    }
+    pub fn set_monitor_min(&self, m: bool) {
+        self.app.set_monitor_min(m);
+    }
+    pub fn set_notepad_open(&self, open: bool) {
+        self.app.set_notepad_open(open);
+    }
+    pub fn set_notepad_min(&self, m: bool) {
+        self.app.set_notepad_min(m);
+    }
+    pub fn set_about_open(&self, open: bool) {
+        self.app.set_about_open(open);
+    }
+    pub fn set_about_min(&self, m: bool) {
+        self.app.set_about_min(m);
+    }
+    pub fn set_settings_open(&self, open: bool) {
+        self.app.set_settings_open(open);
+    }
+    pub fn set_settings_min(&self, m: bool) {
+        self.app.set_settings_min(m);
+    }
+    pub fn set_theme_light(&self, light: bool) {
+        self.app.set_light_theme(light);
+    }
+
     pub fn on_term_exec<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
         self.app.on_term_exec(f);
-    }
-    pub fn on_notepad_save<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
-        self.app.on_notepad_save(f);
-    }
-    pub fn on_notepad_open<F: Fn() + 'static>(&self, f: F) {
-        self.app.on_notepad_open(f);
-    }
-    pub fn on_notepad_changed<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
-        self.app.on_notepad_changed(f);
     }
 
     fn dispatch(&self, event: WindowEvent) {
