@@ -18,7 +18,8 @@
         "core"
       ],
       "supported": [
-        "core"
+        "core",
+        "alloc"
       ]
     },
     "std": false,
