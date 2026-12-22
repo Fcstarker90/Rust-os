@@ -12,8 +12,6 @@ path = "src/lib.rs"
 
 [dependencies]
 slint = { version = "=1.19.1", default-features = false, features = ["renderer-software", "compat-1-2", "libm", "unsafe-single-threaded"] }
-# Direct dep for BitmapFont/BitmapGlyph construction (not re-exported by slint).
-i-slint-core = { version = "=1.19.1", default-features = false, features = ["libm", "unsafe-single-threaded"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

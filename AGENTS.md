@@ -82,7 +82,7 @@ Ours (Cargo workspace at root):
 | `ldr/` | `ldr` | PE32/PE32+ loader: sections, reloc, IAT/EAT, TLS, synthetic system DLLs |
 | `se/` | `se` | SIDs, tokens, ACLs, access checks |
 | `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`), and the pure-integer software D3D8 rasterizer (`d3d8_sw`, SSDT 41) that renders GTA III to GOP. **Legacy desktop — do not extend** (replaced by `shell_ui`; retained behind `USE_SLINT_SHELL=false` for regression comparison) |
-| `shell_ui/` | `shell_ui` | **Active desktop shell (Phase 3+)**: Slint 1.19.1 `#![no_std]` Fluent-style UI (`ui/main.slint`, `slint-build` + `EmbedForSoftwareRenderer`), `MinimalSoftwareWindow` dirty-region rendering into premultiplied RGBA, embedded Inter bitmap font + PNG icons (`gen_assets.py` → `assets/`). Kernel wiring: `kernel/src/main.rs::init_desktop_slint` |
+| `shell_ui/` | `shell_ui` | **Active desktop shell (Phase 3+)**: Slint 1.19.1 `#![no_std]` Fluent-style UI (`ui/main.slint`, `slint-build` + `EmbedForSoftwareRenderer`), `MinimalSoftwareWindow` dirty-region rendering into premultiplied RGBA, genuine Inter TTFs imported in `.slint` + PNG icons (`gen_assets.py` → `assets/fonts/`, `assets/icons/`; requires Python Pillow + fonttools). Kernel wiring: `kernel/src/main.rs::init_desktop_slint` |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` | Win32 API subsystem crates over `ntdll`/`win32k` |
 | `net/` | `net` | Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP stack behind AFD/Winsock |
 | `targets/` | — | Custom target JSON (`x86_64-nt-os.json`) |
@@ -97,7 +97,7 @@ All commands run from repo root.
 # NOTE: On Windows hosts with MinGW64 (no MSVC link.exe), use `+nightly-x86_64-pc-windows-gnu`
 # (installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`). Replace with `+nightly` on MSVC hosts.
 
-# Host-testable pure crates (all 593 tests, incl. shell_ui)
+# Host-testable pure crates (all 592 tests, incl. shell_ui)
 cargo +nightly-x86_64-pc-windows-gnu test
 
 # Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)

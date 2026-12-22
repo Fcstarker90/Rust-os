@@ -1,128 +1,51 @@
 #!/usr/bin/env python3
-"""Generate shell_ui embedded assets (offline, PIL/FreeType).
+r"""Generate shell_ui embedded assets (offline, PIL + fontTools).
 
-Run from repo root:  py -3 shell_ui\\gen_assets.py
+Run from repo root:  py -3 shell_ui\gen_assets.py
 
 Outputs:
-  shell_ui/assets/inter_bitmap.bin  -- Slint BitmapFont blob (parsed at
-      startup by shell_ui::font). Format (all little-endian):
-        header: magic "NTFT", version u32 (=1),
-                units_per_em f32, ascent f32, descent f32,
-                x_height f32, cap_height f32, weight u16, italic u8,
-                reserved u8, family_len u16, num_chars u16, num_sets u16
-                (38-byte header total)
-        family: family_len bytes (UTF-8, no NUL)
-        char_map: num_chars * u32 code points, strictly increasing
-        per set: pixel_size i16, reserved i16,
-                 num_chars records {x i16, y i16, width i16, height i16,
-                                    x_advance i16, reserved i16,
-                                    data_offset u32, data_len u32}
-                 (x/y/x_advance are 26.6 fixed point; y is the glyph-box
-                 bottom offset from the baseline, up-positive, matching
-                 i-slint BitmapGlyph semantics -- see pixelfont.rs)
-        blob: concatenated 8-bit coverage alpha maps, row-major
-  shell_ui/assets/icons/*.png       -- 64x64 RGBA icons for @image-url
+  shell_ui/assets/fonts/Inter-Regular.ttf / Inter-SemiBold.ttf
+      Static instances (wght 400 / 600) of the OFL variable font
+      vendored in crates/ntfont/vendor/Inter-Variable.ttf, created
+      with fontTools' instancer. Imported by ui/main.slint and
+      embedded by slint-build (EmbedForSoftwareRenderer: standard
+      pre-rasterized alpha bitmaps, no SDF).
+  shell_ui/assets/icons/*.png
+      64x64 RGBA icons for @image-url.
 
-Source font: OFL Inter variable font vendored in crates/ntfont/vendor/
-(same source as crates/ntfont/gen_atlas.py).
+Requires: Pillow, fonttools (pip install fonttools).
+History: a custom PIL-rasterized BitmapFont blob was used first; it
+shipped corrupted glyphs (blob-relative alpha offsets indexed from
+file start in the Rust parser) and was replaced by these genuine
+TTFs embedded by slint-build (2026-12-22, user-reported text noise).
 """
 
-import struct
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
 ICONS = ASSETS / "icons"
+FONTS = ASSETS / "fonts"
 VENDOR_FONT = HERE.parent / "crates" / "ntfont" / "vendor" / "Inter-Variable.ttf"
 
-FAMILY = b"Inter"
-WEIGHT = 400
-SIZES = [10, 12, 13, 14, 16, 18, 20, 24]
-# Printable ASCII plus a few shell extras (UI text avoids everything else).
-EXTRA = [0x00B7, 0x00A9, 0x2014, 0x2013, 0x2026, 0x2022, 0x2190, 0x2191, 0x2192, 0x2193, 0x2713]
-CHARS = sorted(set(list(range(32, 127)) + EXTRA))
 
-
-def tt_metrics(path: Path):
-    """Read unitsPerEm / hhea ascent+descent / OS/2 x+cap height by hand."""
-    data = path.read_bytes()
-    num_tables = struct.unpack_from(">H", data, 4)[0]
-    tables = {}
-    for i in range(num_tables):
-        off = 12 + i * 16
-        tag = data[off:off + 4].decode("latin1")
-        _, toff, tlen = struct.unpack_from(">III", data, off + 4)
-        tables[tag] = (toff, tlen)
-
-    def u16(tag, at):
-        return struct.unpack_from(">H", data, tables[tag][0] + at)[0]
-
-    def i16(tag, at):
-        return struct.unpack_from(">h", data, tables[tag][0] + at)[0]
-
-    upem = u16("head", 18)
-    ascent = float(i16("hhea", 4))
-    descent = float(i16("hhea", 6))
-    x_height = float(i16("OS/2", 86)) if tables["OS/2"][1] >= 88 else upem * 0.52
-    cap_height = float(i16("OS/2", 88)) if tables["OS/2"][1] >= 90 else upem * 0.71
-    if x_height <= 0:
-        x_height = upem * 0.52
-    if cap_height <= 0:
-        cap_height = upem * 0.71
-    return float(upem), ascent, descent, x_height, cap_height
-
-
-def q6(px_float: float) -> int:
-    return int(round(px_float * 64.0))
-
-
-def gen_font_bin() -> int:
-    upem, ascent, descent, x_height, cap_height = tt_metrics(VENDOR_FONT)
-    print(f"Inter metrics: upem={upem} ascent={ascent} descent={descent} "
-          f"x_height={x_height} cap_height={cap_height}")
-    blob = bytearray()
-    sets = []
-    for size in SIZES:
-        font = ImageFont.truetype(str(VENDOR_FONT), size)
-        font.set_variation_by_name("Regular")
-        asc_px, _desc_px = font.getmetrics()
-        records = []
-        for code in CHARS:
-            ch = chr(code)
-            advance = font.getlength(ch)  # fractional px at this size
-            mask, (xoff, yoff) = font.getmask2(ch, anchor="la")
-            w, h = mask.size
-            alpha = bytes(mask)
-            if len(alpha) != w * h:
-                raise ValueError(f"size {size} U+{code:04X}: mask {len(alpha)} != {w}*{h}")
-            # bitmap_left = xoff; ymin (up-positive from baseline)
-            # = (ascent_px - yoff) - h  [top offset minus height]
-            ymin = asc_px - yoff - h
-            offset = len(blob)
-            blob += alpha
-            records.append((q6(xoff), q6(ymin), w, h, q6(advance), offset, len(alpha)))
-        sets.append((size, records))
-
-    out = bytearray()
-    out += b"NTFT"
-    out += struct.pack("<I", 1)
-    out += struct.pack("<fffff", upem, ascent, descent, x_height, cap_height)
-    out += struct.pack("<HBBHHH", WEIGHT, 0, 0, len(FAMILY), len(CHARS), len(sets))
-    out += FAMILY
-    for code in CHARS:
-        out += struct.pack("<I", code)
-    for size, records in sets:
-        out += struct.pack("<hh", size, 0)
-        for (x, y, w, h, adv, off, ln) in records:
-            out += struct.pack("<hhhhhhII", x, y, w, h, adv, 0, off, ln)
-    out += blob
-    ASSETS.mkdir(parents=True, exist_ok=True)
-    dest = ASSETS / "inter_bitmap.bin"
-    dest.write_bytes(out)
-    print(f"font blob -> {dest} ({len(out)} bytes, blob {len(blob)})")
-    return len(out)
+def gen_fonts() -> None:
+    """Instantiate static Inter weights from the vendored variable font."""
+    try:
+        from fontTools.ttLib import TTFont
+        from fontTools.varLib.instancer import instantiateVariableFont
+    except ImportError:
+        print("fonttools missing: keeping committed TTFs in assets/fonts/")
+        return
+    FONTS.mkdir(parents=True, exist_ok=True)
+    for weight, name in [(400, "Inter-Regular.ttf"), (600, "Inter-SemiBold.ttf")]:
+        font = TTFont(str(VENDOR_FONT))
+        instantiateVariableFont(font, {"wght": weight}, inplace=True)
+        dest = FONTS / name
+        font.save(str(dest))
+        print(f"font -> {dest} ({dest.stat().st_size} bytes)")
 
 
 SS = 4  # supersample factor for icon drawing
@@ -237,8 +160,10 @@ def gen_icons() -> None:
     finish(img, "cpu")
 
 
+
+
 def main() -> int:
-    gen_font_bin()
+    gen_fonts()
     gen_icons()
     return 0
 

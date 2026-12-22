@@ -3,6 +3,11 @@
 // background, premultiplied-alpha compositing in shell_ui), desktop
 // icons, centered floating glass taskbar, floating Start panel.
 // All icons are embedded PNGs via @image-url (EmbedForSoftwareRenderer).
+// Text uses genuine OFL Inter TTFs (static instances of the vendored
+// variable font, see gen_assets.py) embedded by slint-build.
+
+import "../assets/fonts/Inter-Regular.ttf";
+import "../assets/fonts/Inter-SemiBold.ttf";
 
 component DesktopIcon inherits Rectangle {
     in property <image> icon;
@@ -64,27 +69,34 @@ component StartTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     callback clicked;
+    // Fixed tile geometry (explicit positioning, not layout-driven):
+    // the panel packs 4x2 of these at 132x84 with 24px column gaps.
+    width: 132px;
+    height: 84px;
     border-radius: 10px;
     background: touch.pressed ? #ffffff2e : touch.has-hover ? #ffffff1a : #00000000;
     touch := TouchArea {
         clicked => { clicked(); }
     }
-    VerticalLayout {
-        padding-top: 10px;
-        spacing: 6px;
-        alignment: center;
-        Image {
-            source: icon;
-            width: 32px;
-            height: 32px;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: label;
-            color: #e8e8ea;
-            font-size: 12px;
-            horizontal-alignment: center;
-        }
+    Image {
+        source: icon;
+        x: 50px;
+        y: 10px;
+        width: 32px;
+        height: 32px;
+    }
+    Text {
+        x: 4px;
+        y: 50px;
+        width: 124px;
+        height: 16px;
+        text: label;
+        color: #e8e8ea;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
     }
 }
 
@@ -182,12 +194,14 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Floating Start panel.
+    // Floating Start panel. Height is content-tight (356px):
+    // padding 40 + search 36 + pinned ~18 + tiles 178 + footer 32
+    // + separators/spacings -- no empty void under "Pinned".
     if start-open: Rectangle {
         x: (root.width - 640px) / 2;
-        y: root.height - 500px;
+        y: root.height - 436px;
         width: 640px;
-        height: 420px;
+        height: 356px;
         border-radius: 16px;
         background: #101012f2;
         border-width: 1px;
@@ -237,47 +251,57 @@ export component MainWindow inherits Window {
                 font-size: 14px;
                 font-weight: 600;
             }
-            GridLayout {
-                spacing: 8px;
-                StartTile {
-                    icon: @image-url("../assets/icons/folder.png");
-                    label: "Explorer";
-                    clicked => { app-activated("explorer"); start-open = false; }
+            VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    height: 84px;
+                    spacing: 24px;
+                    alignment: center;
+                    StartTile {
+                        icon: @image-url("../assets/icons/folder.png");
+                        label: "Explorer";
+                        clicked => { app-activated("explorer"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/terminal.png");
+                        label: "Terminal";
+                        clicked => { app-activated("terminal"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/monitor.png");
+                        label: "Monitor";
+                        clicked => { app-activated("monitor"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/notepad.png");
+                        label: "Notepad";
+                        clicked => { app-activated("notepad"); start-open = false; }
+                    }
                 }
-                StartTile {
-                    icon: @image-url("../assets/icons/terminal.png");
-                    label: "Terminal";
-                    clicked => { app-activated("terminal"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/monitor.png");
-                    label: "Monitor";
-                    clicked => { app-activated("monitor"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/notepad.png");
-                    label: "Notepad";
-                    clicked => { app-activated("notepad"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/cpu.png");
-                    label: "Task Manager";
-                    clicked => { app-activated("taskmgr"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/settings.png");
-                    label: "Settings";
-                    clicked => { app-activated("settings"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/file.png");
-                    label: "Files";
-                    clicked => { app-activated("explorer"); start-open = false; }
-                }
-                StartTile {
-                    icon: @image-url("../assets/icons/wifi.png");
-                    label: "Network";
-                    clicked => { app-activated("network"); start-open = false; }
+                HorizontalLayout {
+                    height: 84px;
+                    spacing: 24px;
+                    alignment: center;
+                    StartTile {
+                        icon: @image-url("../assets/icons/cpu.png");
+                        label: "Task Manager";
+                        clicked => { app-activated("taskmgr"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/settings.png");
+                        label: "Settings";
+                        clicked => { app-activated("settings"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/file.png");
+                        label: "Files";
+                        clicked => { app-activated("explorer"); start-open = false; }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/wifi.png");
+                        label: "Network";
+                        clicked => { app-activated("network"); start-open = false; }
+                    }
                 }
             }
             Rectangle {
@@ -291,6 +315,10 @@ export component MainWindow inherits Window {
                     color: #e8e8ea;
                     font-size: 13px;
                     vertical-alignment: center;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #00000000;
                 }
                 Rectangle {
                     width: 32px;

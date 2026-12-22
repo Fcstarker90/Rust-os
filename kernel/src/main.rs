@@ -14479,6 +14479,14 @@ fn init_desktop_slint() -> ! {
     let mut patch_valid = false;
     let mut first_frame = false;
     let mut last_clock_tick: u64 = u64::MAX;
+    // Cursor present-cost diagnostics: max frame cycles while moving,
+    // logged every 30 moved frames and once on arrival
+    // (`SLINT: cursor x=.. y=.. frame_cycles=..`) so center/edge/
+    // taskbar costs are comparable over serial without flooding it.
+    // (Tick-gating was tried first: guest ticks crawl under TCG.)
+    let mut moved_since_log: u64 = 0;
+    let mut pending_cycles: u64 = 0;
+    let mut pending_pos = (0i32, 0i32);
 
     loop {
         let tick = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
@@ -14555,6 +14563,9 @@ fn init_desktop_slint() -> ! {
             patch_valid = false;
         }
 
+        // SAFETY: TSC read is a side-effect-free instruction; no memory
+        // or privilege implications. Used only for serial diagnostics.
+        let frame_t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let out = shell.render();
         let world_dirty = out.count > 0;
         if world_dirty {
@@ -14602,6 +14613,28 @@ fn init_desktop_slint() -> ! {
                     win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, r);
                 }
             }
+        }
+
+        // Present-cost sample (render+composite+flush+cursor stamp).
+        // SAFETY: see frame_t0 note.
+        let frame_cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(frame_t0);
+        if cursor_moved {
+            moved_since_log += 1;
+            if frame_cycles > pending_cycles {
+                pending_cycles = frame_cycles;
+                pending_pos = cur;
+            }
+        }
+        if pending_cycles > 0 && (moved_since_log >= 30 || (!cursor_moved && moved_since_log > 0)) {
+            moved_since_log = 0;
+            serial::write_str("SLINT: cursor x=");
+            serial::write_u64_dec(pending_pos.0.max(0) as u64);
+            serial::write_str(" y=");
+            serial::write_u64_dec(pending_pos.1.max(0) as u64);
+            serial::write_str(" frame_cycles=");
+            serial::write_u64_dec(pending_cycles);
+            serial::write_str("\n");
+            pending_cycles = 0;
         }
 
         prev_pos = cur;

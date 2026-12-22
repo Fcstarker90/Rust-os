@@ -6,12 +6,11 @@
 //! `RepaintBufferType::ReusedBuffer` (dirty-region partial rendering).
 //! The kernel composites dirty rects over the wallpaper-primed
 //! backbuffer (`composite_dirty`) and flushes only those rects to GOP.
-//! Text uses the embedded Inter bitmap font (`font.rs`, OFL); icons
-//! are embedded PNGs (`ui/main.slint` `@image-url`).
+//! Text uses genuine OFL Inter TTFs embedded by `slint-build`
+//! (`EmbedForSoftwareRenderer`, standard alpha bitmaps); icons are
+//! embedded PNGs (`ui/main.slint` `@image-url`).
 
 extern crate alloc;
-
-mod font;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -75,15 +74,13 @@ impl Shell {
         if width == 0 || height == 0 {
             return Err("shell size must be non-zero");
         }
-        let font = font::load_inter().ok_or("embedded Inter font blob malformed")?;
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         slint::platform::set_platform(Box::new(ShellPlatform(window.clone())))
             .map_err(|_| "slint platform already installed")?;
         window.set_size(PhysicalSize::new(width, height));
-        // SAFETY of registration: `font` is a leaked 'static built from
-        // the include_bytes blob; the renderer keeps it in a thread-local
-        // (single-threaded feature) registry for the session lifetime.
-        window.renderer().register_bitmap_font(font);
+        // Fonts are genuine Inter TTFs embedded by slint-build
+        // (EmbedForSoftwareRenderer, standard pre-rasterized alpha
+        // bitmaps -- no SDF); see ui/main.slint imports.
         let app = MainWindow::new().map_err(|_| "MainWindow construction failed")?;
         app.show().map_err(|_| "MainWindow show failed")?;
         Ok(Shell {
@@ -209,6 +206,13 @@ impl Shell {
 /// the wallpaper untouched; opaque pixels overwrite; partial alpha
 /// blends. Returns pixels written. All coordinates clipped;
 /// out-of-range pixels are skipped (never panics).
+///
+/// Audit (2026-12-22 text-noise bug): `src` channels are ALREADY
+/// premultiplied (`PremultipliedRgbaColor` fields), so the blend is
+/// `out = src + dst*(255-a)/255` with NO second multiply by alpha;
+/// all math is widened to `u32` (max term 255 + 255, no `u8`
+/// wraparound); destination byte order is B,G,R,0 (LE word
+/// `0x00RRGGBB`), matching `win32k::GopSink`.
 pub fn composite_dirty(
     src: &[PremultipliedRgbaColor],
     src_stride_px: u32,
@@ -269,37 +273,6 @@ pub fn composite_dirty(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inter_font_blob_parses_with_sane_metrics() {
-        let font = font::load_inter().expect("font blob");
-        assert_eq!(&font.family_name[..], b"Inter");
-        assert_eq!(font.weight, 400);
-        assert_eq!(font.units_per_em, 2048.0);
-        assert!(font.ascent > 0.0 && font.descent < 0.0);
-        assert!(font.cap_height > font.x_height && font.x_height > 0.0);
-        let map = font.character_map.as_slice();
-        assert!(map.windows(2).all(|w| w[0] < w[1]), "char map sorted");
-        for c in ['A', 'g', ' ', '·', '0'] {
-            assert!(map.contains(&c), "missing {c:?}");
-        }
-        assert_eq!(font.glyphs.len(), 8);
-        // Glyph-set at 13px: 'A' sits on the baseline (ymin == 0),
-        // 'g' descends below it (ymin < 0), space has no ink.
-        let set = &font.glyphs[2]; // SIZES = [10,12,13,...]
-        assert_eq!(set.pixel_size, 13);
-        let idx = |c: char| map.iter().position(|&m| m == c).unwrap();
-        let a = &set.glyph_data[idx('A')];
-        assert_eq!(a.y, 0, "'A' ymin must be 0");
-        assert!(a.width > 0 && a.height > 0);
-        assert_eq!(a.data.len() as i16, a.width * a.height);
-        assert!(a.x_advance > 0);
-        let g = &set.glyph_data[idx('g')];
-        assert!(g.y < 0, "'g' ymin must be negative, got {}", g.y);
-        let sp = &set.glyph_data[idx(' ')];
-        assert!(sp.data.is_empty());
-        assert!(sp.x_advance > 0);
-    }
 
     #[test]
     fn composite_dirty_blends_over_wallpaper() {
@@ -390,6 +363,68 @@ mod tests {
             upper > lower * 2,
             "text looks vertically flipped: upper={upper} lower={lower}"
         );
+        // Glyph-shape guard (regression for the 2026-12-22 text-noise
+        // bug): the "Explorer" desktop label must segment into exactly
+        // 8 letter clusters separated by empty columns, with clean
+        // margins above/below. Corrupted glyph alpha fills the glyph
+        // boxes with speckle and breaks these properties.
+        {
+            // Premultiplied threshold ~170 composited: thin 12px strokes
+            // core at alpha ~170-200; >200 splits letters like 'x'.
+            let bright_at = |x: usize, y: usize| {
+                let p = buf[y * 640 + x];
+                p.red > 160 && p.green > 160 && p.blue > 160
+            };
+            let (bx0, by0, bx1, by1) = (8usize, 40usize, 128usize, 112usize);
+            let mut cols = [false; 120];
+            let mut rows = [false; 72];
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    if bright_at(x, y) {
+                        cols[x - bx0] = true;
+                        rows[y - by0] = true;
+                    }
+                }
+            }
+            let mut clusters = 0usize;
+            let mut in_run = false;
+            for &c in &cols {
+                if c && !in_run {
+                    clusters += 1;
+                }
+                in_run = c;
+            }
+            assert_eq!(clusters, 8, "'Explorer' must segment into 8 letters");
+            assert!(rows.iter().filter(|&&r| r).count() >= 5, "label rows");
+            // Clean 2px margins directly above/below the ink band.
+            let top = rows.iter().position(|&r| r).unwrap() + by0;
+            let bottom = rows.iter().rposition(|&r| r).unwrap() + by0;
+            for y in (top - 2)..top {
+                for x in bx0..bx1 {
+                    assert!(!bright_at(x, y), "speckle above label at y={y}");
+                }
+            }
+            for y in (bottom + 1)..=(bottom + 2) {
+                for x in bx0..bx1 {
+                    assert!(!bright_at(x, y), "speckle below label at y={y}");
+                }
+            }
+        }
+        // Optional PPM dump for text-only pixel analysis scripts
+        // (template correlation vs PIL/FreeType renders; never viewed).
+        if let Ok(path) = std::env::var("SHELL_UI_DUMP_PPM") {
+            let mut ppm: Vec<u8> = Vec::new();
+            ppm.extend_from_slice(b"P6\n640 480\n255\n");
+            for p in buf.iter() {
+                let a = p.alpha as u32;
+                let inv = 255 - a;
+                let bg = [12u32, 12, 16];
+                ppm.push((p.red as u32 + bg[0] * inv / 255) as u8);
+                ppm.push((p.green as u32 + bg[1] * inv / 255) as u8);
+                ppm.push((p.blue as u32 + bg[2] * inv / 255) as u8);
+            }
+            std::fs::write(&path, ppm).expect("ppm dump");
+        }
         // Idle render: nothing redraws without new events.
         let idle = shell.render();
         assert_eq!(idle.count, 0, "idle frame must not redraw");

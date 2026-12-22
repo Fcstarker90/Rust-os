@@ -3566,7 +3566,6 @@ dependencies = [
 name = "shell_ui"
 version = "0.1.0"
 dependencies = [
- "i-slint-core",
  "slint",
  "slint-build",
 ]
