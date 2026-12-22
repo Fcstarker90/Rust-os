@@ -16,10 +16,31 @@
 
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
+
+mod kheap;
 
 use bootinfo::{validate_boot_info, BootInfo};
 use core::panic::PanicInfo;
 use hal::serial;
+
+/// Kernel-wide heap singleton (48 MiB at `kheap::HEAP_VA_BASE`, backed by
+/// real frames from `FrameAllocator`; see `mm::kheap` / `kheap.rs`).
+#[global_allocator]
+static GLOBAL_ALLOC: kheap::KernelAlloc = kheap::KernelAlloc;
+
+/// Allocation failure: no silent continuation — log and BugCheck.
+#[alloc_error_handler]
+fn alloc_error(layout: core::alloc::Layout) -> ! {
+    serial::write_str("MM BUGCHECK: kernel heap exhausted (size=");
+    serial::write_u64_dec(layout.size() as u64);
+    serial::write_str(" align=");
+    serial::write_u64_dec(layout.align() as u64);
+    serial::write_str(")\n");
+    halt_forever()
+}
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("ntoskrnl currently supports x86_64 only (see targets/x86_64-nt-os.json)");
@@ -681,6 +702,33 @@ fn init_mm(map: &[bootinfo::MemoryRegion]) {
                 serial::write_str("\n");
                 halt_forever();
             }
+        }
+
+        // Phase 2: 48 MiB kernel heap window at kheap::HEAP_VA_BASE,
+        // mapped page-by-page from fresh FrameAllocator frames (real,
+        // accounted physical memory — not .bss). W^X: RW+NX leafs only.
+        map_kernel_heap();
+        // Heap smoke: prove the GlobalAlloc path works end-to-end.
+        {
+            use alloc::vec::Vec;
+            let mut v: Vec<u64> = Vec::with_capacity(1024);
+            for i in 0..1024u64 {
+                v.push(i ^ 0x5A5A_5A5A_5A5A_5A5A);
+            }
+            let mut acc = 0u64;
+            for x in v.iter() {
+                acc ^= *x;
+            }
+            let stats = kheap::stats();
+            serial::write_str("MM: kernel heap smoke vec_len=");
+            serial::write_u64_dec(v.len() as u64);
+            serial::write_str(" xor=");
+            serial::write_u64_hex(acc);
+            serial::write_str(" allocs=");
+            serial::write_u64_dec(stats.alloc_count);
+            serial::write_str(" live_bytes=");
+            serial::write_u64_dec(stats.used_bytes as u64);
+            serial::write_str("\n");
         }
 
         // Kernel VAD covering the heap arena (kernel_data = RW+NX).
@@ -3838,6 +3886,64 @@ fn alloc_zeroed_frame() -> ntabi::KernelResult<u64> {
         core::ptr::write_bytes(phys_to_va(frame) as *mut u8, 0, 4096);
         Ok(frame)
     }
+}
+
+/// Phase 2: carve the 48 MiB kernel heap window out of the frame
+/// allocator and map it into the current CR3 at `kheap::HEAP_VA_BASE`
+/// (RW+NX). All frames are zeroed; the KHeap metadata is initialized
+/// over them. On any failure the kernel bugchecks — a half-mapped heap
+/// must never be used.
+fn map_kernel_heap() {
+    let root = hal::cpu::read_cr3();
+    let mapper = mm::Mapper::new(root);
+    let mut va = kheap::HEAP_VA_BASE;
+    let mut mapped: u64 = 0;
+    while mapped < kheap::HEAP_PAGES {
+        let frame = match alloc_zeroed_frame() {
+            Ok(f) => f,
+            Err(status) => {
+                serial::write_str("MM BUGCHECK: heap frame alloc failed at page ");
+                serial::write_u64_dec(mapped);
+                serial::write_str(" status=");
+                serial::write_u64_hex(status.to_u32() as u64);
+                serial::write_str("\n");
+                halt_forever();
+            }
+        };
+        // SAFETY: fresh zeroed frame; VA window is unused by any
+        // mapping; kernel_data = RW+NX (W^X holds); IdentityPhysMem
+        // accesses the frame/table pages through the direct map.
+        if mapper
+            .map(
+                &mut IdentityPhysMem,
+                &mut alloc_zeroed_frame,
+                va,
+                frame,
+                mm::PageFlags::kernel_data(),
+            )
+            .is_err()
+        {
+            serial::write_str("MM BUGCHECK: heap page map failed at page ");
+            serial::write_u64_dec(mapped);
+            serial::write_str("\n");
+            halt_forever();
+        }
+        va += 4096;
+        mapped += 1;
+    }
+    // SAFETY: all HEAP_PAGES frames are mapped RW+NX, exclusively ours,
+    // never aliased elsewhere; single-threaded boot context.
+    if unsafe { kheap::init(kheap::HEAP_VA_BASE as *mut u8, kheap::HEAP_SIZE) }.is_err() {
+        serial::write_str("MM BUGCHECK: kernel heap init failed\n");
+        halt_forever();
+    }
+    serial::write_str("MM: kernel heap online base=");
+    serial::write_u64_hex(kheap::HEAP_VA_BASE);
+    serial::write_str(" size=");
+    serial::write_u64_dec((kheap::HEAP_SIZE / (1024 * 1024)) as u64);
+    serial::write_str(" MiB frames=");
+    serial::write_u64_dec(kheap::HEAP_PAGES);
+    serial::write_str("\n");
 }
 
 /// Ring-3 transition trampoline (runs on the user thread's kernel

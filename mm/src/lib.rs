@@ -1,5 +1,6 @@
 ﻿//! Memory Manager (M3): physical frame allocator, 4-level W^X
-//! page-table mapper, VAD tree, tagged pools, page-fault decoding.
+//! page-table mapper, VAD tree, tagged pools, page-fault decoding,
+//! kernel heap ([`kheap`]).
 //!
 //! Everything here is host-tested pure logic over caller-supplied
 //! memory; the kernel binds `PhysMem` to identity volatile accesses
@@ -15,11 +16,13 @@ extern crate std;
 
 pub mod fault;
 pub mod frame;
+pub mod kheap;
 pub mod paging;
 pub mod pool;
 pub mod vad;
 
 pub use frame::FrameAllocator;
+pub use kheap::KHeap;
 pub use paging::{Mapper, PageFlags, PhysMem};
 pub use pool::{Pool, PoolType};
 pub use vad::{Vad, VadTree};

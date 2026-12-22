@@ -102,7 +102,7 @@ cargo +nightly-x86_64-pc-windows-gnu test
 # Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)
 # (-Zjson-target-spec: current nightly gates .json targets behind it;
 #  compiler-builtins-mem: provides memcpy/memset/memcmp that core references)
-cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl
+cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl
 
 # UEFI bootloader (prebuilt core for this target; do NOT add -Zbuild-std here —
 #   rebuilding core with compiler-builtins-mem pulls libm f128 refs that fail to link)
@@ -126,11 +126,11 @@ cargo +nightly-x86_64-pc-windows-gnu clippy -p bootinfo -p ntabi
 - **Active resolution:** `1920×1080` (16:9, 100% scale); fallback order `1280×800` → `1280×720` → largest usable direct 32-bpp GOP mode. Never hardcode `800×600`/`1024×768` or assume `stride == width`.
 - **Pixel format:** kernel draws `0x00RRGGBB` little-endian words → bytes B,G,R,0 on screen (UEFI `Bgr` = `1`). `BootInfo.framebuffer_pixel_format` (offset 112, `BootInfo` size now 120) and `win32k::FramebufferInfo.pixel_format` carry the firmware format; stride = `pitch_bytes` (not necessarily width×4).
 - **Framebuffer memory:** single 32-bpp 1080p buffer ≈ **7.9 MiB**; double-buffered ≈ **15.8 MiB**. QEMU RAM bumped to `512M` in `tools/boot_test.py`.
-- **`alloc`:** NOT yet wired into the kernel (no `build-std=core,alloc`, no `#[global_allocator]`). Kernel uses static BSS arenas (`HEAP_ARENA` 256 KiB) + `mm::Pool` + `FrameAllocator`. Plan: `-Z build-std=core,alloc` + a `#[global_allocator]` backed by `FrameAllocator` via `DIRECT_MAP_BASE`, sized explicitly when a renderer needs `alloc`.
+- **`alloc`:** wired in (2026-12-22). Kernel builds with `-Z build-std=core,alloc`; `#[global_allocator]` (`kernel/src/kheap.rs`) over `mm::kheap::KHeap` (boundary-tag coalescing first-fit, host-tested) backed by 12,288 real frames (48 MiB) mapped at `HEAP_VA_BASE = 0xFFFF_A200_0000_0000` (PML4 slot 324, RW+NX) at boot from `FrameAllocator`. Irq-save spinlock guards the heap; `alloc_error_handler` = logged BugCheck. Sizing rationale: 1920×1080 RGBA buffers (~7.9 MiB each) + wallpaper cache + Slint scene headroom, ~9% of 512 MiB RAM. The old 256 KiB static `HEAP_ARENA` pool remains for the tagged `mm::Pool` smoke path only.
 - **vello_cpu gate (FAILED → pivot):** vello_cpu 0.5.0 (Apache-2.0 OR MIT) fails to compile on the soft-float, no-SSE `x86_64-nt-os` target: `rustc-LLVM ERROR: Do not know how to split the result of this operator!` (exit 101) on its SIMD (`fearless_simd`) code. **Not adopted.** `shell_ui` will be built on the existing pure-integer `win32k::rf_*` renderer (`rf_gfx` Q8 SDF glass/SDF borders/bilinear blur + `ntfont` AA text) with dirty-rect `DamageSet`/`copy_damage_to_framebuffer` compositing at 1080p; Mica/Acrylic approximated via layered alpha-tinted surfaces + pre-tinted wallpaper.
-- **QEMU/OVMF 1080p boot (configured, not yet run — QEMU absent on this host):**
+- **QEMU/OVMF 1080p boot (verified 2026-12-22 on this host, 1920×1080):**
   `py -3 tools\make_esp.py target\esp.img target\x86_64-unknown-uefi\debug\uefi-bootloader.efi target\x86_64-nt-os\debug\ntoskrnl`
-  `py -3 tools\boot_test.py --seconds 90` (headless, `-display none`, `-m 512M`, `-device virtio-gpu-pci,edid=on,xres=1920,yres=1080`, monitor TCP `127.0.0.1:4445` for `screendump`; `--gui` → `-display sdl`).
+  `py -3 tools\boot_test.py --seconds 90` (headless, `-display none`, `-m 512M`, default QEMU VGA — OVMF passes 1920×1080 to the GOP; monitor TCP `127.0.0.1:4445` for `screendump`; `--gui` → `-display sdl`; `--whpx` → `-accel whpx`; `--debug-int` → `-d int,cpu_reset`).
   QEMU 11.1.0 + bundled OVMF (`share\edk2-x86_64-code.fd` → `target/OVMF_CODE.fd`, single read-only pflash); `$QEMU_BIN` or PATH.
 
 Notes:

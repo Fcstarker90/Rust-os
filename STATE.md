@@ -208,6 +208,8 @@ Host facts at Phase 0 (verified on this machine, 2026-12-12):
 | 2026-12-21 | **Event Viewer + Device Manager combined verification** | ✅ `cargo fmt --check` clean, `cargo test` **577 passed** (568 + 9 new: hal ring 1, eventviewer 4, devmgr 4), debug `ntoskrnl` + `uefi-bootloader` green, `rf_visual_snapshots` scenes 4/6/7 re-rendered + visually inspected (Start grid 10 tiles; EV sidebar/detail; DM detail/footer), canonical `boot_test.py --seconds 90` clean (GUI-OK + FILE-OK, desktop reached, no BugCheck), pristine `blk-test.img` (no GO marker) + release `esp.img` |
 | 2026-12-22 | **Phase 1 (1080p GOP) verification: cursor/walls/perf** | ✅ **Uncommitted Phase-1 tree fully verified, then committed** (commit after this row). **`NTOS M11` clipped-at-column-0 root cause**: in `init_m11` the 2px green border was painted AFTER `Console::write_str`, column 0–1 overwrote the leftmost glyph pixels (console glyphs start at x=1); fixed by painting border first, console text after (`M11_DEBUG` debug path only; default boot is dark `#0A0A0C`). **Cursor flush timings** (temporary rdtsc instrumentation, removed after capture): center 27.8M cycles (full 24×34 sprite), top edge 27.3M, left edge 25.9M, top-left 26.0M, on-dock 23.7M, right edge x=1919 4.1–5.3M (1-px clip ⇒ ~1 sprite column), bottom edge y=1079 1.8M (tip row only), bottom-right corner 1.3M — **flush cost scales with visible sprite area; no edge/taskbar pathology**. "Slowness" perception under TCG is the full-window recompose path (`DESKTOP: slow compose` ticks≈150–170 ≈ 1.5 s per full recompose at 100 Hz tick; frames are only produced on damage) — unrelated to cursor blit. **Edge sweep** (headless, QEMU monitor `mouse_move`, `target/cursor_sweep.py` + `sweep_analyze.py`): cursor parked & verified at center/top-edge/top-right/right-edge/bottom-right/bottom-left/left-edge/top-left/bottom-center; near-white sprite cluster = 132 px at every fully-visible position, 20 px at x=1919 (clipped sliver), 0 px at y=1079 (tip-only) — exact expected clip geometry; **0 stray white px in any off-position box (zero trail residue) across all 9 positions**; no BugCheck/PANIC in serial across the sweep. **Wallpaper cache**: full-frame 1920×1080 render now <1 tick (`render_wallpaper_cache start/done tick=26`); the 1280×800 cache was the 1920×1080 top-left dark-cutout root cause (60%×50% dark rectangle). **boot_test.py**: `-d int,cpu_reset` behind `--debug-int` (default off), new `--whpx` flag, documented. **boot_test boot (debug, 1920×1080)**: `FB: clean dark boot frame` → desktop presented first frame @ tick≈190, no BugCheck/PANIC; screendump `target/boot-screen.ppm`: 1920×1080, 6,204 unique colors, no flat-color regions, mean lum 9–15 (Obsidian Silk as designed). Note: PS/2 floods of ≥32 simultaneous max-delta packets from the monitor can desync the emulated i8042 byte stream (small human-like deltas work perfectly); interactive desktop unaffected. Host tests 582 pass; kernel target build ✅; UEFI bootloader build ✅; `esp.img` rebuilt |
 
+| 2026-12-22 | **Phase 2 — kernel `alloc` + real heap** | ✅ **Done.** `-Z build-std=core,alloc` (kernel only); new `mm::kheap` (boundary-tag coalescing first-fit, first-fit block carving, O(1) coalescing, 16 B alignment, 12 host-tested cases incl. align-64, exhaustion, split/merge, high-water) + `kernel/src/kheap.rs` (`#[global_allocator]` `KernelAlloc`, local-IRQ-save spinlock, logged `alloc_error_handler`). Heap window `0xFFFF_A200_0000_0000` (PML4 slot 324, RW+NX), 12,288 frames (48 MiB) mapped at boot from `FrameAllocator` by `map_kernel_heap()` (W^X holds, `IdentityPhysMem` page-by-page). Boot log: `frames total=` down by 12,288+~26 tables; `MM: kernel heap online base=0xffffa20000000000 size=48 MiB frames=12288`; `MM: kernel heap smoke vec_len=1024 … live_bytes=8192`. `cargo test` workspace green (incl. new mm tests), debug+release `ntoskrnl` build, headless boot clean to desktop (first frame tick≈191, no BugCheck). |
+
 ## Active Stubs
 
 A stub = returns `STATUS_NOT_IMPLEMENTED` (or, for scaffold crates, exports
@@ -308,12 +310,21 @@ First `STATUS_NOT_IMPLEMENTED`-returning functions landed in M6 (`nt/src/vm.rs` 
 | Host `cargo test` | ✅ | — | 13 bootinfo + all win32k/subsystem tests pass |
 | Kernel + bootloader target builds | ✅ | — | `-Z build-std=core,alloc`-free kernel build + UEFI build both clean |
 
-### alloc / heap (planned, not yet implemented)
-- `alloc` is **NOT** wired into the kernel: no `build-std=core,alloc`, no `#[global_allocator]`. Kernel uses static BSS arenas (`HEAP_ARENA` 256 KiB) + `mm::Pool` + `FrameAllocator` (manual frame management).
-- Plan: `-Z build-std=core,alloc` + a `#[global_allocator]` backed by `FrameAllocator` via `DIRECT_MAP_BASE` (`0xFFFFA00000000000`), sized explicitly (e.g. 4 MiB kernel heap + render buffers). Deferred until a renderer actually needs `alloc`.
+### alloc / heap — DONE (2026-12-22)
+- `alloc` IS wired into the kernel: `-Z build-std=core,alloc` (kernel only; UEFI bootloader still prebuilt-core). `#[global_allocator]` (`kernel/src/kheap.rs`) over `mm::kheap::KHeap` — boundary-tag coalescing first-fit (host-tested, `cargo test -p mm` 26/26).
+- Backing: **12,288 real frames (48 MiB)** allocated from `FrameAllocator` at boot, mapped at `HEAP_VA_BASE = 0xFFFF_A200_0000_0000` (PML4 slot 324, RW+NX, above the direct map) by `map_kernel_heap()` in `init_mm`; PML4 slot verified unused. Not `.bss` — the 48 MiB is accounted in `FRAME_ALLOCATOR` stats.
+- Boot-log evidence: `MM: kernel heap online base=0xffffa20000000000 size=48 MiB frames=12288` and `MM: kernel heap smoke vec_len=1024 xor=0x0000000000000000 allocs=1 live_bytes=8192`.
+- Synchronization: local-IRQ-save spinlock around every heap op (single CPU; no self-deadlock from IRQ context). `alloc_error_handler` = serial log + halt. Heap accounting is block-granular (16 B slack + 16 B header per block).
+- The legacy 256 KiB static `HEAP_ARENA` + tagged `mm::Pool` remain for the M3 smoke path only; new code uses `alloc`.
 - 1080p memory footprint: single 32-bpp buffer ≈ **7.9 MiB**; double-buffered ≈ **15.8 MiB** (~6% of 512 MiB QEMU RAM).
 
 ### vello_cpu compile spike — GATE FAILED → pivot to pure-integer `rf_gfx`
+> **Superseded (2026-12-22):** the standing user directive is a Slint 1.16+
+> (built-in Fluent 2 style) shell via a `shell_ui` crate — see the handoff
+> phases above and STATE.md → "Phase 1 completion". The `rf_gfx` pivot below
+> is historical; the in-kernel `rf_*` UI remains the shipping UI until the
+> Slint spike (Phase 3) lands or hits Phase 4's gate.
+
 | Item | Finding |
 |---|---|
 | vello_cpu 0.5.0 license | Apache-2.0 OR MIT (permissive; GPLv3-compatible combined work) ✅ |
@@ -345,11 +356,11 @@ see the 2026-12-22 Verification-Log row. Remaining Phase-1-class goals moved out
 scope: the shell is being rebuilt on **Slint** (see handoff phases), not `rf_gfx`.
 
 **Slint migration plan (standing user directive, overrides the old Phase 2–4 above):**
-1. **Phase 2 (next)** — wire `alloc` into the kernel: `-Z build-std=core,alloc`, a
-   `#[global_allocator]` over a boundary-tag coalescing free-list heap in `mm`
-   (host-tested), static BSS arena (32 MiB class) inside the higher-half image
-   (raise `PT_HIGHER` accordingly), IRQ-safe (cli/sti guard), sized/backed by
-   `FrameAllocator` accounting printed at boot; document layout here.
+1. **Phase 2 ✅ (2026-12-22)** — `alloc` wired into the kernel: `-Z build-std=core,alloc`,
+   `#[global_allocator]` over `mm::kheap` (boundary-tag coalescing first-fit,
+   host-tested), 48 MiB window at `0xFFFF_A200_0000_0000` backed by 12,288
+   frames from `FrameAllocator` (mapped RW+NX at boot, PML4 slot 324); layout
+   documented in this file (see "alloc / heap — DONE") and `AGENTS.md`.
 2. **Phase 3** — `shell_ui` Slint spike: Slint 1.16+, built-in Fluent 2 style,
    `default-features = false`, `renderer-software` + `libm`, exact feature set
    taken from crates.io `Cargo.toml`; single 1920×1080 window, `MinimalSoftwareWindow`,
