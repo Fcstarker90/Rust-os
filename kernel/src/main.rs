@@ -8458,6 +8458,65 @@ fn fmt_dec_into(buf: &mut [u8], v: u64) -> usize {
     n
 }
 
+/// Format `v` with thousands separators ("12,323"); returns len.
+fn fmt_grouped_into(buf: &mut [u8], v: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    let mut x = v;
+    loop {
+        tmp[n] = b'0' + (x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    // Insert a comma every 3 digits from the right.
+    let mut out = 0usize;
+    for i in (0..n).rev() {
+        buf[out] = tmp[i];
+        out += 1;
+        if i > 0 && i % 3 == 0 {
+            buf[out] = b',';
+            out += 1;
+        }
+    }
+    out
+}
+
+/// Format `bytes` as MiB with one decimal ("8.2"); returns len.
+fn fmt_mib_into(buf: &mut [u8], bytes: u64) -> usize {
+    let tenths = bytes * 10 / (1024 * 1024);
+    let mut n = fmt_dec_into(buf, tenths / 10);
+    buf[n] = b'.';
+    n += 1;
+    buf[n] = b'0' + (tenths % 10) as u8;
+    n += 1;
+    n
+}
+
+/// Human file size: "28 B", "46.9 KB", "1.2 MB"; returns len.
+fn fmt_size_into(buf: &mut [u8], bytes: u64) -> usize {
+    if bytes < 1024 {
+        let mut n = fmt_dec_into(buf, bytes);
+        buf[n..n + 2].copy_from_slice(b" B");
+        return n + 2;
+    }
+    let (div, unit): (u64, &[u8; 3]) = if bytes < 1024 * 1024 {
+        (1024, b" KB")
+    } else {
+        (1024 * 1024, b" MB")
+    };
+    let tenths = bytes * 10 / div;
+    let mut n = fmt_dec_into(buf, tenths / 10);
+    buf[n] = b'.';
+    n += 1;
+    buf[n] = b'0' + (tenths % 10) as u8;
+    n += 1;
+    buf[n..n + 3].copy_from_slice(unit);
+    n + 3
+}
+
 /// Format an IPv4 address dotted into `buf`; returns len.
 fn fmt_ip_into(buf: &mut [u8], ip: [u8; 4]) -> usize {
     let mut n = 0usize;
@@ -14594,7 +14653,7 @@ fn sync_explorer_to_shell(shell: &shell_ui::Shell, explorer: &win32k::explorer::
             size_buf[..5].copy_from_slice(b"<DIR>");
             5
         } else {
-            fmt_dec_into(&mut size_buf, e.size as u64)
+            fmt_size_into(&mut size_buf, e.size as u64)
         };
         files.push(shell_ui::FileEntry {
             name: name.into(),
@@ -14904,10 +14963,10 @@ fn init_desktop_slint() -> ! {
                     };
                     shell.set_mon_frames_pct(fpct as i32);
                     let mut sbuf2 = [0u8; 64];
-                    let mut p = fmt_dec_into(&mut sbuf2, used as u64);
-                    sbuf2[p..p + 9].copy_from_slice(b" / frames");
-                    p += 9;
-                    let p2 = fmt_dec_into(&mut sbuf2[p..], total as u64);
+                    let mut p = fmt_grouped_into(&mut sbuf2, used as u64);
+                    sbuf2[p..p + 3].copy_from_slice(b" / ");
+                    p += 3;
+                    let p2 = fmt_grouped_into(&mut sbuf2[p..], total as u64);
                     sbuf2[p + p2..p + p2 + 6].copy_from_slice(b" total");
                     shell.set_mon_frames_text(
                         core::str::from_utf8(&sbuf2[..p + p2 + 6]).unwrap_or(""),
@@ -14920,13 +14979,13 @@ fn init_desktop_slint() -> ! {
                     };
                     shell.set_mon_heap_pct(hpct as i32);
                     let mut sbuf3 = [0u8; 64];
-                    let mut p = fmt_dec_into(&mut sbuf3, hs.used_bytes as u64);
+                    let mut p = fmt_mib_into(&mut sbuf3, hs.used_bytes as u64);
                     sbuf3[p..p + 3].copy_from_slice(b" / ");
                     p += 3;
-                    let p2 = fmt_dec_into(&mut sbuf3[p..], kheap::HEAP_SIZE as u64);
-                    sbuf3[p + p2..p + p2 + 6].copy_from_slice(b" bytes");
+                    let p2 = fmt_mib_into(&mut sbuf3[p..], kheap::HEAP_SIZE as u64);
+                    sbuf3[p + p2..p + p2 + 4].copy_from_slice(b" MiB");
                     shell.set_mon_heap_text(
-                        core::str::from_utf8(&sbuf3[..p + p2 + 6]).unwrap_or(""),
+                        core::str::from_utf8(&sbuf3[..p + p2 + 4]).unwrap_or(""),
                     );
                     let sec = tick / 100;
                     let mut sbuf4 = [0u8; 24];

@@ -509,8 +509,9 @@ mod tests {
         let out = shell.render();
         assert!(out.count >= 1, "first frame must be dirty");
         let buf = shell.buffer();
-        // Taskbar center (320, 480-68+28=440): dark glass, mostly opaque.
-        let c = buf[440 * 640 + 320];
+        // Left dock island background (270, 418): frosted glass,
+        // mostly opaque (inside the island, above the Search capsule).
+        let c = buf[418 * 640 + 270];
         assert!(c.alpha > 200, "taskbar alpha {}", c.alpha);
         assert!(
             c.red < 60 && c.green < 60 && c.blue < 70,
@@ -547,11 +548,11 @@ mod tests {
             }
             n
         };
-        // Time line ink sits at 418..428 (13px); below the
-        // baseline (430+) only the dim date line lives, which
-        // falls under the >200 bright threshold.
-        let upper = clock_bright(416, 430);
-        let lower = clock_bright(430, 452);
+        // Time line ink sits at 428..446 (13px, explicit layout);
+        // below the baseline (448+) only the dim date line lives,
+        // which falls under the >200 bright threshold.
+        let upper = clock_bright(426, 448);
+        let lower = clock_bright(448, 462);
         assert!(
             upper > 20,
             "clock ink missing above baseline: upper={upper}"

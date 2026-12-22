@@ -489,3 +489,34 @@ QEMU-verified (release ESP, `--gui`, 1920×1080).
   Explorer + Terminal with integrated tabs + feathered shadows,
   Start above the dock, Start-tile click opening Explorer on the
   first try. `ABI_MAP.md` unchanged (no new ABI surface).
+
+## Visual Defect Fix Pass — Cursor Slowdown, Shadow Boxes, Layout/Z-Order (2026-12-22)
+
+Windowed GUI only (`--fullscreen` stays opt-in; default `--gui` is
+windowed). QEMU-verified (release ESP, `--gui`, 1920×1080).
+
+- **Cursor slowdown:** shadow extent cut 24→14px, peak alpha
+  45%→~31%, slices guaranteed alpha 0 at every boundary
+  (`tools/gen_shadows.py`); pill shadows converted from one
+  stretched PNG (the source of the dark rectangular boxes) to a
+  9-slice set. Serial sweep verification: hovering window edges,
+  titlebar, and wallpaper all log `dirty_px=0` (cursor patch path
+  only, ~1.1–2.0M cycles/frame, same as empty wallpaper) — no
+  window/shadow repaints on hover.
+- **Right dock pill:** explicit single-row layout (all items
+  vertically centered, 16px dividers at rgba(255,255,255,0.14),
+  tightly stacked 2-line clock).
+- **Center dock:** active slot `rgba(255,255,255,0.10)` rounded
+  12px; indicators 3px above the slot bottom; Settings gear hub
+  filled (solid metallic gradient).
+- **Start:** `z: 900` (always above windows), auto-dismiss on any
+  window focus, footer avatar vertically aligned with "NTOS User",
+  Recommended sizes human-formatted (`28 B`, `46.9 KB`).
+- **System Monitor:** compact 88px cards (`#2A2A2D`, `alignment:
+  start`), Uptime inside the frame, CPU row elides, heap
+  `"8.0 / 48.0 MiB"`, frames `"12,323 / 102,865 total"`.
+- **Settings:** compact 52px cards (Theme/Display/Kernel Memory/
+  Network), `alignment: start`, no bottom clipping.
+- **Kernel formatting helpers:** `fmt_grouped_into`,
+  `fmt_mib_into`, `fmt_size_into` (shared by Monitor + Explorer
+  sync). `ABI_MAP.md` unchanged (no new ABI surface).
