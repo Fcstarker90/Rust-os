@@ -53,7 +53,7 @@ pub struct DataDirectory {
 /// Parsed PE facts needed by the loader. Both PE32+ (x86_64,
 /// `is_64 == true`) and PE32 (i386, `is_64 == false`) parse here;
 /// executing 32-bit code remains a caller/kernel concern (this
-/// kernel has no WoW64 thunking — the kernel launch path rejects
+/// kernel has no WoW64 thunking ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â the kernel launch path rejects
 /// `!is_64` images cleanly instead of jumping into them).
 #[derive(Clone, Copy, Debug)]
 pub struct PeInfo {
@@ -129,7 +129,7 @@ pub fn section_protection(characteristics: u32) -> KernelResult<PageFlags> {
 }
 
 /// Parse and validate PE32+/PE32 headers from file bytes. The
-/// (machine, magic) pair must agree: AMD64↔PE32+, I386↔PE32 —
+/// (machine, magic) pair must agree: AMD64ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂPE32+, I386ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂPE32 ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â
 /// mismatched pairs are `STATUS_INVALID_IMAGE_FORMAT`.
 pub fn parse_pe(bytes: &[u8]) -> KernelResult<PeInfo> {
     if bytes.len() < 64 || u16_at(bytes, 0)? != img::DOS_SIGNATURE {
@@ -287,7 +287,7 @@ pub fn load_plan(info: &PeInfo) -> KernelResult<LoadPlan> {
     let mut count = 0usize;
     let mut prev_end: u32 = 0;
     // Sections should already be VA-sorted in well-formed images;
-    // enforce it (insertion sort on a copy, count ≤ 32).
+    // enforce it (insertion sort on a copy, count ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¤ 32).
     let mut sorted = [SectionInfo {
         name: [0; 8],
         virtual_address: 0,
@@ -576,6 +576,39 @@ pub fn find_export<M: VaMem>(
         }
     }
     Ok(None)
+}
+
+/// Resolve an ordinal-only import against an export directory:
+/// `AddressOfFunctions[ordinal - Base]`. Names are not involved.
+/// Out-of-range ordinals, ordinal-below-Base and forwarded exports
+/// (RVA inside the export directory) fail closed.
+pub fn find_export_ordinal<M: VaMem>(
+    mem: &mut M,
+    image_base: u64,
+    export_dir: DataDirectory,
+    ordinal: u16,
+) -> KernelResult<Option<u64>> {
+    if export_dir.rva == 0 {
+        return Ok(None);
+    }
+    let dir_va = image_base + export_dir.rva as u64;
+    let base_ord = read_u32_va(mem, dir_va + 16)? as u64;
+    let num_funcs = read_u32_va(mem, dir_va + 20)? as u64;
+    let addr_funcs = read_u32_va(mem, dir_va + 28)? as u64;
+    let ord = ordinal as u64;
+    if ord < base_ord || ord >= base_ord + num_funcs {
+        return Ok(None);
+    }
+    let func_rva = read_u32_va(mem, image_base + addr_funcs + (ord - base_ord) * 4)? as u64;
+    if func_rva == 0 {
+        return Ok(None); // ordinal slot present but not exported
+    }
+    if func_rva >= export_dir.rva as u64
+        && func_rva < export_dir.rva as u64 + export_dir.size as u64
+    {
+        return Err(NtStatus::NOT_SUPPORTED); // forwarder string, not code
+    }
+    Ok(Some(image_base + func_rva))
 }
 
 /// List TLS callback VAs (execution is the M7.2 trampoline's job;
@@ -876,7 +909,7 @@ mod tests {
         );
         assert_eq!(find_export(&mut mem, base, dir, "Delta").unwrap(), None);
         drop(mem);
-        // Forwarder RVA inside export dir → NOT_SUPPORTED.
+        // Forwarder RVA inside export dir ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ NOT_SUPPORTED.
         put32(&mut data, 0x2100, 0x2080);
         let mut mem = SliceMem {
             base,
@@ -1116,7 +1149,7 @@ mod tests {
     /// (`Grand-Theft-Auto-III/gta3.exe`, i386, 172 imports).
     /// Skips silently on hosts without the game files. Verifies
     /// header parse, W^X load plan, full import enumeration via a
-    /// recording resolver, HIGHLOW reloc count, and TLS listing —
+    /// recording resolver, HIGHLOW reloc count, and TLS listing ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â
     /// i.e. everything short of executing 32-bit code (which needs
     /// a WoW64 thunk layer this 64-bit kernel deliberately lacks;
     /// the kernel rejects `!is_64` images cleanly).
@@ -1204,7 +1237,7 @@ mod tests {
         // Nonzero delta walks all 531 blocks (69,344 HIGHLOW +
         // 270 ABSOLUTE) but the directory tail contains 13
         // HIGHLOW fixups targeting pages beyond SizeOfImage
-        // (0x583000..0x586742 — junk/packing artifact, never
+        // (0x583000..0x586742 ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â junk/packing artifact, never
         // reached on Windows because delta is always 0 here).
         // The loader must fail closed with a clean status, not
         // walk off the image.
@@ -1303,7 +1336,7 @@ mod tests {
         let nt_info = parse_pe(&nt_file).unwrap();
         let mut nt_mem = materialize(&nt_file, &nt_info);
         // 32-bit thunk kernel32 (the DLL GTA3 actually binds to).
-        let mut k32_32_file = [0u8; 0x2000];
+        let mut k32_32_file = [0u8; 0x4000];
         crate::synthetic32::build_kernel32_32_image(&mut k32_32_file, 0x1004).unwrap();
         let k32_32_info = parse_pe(&k32_32_file).unwrap();
         let mut k32_32_mem = materialize(&k32_32_file, &k32_32_info);
@@ -1324,7 +1357,7 @@ mod tests {
         crate::synthetic::build_user32_image(&mut u32_file).unwrap();
         let u32_info = parse_pe(&u32_file).unwrap();
         let mut u32_mem = materialize(&u32_file, &u32_info);
-        let mut u32_32_file = [0u8; 0x1E00];
+        let mut u32_32_file = [0u8; 0x2800];
         crate::synthetic32::build_user32_32_image(&mut u32_32_file).unwrap();
         let u32_32_info = parse_pe(&u32_32_file).unwrap();
         let mut u32_32_mem = materialize(&u32_32_file, &u32_32_info);
@@ -1349,8 +1382,11 @@ mod tests {
         }
         let (mss_info, mut mss_mem) =
             stub_dll!(mss_file, crate::synthetic32::build_mss32_32_image, 0xF00);
-        let (adv_info, mut adv_mem) =
-            stub_dll!(adv_file, crate::synthetic32::build_advapi32_32_image, 0x800);
+        let (adv_info, mut adv_mem) = stub_dll!(
+            adv_file,
+            crate::synthetic32::build_advapi32_32_image,
+            0x1200
+        );
         let (ole_info, mut ole_mem) =
             stub_dll!(ole_file, crate::synthetic32::build_ole32_32_image, 0xC00);
         let (wmm_info, mut wmm_mem) =
@@ -1361,6 +1397,20 @@ mod tests {
             stub_dll!(di_file, crate::synthetic32::build_dinput8_32_image, 0x800);
         let (d3_info, mut d3_mem) =
             stub_dll!(d3_file, crate::synthetic32::build_d3d8_32_image, 0x1A00);
+        // GTA: San Andreas DLLs (ordinal-only + named stubs).
+        let (ws2_info, mut ws2_mem) =
+            stub_dll!(ws2_file, crate::synthetic32::build_ws2_32_image, 0x800);
+        let (d9_info, mut d9_mem) = stub_dll!(d9_file, crate::synthetic32::build_d3d9_image, 0x800);
+        let (ds_info, mut ds_mem) =
+            stub_dll!(ds_file, crate::synthetic32::build_dsound_image, 0x800);
+        let (xi_info, mut xi_mem) =
+            stub_dll!(xi_file, crate::synthetic32::build_xinput1_3_image, 0x800);
+        let (eax_info, mut eax_mem) =
+            stub_dll!(eax_file, crate::synthetic32::build_eax_image, 0x800);
+        let (gdi_info, mut gdi_mem) =
+            stub_dll!(gdi_file, crate::synthetic32::build_gdi32_image, 0x800);
+        let (ovf_info, mut ovf_mem) =
+            stub_dll!(ovf_file, crate::synthetic32::build_vorbisfile_image, 0x800);
         let mut mss_mem_v = SliceMem {
             base: mss_info.image_base,
             data: &mut mss_mem,
@@ -1389,129 +1439,169 @@ mod tests {
             base: d3_info.image_base,
             data: &mut d3_mem,
         };
+        let mut ws2_mem_v = SliceMem {
+            base: ws2_info.image_base,
+            data: &mut ws2_mem,
+        };
+        let mut d9_mem_v = SliceMem {
+            base: d9_info.image_base,
+            data: &mut d9_mem,
+        };
+        let mut ds_mem_v = SliceMem {
+            base: ds_info.image_base,
+            data: &mut ds_mem,
+        };
+        let mut xi_mem_v = SliceMem {
+            base: xi_info.image_base,
+            data: &mut xi_mem,
+        };
+        let mut eax_mem_v = SliceMem {
+            base: eax_info.image_base,
+            data: &mut eax_mem,
+        };
+        let mut gdi_mem_v = SliceMem {
+            base: gdi_info.image_base,
+            data: &mut gdi_mem,
+        };
+        let mut ovf_mem_v = SliceMem {
+            base: ovf_info.image_base,
+            data: &mut ovf_mem,
+        };
+        // Uniform DLL registry: (name, base, export dir, mem). kernel32 and
+        // user32 each register both the 64-bit and 32-bit thunk variants;
+        // either is acceptable for the scoreboard.
+        let mut registry: Vec<(&str, u64, DataDirectory, SliceMem)> = Vec::from([
+            (
+                "kernel32.dll",
+                k32_info.image_base,
+                k32_info.directories[img::DIRECTORY_EXPORT],
+                k32_mem_v,
+            ),
+            (
+                "kernel32.dll",
+                k32_32_info.image_base,
+                k32_32_info.directories[img::DIRECTORY_EXPORT],
+                k32_32_mem_v,
+            ),
+            (
+                "user32.dll",
+                u32_info.image_base,
+                u32_info.directories[img::DIRECTORY_EXPORT],
+                u32_mem_v,
+            ),
+            (
+                "user32.dll",
+                u32_32_info.image_base,
+                u32_32_info.directories[img::DIRECTORY_EXPORT],
+                u32_32_mem_v,
+            ),
+            (
+                "mss32.dll",
+                mss_info.image_base,
+                mss_info.directories[img::DIRECTORY_EXPORT],
+                mss_mem_v,
+            ),
+            (
+                "advapi32.dll",
+                adv_info.image_base,
+                adv_info.directories[img::DIRECTORY_EXPORT],
+                adv_mem_v,
+            ),
+            (
+                "ole32.dll",
+                ole_info.image_base,
+                ole_info.directories[img::DIRECTORY_EXPORT],
+                ole_mem_v,
+            ),
+            (
+                "winmm.dll",
+                wmm_info.image_base,
+                wmm_info.directories[img::DIRECTORY_EXPORT],
+                wmm_mem_v,
+            ),
+            (
+                "ddraw.dll",
+                dd_info.image_base,
+                dd_info.directories[img::DIRECTORY_EXPORT],
+                dd_mem_v,
+            ),
+            (
+                "dinput8.dll",
+                di_info.image_base,
+                di_info.directories[img::DIRECTORY_EXPORT],
+                di_mem_v,
+            ),
+            (
+                "d3d8.dll",
+                d3_info.image_base,
+                d3_info.directories[img::DIRECTORY_EXPORT],
+                d3_mem_v,
+            ),
+            (
+                "ntdll.dll",
+                nt_info.image_base,
+                nt_info.directories[img::DIRECTORY_EXPORT],
+                nt_mem_v,
+            ),
+            (
+                "ws2_32.dll",
+                ws2_info.image_base,
+                ws2_info.directories[img::DIRECTORY_EXPORT],
+                ws2_mem_v,
+            ),
+            (
+                "d3d9.dll",
+                d9_info.image_base,
+                d9_info.directories[img::DIRECTORY_EXPORT],
+                d9_mem_v,
+            ),
+            (
+                "dsound.dll",
+                ds_info.image_base,
+                ds_info.directories[img::DIRECTORY_EXPORT],
+                ds_mem_v,
+            ),
+            (
+                "xinput1_3.dll",
+                xi_info.image_base,
+                xi_info.directories[img::DIRECTORY_EXPORT],
+                xi_mem_v,
+            ),
+            (
+                "eax.dll",
+                eax_info.image_base,
+                eax_info.directories[img::DIRECTORY_EXPORT],
+                eax_mem_v,
+            ),
+            (
+                "gdi32.dll",
+                gdi_info.image_base,
+                gdi_info.directories[img::DIRECTORY_EXPORT],
+                gdi_mem_v,
+            ),
+            (
+                "vorbisfile.dll",
+                ovf_info.image_base,
+                ovf_info.directories[img::DIRECTORY_EXPORT],
+                ovf_mem_v,
+            ),
+        ]);
         let mut resolved: Vec<(String, String)> = Vec::new();
         for (dll, name) in &seen {
-            let hit = if dll.eq_ignore_ascii_case("kernel32.dll") {
-                find_export(
-                    &mut k32_mem_v,
-                    k32_info.image_base,
-                    k32_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-                    || find_export(
-                        &mut k32_32_mem_v,
-                        k32_32_info.image_base,
-                        k32_32_info.directories[img::DIRECTORY_EXPORT],
-                        name,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some()
-            } else if dll.eq_ignore_ascii_case("user32.dll") {
-                find_export(
-                    &mut u32_mem_v,
-                    u32_info.image_base,
-                    u32_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-                    || find_export(
-                        &mut u32_32_mem_v,
-                        u32_32_info.image_base,
-                        u32_32_info.directories[img::DIRECTORY_EXPORT],
-                        name,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some()
-            } else if dll.eq_ignore_ascii_case("mss32.dll") {
-                find_export(
-                    &mut mss_mem_v,
-                    mss_info.image_base,
-                    mss_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("advapi32.dll") {
-                find_export(
-                    &mut adv_mem_v,
-                    adv_info.image_base,
-                    adv_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("ole32.dll") {
-                find_export(
-                    &mut ole_mem_v,
-                    ole_info.image_base,
-                    ole_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("winmm.dll") {
-                find_export(
-                    &mut wmm_mem_v,
-                    wmm_info.image_base,
-                    wmm_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("ddraw.dll") {
-                find_export(
-                    &mut dd_mem_v,
-                    dd_info.image_base,
-                    dd_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("dinput8.dll") {
-                find_export(
-                    &mut di_mem_v,
-                    di_info.image_base,
-                    di_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("d3d8.dll") {
-                find_export(
-                    &mut d3_mem_v,
-                    d3_info.image_base,
-                    d3_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else if dll.eq_ignore_ascii_case("ntdll.dll") {
-                find_export(
-                    &mut nt_mem_v,
-                    nt_info.image_base,
-                    nt_info.directories[img::DIRECTORY_EXPORT],
-                    name,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            } else {
-                false
-            };
+            let ordinal: Option<u16> = name.strip_prefix('#').and_then(|s| s.parse().ok());
+            let hit = registry.iter_mut().any(|(dname, base, dir, mem)| {
+                if !dname.eq_ignore_ascii_case(dll) {
+                    return false;
+                }
+                if let Some(o) = ordinal {
+                    find_export_ordinal(mem, *base, *dir, o)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                } else {
+                    find_export(mem, *base, *dir, name).ok().flatten().is_some()
+                }
+            });
             if hit {
                 resolved.push((dll.clone(), name.clone()));
             }
@@ -1546,15 +1636,15 @@ mod tests {
         // Baseline at audit time: 5 legacy (CloseHandle, ExitProcess,
         // GetStdHandle, ReadFile, WriteFile) + 3 added with the
         // GetTickCount/ids/last-error expansion = 8; Batch-A
-        // (64-bit) expansion → 33. The 32-bit thunk DLL adds the
+        // (64-bit) expansion ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ 33. The 32-bit thunk DLL adds the
         // remaining GTA kernel32 names (incl. honest-fail stubs):
         // all 66 kernel32 imports now resolve by name. USER32
         // milestone: synthetic user32 (64-bit + 32-bit thunk) adds
-        // all 37 GTA user32 imports by name → 103/172. Stub-DLL
+        // all 37 GTA user32 imports by name ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ 103/172. Stub-DLL
         // milestone: synthetic mss32 (56) + advapi32 (3) + ole32 (3)
-        // + winmm (4) + ddraw/dinput8/d3d8 (1 each) → **172/172**:
+        // + winmm (4) + ddraw/dinput8/d3d8 (1 each) ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ **172/172**:
         // every GTA III import resolves by name against the
-        // synthetic DLL set (resolution ≠ implementation — stubs
+        // synthetic DLL set (resolution ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â  implementation ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â stubs
         // are honest-fail/log-only where noted) .
         assert_eq!(resolved.len(), 172);
         for want in ["GetCurrentProcess", "GetLastError", "SetLastError"] {
@@ -1563,5 +1653,357 @@ mod tests {
                 "expected {want} resolved: {resolved:?}"
             );
         }
+    }
+
+    /// GTA: San Andreas ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â parse `gta-sa.exe` (if present) and verify the
+    /// header facts from the audit (target/GTASA_AUDIT.md). Skips
+    /// silently when the game files are absent (copyrighted, gitignored).
+    #[test]
+    fn gtasa_real_image_parses_plans_and_resolves_imports() {
+        let path = std::env::var("GTASA_EXE").unwrap_or_else(|_| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../GTA-San-Andreas/gta-sa.exe").to_string()
+        });
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let info = parse_pe(&bytes).expect("gta-sa.exe headers parse");
+        assert!(!info.is_64);
+        assert_eq!(info.machine, img::MACHINE_I386);
+        assert_eq!(info.image_base, 0x0040_0000);
+        assert_eq!(info.entry_rva, 0x00458DB8);
+        assert_eq!(info.section_count, 8);
+        assert_eq!(info.subsystem, 2); // GUI
+        let plan = load_plan(&info).expect("gta-sa W^X plan");
+        assert_eq!(plan.segment_count, 8);
+        let mut img = materialize(&bytes, &info);
+        let mut seen: Vec<(String, String)> = Vec::new();
+        {
+            let mut mem = SliceMem {
+                base: info.image_base,
+                data: &mut img,
+            };
+            let mut recorder = |dll: &str, imp: ImportRef| -> KernelResult<u64> {
+                let label = match imp {
+                    ImportRef::Name(ref buf, len) => {
+                        String::from_utf8_lossy(&buf[..len]).into_owned()
+                    }
+                    ImportRef::Ordinal(o) => {
+                        let mut s = String::from("#");
+                        s.push_str(&o.to_string());
+                        s
+                    }
+                };
+                seen.push((dll.to_string(), label));
+                Ok(0x0050_0000)
+            };
+            let n = resolve_imports_ex(
+                &mut mem,
+                info.image_base,
+                info.directories[img::DIRECTORY_IMPORT],
+                &mut recorder,
+                false,
+            )
+            .expect("enumerate gta-sa imports");
+            assert_eq!(n, 221);
+            // TLS: none in gta-sa.exe (audit).
+            let (_cbs, tn) = tls_callbacks_ex(
+                &mut mem,
+                info.image_base,
+                info.directories[img::DIRECTORY_TLS],
+                false,
+            )
+            .expect("gta-sa TLS listing");
+            assert_eq!(tn, 0);
+        }
+        for (want_dll, want_name) in [
+            ("d3d9.dll", "Direct3DCreate9"),
+            ("DINPUT8.dll", "DirectInput8Create"),
+            ("DDRAW.dll", "DirectDrawCreateEx"),
+            ("vorbisfile.dll", "ov_open_callbacks"),
+            ("KERNEL32.dll", "CreateFileA"),
+            ("USER32.dll", "CreateWindowExA"),
+            ("WS2_32.dll", "#23"),
+        ] {
+            assert!(
+                seen.iter()
+                    .any(|(d, n)| d.eq_ignore_ascii_case(want_dll) && n == want_name),
+                "missing import {want_dll}!{want_name}"
+            );
+        }
+    }
+
+    /// GTA: San Andreas import scoreboard: all 221 imports of the real
+    /// `gta-sa.exe` resolve against the synthetic DLL set. Skips
+    /// silently when the game is absent. Winning milestones:
+    ///   * d3d9.dll synthetic (Direct3DCreate9) added for SA,
+    ///   * ws2_32/dsound/xinput1_3/eax ordinal stubs added,
+    ///   * kernel32/user32 extended with the 74/9 SA-missing exports,
+    ///   * advapi32 extended with RegCreateKeyExA/RegOpenKeyA/RegSetValueExA,
+    ///   * gdi32 DeleteObject, vorbisfile 7 exports.
+    /// Resolution != implementation (stubs are honest-fail/log-only where
+    /// noted); this is the bring-up metric like the GTA III scoreboard.
+    #[test]
+    fn gtasa_import_scoreboard_against_synthetics() {
+        let path = std::env::var("GTASA_EXE").unwrap_or_else(|_| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../GTA-San-Andreas/gta-sa.exe").to_string()
+        });
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let info = parse_pe(&bytes).expect("gta-sa headers");
+        let mut img = materialize(&bytes, &info);
+        let mut seen: Vec<(String, String)> = Vec::new();
+        {
+            let mut mem = SliceMem {
+                base: info.image_base,
+                data: &mut img,
+            };
+            let mut recorder = |dll: &str, imp: ImportRef| -> KernelResult<u64> {
+                let label = match imp {
+                    ImportRef::Name(ref buf, len) => {
+                        String::from_utf8_lossy(&buf[..len]).into_owned()
+                    }
+                    ImportRef::Ordinal(o) => {
+                        let mut s = String::from("#");
+                        s.push_str(&o.to_string());
+                        s
+                    }
+                };
+                seen.push((dll.to_string(), label));
+                Ok(0x0050_0000)
+            };
+            let n = resolve_imports_ex(
+                &mut mem,
+                info.image_base,
+                info.directories[img::DIRECTORY_IMPORT],
+                &mut recorder,
+                false,
+            )
+            .expect("enumerate gta-sa imports");
+            assert_eq!(n, 221);
+        }
+        // Materialize synthetic system DLLs.
+        macro_rules! mk {
+            ($builder:path, $size:expr) => {{
+                let mut f = [0u8; $size];
+                $builder(&mut f).unwrap();
+                let inf = parse_pe(&f).unwrap();
+                let m = materialize(&f, &inf);
+                (inf, m)
+            }};
+        }
+        let (k32_info, mut k32_mem) = mk!(crate::synthetic::build_kernel32_image, 8192);
+        let mut k32_32_file = [0u8; 0x4000];
+        crate::synthetic32::build_kernel32_32_image(&mut k32_32_file, 0x1004).unwrap();
+        let k32_32_info = parse_pe(&k32_32_file).unwrap();
+        let mut k32_32_mem = materialize(&k32_32_file, &k32_32_info);
+        let (nt_info, mut nt_mem) = mk!(crate::synthetic::build_ntdll_image, 8192);
+        let (u32_info, mut u32_mem) = mk!(crate::synthetic::build_user32_image, 8192);
+        let (u32_32_info, mut u32_32_mem) = mk!(crate::synthetic32::build_user32_32_image, 0x2800);
+        let (mss_info, mut mss_mem) = mk!(crate::synthetic32::build_mss32_32_image, 0xF00);
+        let (adv_info, mut adv_mem) = mk!(crate::synthetic32::build_advapi32_32_image, 0x1200);
+        let (ole_info, mut ole_mem) = mk!(crate::synthetic32::build_ole32_32_image, 0xC00);
+        let (wmm_info, mut wmm_mem) = mk!(crate::synthetic32::build_winmm_32_image, 0x800);
+        let (dd_info, mut dd_mem) = mk!(crate::synthetic32::build_ddraw_32_image, 0xA00);
+        let (di_info, mut di_mem) = mk!(crate::synthetic32::build_dinput8_32_image, 0x800);
+        let (d3_info, mut d3_mem) = mk!(crate::synthetic32::build_d3d8_32_image, 0x1A00);
+        let (ws2_info, mut ws2_mem) = mk!(crate::synthetic32::build_ws2_32_image, 0x800);
+        let (d9_info, mut d9_mem) = mk!(crate::synthetic32::build_d3d9_image, 0x800);
+        let (ds_info, mut ds_mem) = mk!(crate::synthetic32::build_dsound_image, 0x800);
+        let (xi_info, mut xi_mem) = mk!(crate::synthetic32::build_xinput1_3_image, 0x800);
+        let (eax_info, mut eax_mem) = mk!(crate::synthetic32::build_eax_image, 0x800);
+        let (gdi_info, mut gdi_mem) = mk!(crate::synthetic32::build_gdi32_image, 0x800);
+        let (ovf_info, mut ovf_mem) = mk!(crate::synthetic32::build_vorbisfile_image, 0x800);
+
+        let mut mems: Vec<(&str, u64, DataDirectory, SliceMem)> = Vec::new();
+        mems.push((
+            "kernel32.dll",
+            k32_info.image_base,
+            k32_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: k32_info.image_base,
+                data: &mut k32_mem,
+            },
+        ));
+        mems.push((
+            "kernel32.dll",
+            k32_32_info.image_base,
+            k32_32_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: k32_32_info.image_base,
+                data: &mut k32_32_mem,
+            },
+        ));
+        mems.push((
+            "user32.dll",
+            u32_info.image_base,
+            u32_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: u32_info.image_base,
+                data: &mut u32_mem,
+            },
+        ));
+        mems.push((
+            "user32.dll",
+            u32_32_info.image_base,
+            u32_32_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: u32_32_info.image_base,
+                data: &mut u32_32_mem,
+            },
+        ));
+        mems.push((
+            "mss32.dll",
+            mss_info.image_base,
+            mss_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: mss_info.image_base,
+                data: &mut mss_mem,
+            },
+        ));
+        mems.push((
+            "advapi32.dll",
+            adv_info.image_base,
+            adv_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: adv_info.image_base,
+                data: &mut adv_mem,
+            },
+        ));
+        mems.push((
+            "ole32.dll",
+            ole_info.image_base,
+            ole_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: ole_info.image_base,
+                data: &mut ole_mem,
+            },
+        ));
+        mems.push((
+            "winmm.dll",
+            wmm_info.image_base,
+            wmm_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: wmm_info.image_base,
+                data: &mut wmm_mem,
+            },
+        ));
+        mems.push((
+            "ddraw.dll",
+            dd_info.image_base,
+            dd_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: dd_info.image_base,
+                data: &mut dd_mem,
+            },
+        ));
+        mems.push((
+            "dinput8.dll",
+            di_info.image_base,
+            di_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: di_info.image_base,
+                data: &mut di_mem,
+            },
+        ));
+        mems.push((
+            "d3d8.dll",
+            d3_info.image_base,
+            d3_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: d3_info.image_base,
+                data: &mut d3_mem,
+            },
+        ));
+        mems.push((
+            "ws2_32.dll",
+            ws2_info.image_base,
+            ws2_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: ws2_info.image_base,
+                data: &mut ws2_mem,
+            },
+        ));
+        mems.push((
+            "d3d9.dll",
+            d9_info.image_base,
+            d9_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: d9_info.image_base,
+                data: &mut d9_mem,
+            },
+        ));
+        mems.push((
+            "dsound.dll",
+            ds_info.image_base,
+            ds_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: ds_info.image_base,
+                data: &mut ds_mem,
+            },
+        ));
+        mems.push((
+            "xinput1_3.dll",
+            xi_info.image_base,
+            xi_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: xi_info.image_base,
+                data: &mut xi_mem,
+            },
+        ));
+        mems.push((
+            "eax.dll",
+            eax_info.image_base,
+            eax_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: eax_info.image_base,
+                data: &mut eax_mem,
+            },
+        ));
+        mems.push((
+            "gdi32.dll",
+            gdi_info.image_base,
+            gdi_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: gdi_info.image_base,
+                data: &mut gdi_mem,
+            },
+        ));
+        mems.push((
+            "vorbisfile.dll",
+            ovf_info.image_base,
+            ovf_info.directories[img::DIRECTORY_EXPORT],
+            SliceMem {
+                base: ovf_info.image_base,
+                data: &mut ovf_mem,
+            },
+        ));
+
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for (dll, name) in &seen {
+            let ordinal: Option<u16> = name.strip_prefix('#').and_then(|s| s.parse().ok());
+            let hit = mems.iter_mut().any(|(dname, base, dir, mem)| {
+                if !dname.eq_ignore_ascii_case(dll) {
+                    return false;
+                }
+                if let Some(o) = ordinal {
+                    find_export_ordinal(mem, *base, *dir, o)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                } else {
+                    find_export(mem, *base, *dir, name).ok().flatten().is_some()
+                }
+            });
+            if hit {
+                resolved.push((dll.clone(), name.clone()));
+            }
+        }
+        std::eprintln!(
+            "GTASA_SCOREBOARD resolved={}/221 {:?}",
+            resolved.len(),
+            resolved
+        );
+        assert_eq!(resolved.len(), 221, "SA import scoreboard regressed");
     }
 }

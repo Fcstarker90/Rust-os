@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Rust-nightly-0C0C0D?logo=rust&logoColor=FF6B1A" alt="Rust nightly">
   <img src="https://img.shields.io/badge/platform-x86_64%20UEFI-B88CFF" alt="x86_64 UEFI">
   <img src="https://img.shields.io/badge/boot-QEMU%2FOVMF%20verified-2ea043" alt="Boot verified under QEMU/OVMF">
-  <img src="https://img.shields.io/badge/host%20tests-579%20passing-2ea043" alt="Host tests passing">
+  <img src="https://img.shields.io/badge/host%20tests-595%20passing-2ea043" alt="Host tests passing">
   <img src="https://img.shields.io/badge/status-v1.0%20complete%20·%20GTA%20III%20playable-2ea043" alt="Status">
 </p>
 

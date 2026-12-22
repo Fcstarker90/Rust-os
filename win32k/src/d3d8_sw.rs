@@ -652,7 +652,12 @@ impl D3d8State {
         for (i, t) in self.textures.iter().enumerate() {
             // Never evict a texture that is actively bound/drawn this frame
             // (font/splash/menu are re-bound every frame and must stay).
-            if t.used && t.pool_len > 0 && (i + 1) as usize != cur && !t.frame_used && t.last_used < best_tick {
+            if t.used
+                && t.pool_len > 0
+                && (i + 1) as usize != cur
+                && !t.frame_used
+                && t.last_used < best_tick
+            {
                 best_tick = t.last_used;
                 best = Some(i);
             }
@@ -1588,7 +1593,10 @@ impl D3d8State {
             let light_rgb = [255i64, 255, 255]; // default white directional light
             let (ldx, ldy, ldz) = (self.light_dir[0], self.light_dir[1], self.light_dir[2]);
             let dot = |nx: i64, ny: i64, nz: i64| {
-                let d = (nx as i128 * ldx as i128 + ny as i128 * ldy as i128 + nz as i128 * ldz as i128) >> 32;
+                let d = (nx as i128 * ldx as i128
+                    + ny as i128 * ldy as i128
+                    + nz as i128 * ldz as i128)
+                    >> 32;
                 d.clamp(0, Q16_ONE as i128) as i64
             };
             let ia = dot(a.nx, a.ny, a.nz);
@@ -1596,9 +1604,12 @@ impl D3d8State {
             let ic = dot(c.nx, c.ny, c.nz);
             let lit = |v: &[u32; 4], int: i64| -> [u32; 4] {
                 [
-                    ((v[0] as i64 * (ambient[0] + int * light_rgb[0] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
-                    ((v[1] as i64 * (ambient[1] + int * light_rgb[1] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
-                    ((v[2] as i64 * (ambient[2] + int * light_rgb[2] / Q16_ONE as i64)) / 255).clamp(0, 255) as u32,
+                    ((v[0] as i64 * (ambient[0] + int * light_rgb[0] / Q16_ONE as i64)) / 255)
+                        .clamp(0, 255) as u32,
+                    ((v[1] as i64 * (ambient[1] + int * light_rgb[1] / Q16_ONE as i64)) / 255)
+                        .clamp(0, 255) as u32,
+                    ((v[2] as i64 * (ambient[2] + int * light_rgb[2] / Q16_ONE as i64)) / 255)
+                        .clamp(0, 255) as u32,
                     v[3],
                 ]
             };
@@ -2344,7 +2355,9 @@ mod tests {
         }
         let slot = st.vbs[(a - 1) as usize];
         assert!(slot.used, "bound VB must survive eviction pressure");
-        assert!(vb_pool[slot.pool_off..slot.pool_off + 64].iter().all(|&b| b == 0xAA));
+        assert!(vb_pool[slot.pool_off..slot.pool_off + 64]
+            .iter()
+            .all(|&b| b == 0xAA));
     }
 
     #[test]

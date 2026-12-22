@@ -245,7 +245,11 @@ impl MouseState {
         let overflow = b0 & 0xC0 != 0;
         let sign_x = if b0 & 0x10 != 0 { -256 } else { 0 };
         let sign_y = if b0 & 0x20 != 0 { -256 } else { 0 };
-        let dx = if overflow { 0 } else { sign_x + self.buf[1] as i32 };
+        let dx = if overflow {
+            0
+        } else {
+            sign_x + self.buf[1] as i32
+        };
         let dy = if overflow {
             0
         } else {

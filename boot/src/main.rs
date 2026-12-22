@@ -414,9 +414,7 @@ fn query_gop(bs: *mut u8) -> GopResult {
             };
             if bootinfo::gop_mode_is_usable(fmt, pitch_px, w) {
                 let score = gop_mode_score(w, h);
-                let better = best
-                    .map(|(bs, _, _, _, _)| score > bs)
-                    .unwrap_or(true);
+                let better = best.map(|(bs, _, _, _, _)| score > bs).unwrap_or(true);
                 if better {
                     best = Some((score, mode, w, h, fmt));
                     serial::write_str("NTOS bootloader: GOP candidate mode=");

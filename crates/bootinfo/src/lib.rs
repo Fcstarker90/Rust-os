@@ -20,10 +20,10 @@ pub const BOOT_INFO_VERSION: u32 = 1;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
-    Rgb = 0,      // PixelRedGreenBlueReserved8BitPerColor
-    Bgr = 1,      // PixelBlueGreenRedReserved8BitPerColor (kernel word 0x00RRGGBB)
-    Bitmask = 2,  // PixelBitMask
-    BltOnly = 3,  // PixelBltOnly (no usable framebuffer)
+    Rgb = 0,     // PixelRedGreenBlueReserved8BitPerColor
+    Bgr = 1,     // PixelBlueGreenRedReserved8BitPerColor (kernel word 0x00RRGGBB)
+    Bitmask = 2, // PixelBitMask
+    BltOnly = 3, // PixelBltOnly (no usable framebuffer)
     Unknown = 4,
 }
 
@@ -539,11 +539,7 @@ pub fn gop_mode_is_desktop(
 /// still exposing a valid linear `FrameBufferBase`. The actual format is
 /// carried in `BootInfo.framebuffer_pixel_format` so the kernel can handle
 /// it; `fb_base != 0` is validated separately before use.
-pub fn gop_mode_is_usable(
-    pixel_format: u32,
-    pixels_per_scanline: u32,
-    width: u32,
-) -> bool {
+pub fn gop_mode_is_usable(pixel_format: u32, pixels_per_scanline: u32, width: u32) -> bool {
     // Reject BltOnly-with-invalid-geometry and Unknown-only-as-a-last-resort
     // is handled by the caller preferring scored modes; here we only gate
     // on geometry since fb_base validity is checked by the bootloader.

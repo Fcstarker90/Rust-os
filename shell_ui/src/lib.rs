@@ -372,9 +372,8 @@ pub fn composite_dirty(
                         let mx = (xx as u64 * mw as u64 / src_w as u64) as usize;
                         let my = (yy as u64 * mh as u64 / src_h as u64) as usize;
                         if let Some(&mp) = mica_buf.get(my * mw as usize + mx) {
-                            let blend = |s: u8, m: u8| -> u8 {
-                                (s as u32 + m as u32 * inv / 255) as u8
-                            };
+                            let blend =
+                                |s: u8, m: u8| -> u8 { (s as u32 + m as u32 * inv / 255) as u8 };
                             dst[off] = blend(px.blue, (mp & 0xFF) as u8);
                             dst[off + 1] = blend(px.green, ((mp >> 8) & 0xFF) as u8);
                             dst[off + 2] = blend(px.red, ((mp >> 16) & 0xFF) as u8);
@@ -479,7 +478,16 @@ mod tests {
             blue: 0,
             alpha: 128,
         }; 4];
-        let n = composite_dirty(&src, 4, 4, 1, &mut dst, 16, &[(0, 0, 4, 1)], Some((&mica, 2, 1)));
+        let n = composite_dirty(
+            &src,
+            4,
+            4,
+            1,
+            &mut dst,
+            16,
+            &[(0, 0, 4, 1)],
+            Some((&mica, 2, 1)),
+        );
         assert_eq!(n, 4);
         // x=0,1 sample mica[0] (B=0x30,G=0x20,R=0x10): blend = 0 + m*127/255
         assert_eq!(dst[0], (0x30u32 * 127 / 255) as u8);
@@ -610,7 +618,8 @@ mod tests {
             shell.pointer_moved(300, 100);
             let o = shell.render();
             assert_eq!(
-                o.count, 0,
+                o.count,
+                0,
                 "empty-wallpaper move must not redraw: {:?}",
                 &o.rects[..o.count]
             );
@@ -625,7 +634,8 @@ mod tests {
             shell.pointer_moved(70, 66); // move within same icon
             let o = shell.render();
             assert_eq!(
-                o.count, 0,
+                o.count,
+                0,
                 "move within hovered icon must not redraw: {:?}",
                 &o.rects[..o.count]
             );
@@ -640,7 +650,8 @@ mod tests {
             shell.pointer_moved(420, 60);
             let o = shell.render();
             assert_eq!(
-                o.count, 0,
+                o.count,
+                0,
                 "empty move after unhover must not redraw: {:?}",
                 &o.rects[..o.count]
             );

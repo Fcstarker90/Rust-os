@@ -26,9 +26,9 @@ pub trait VaMem {
 }
 
 pub use pe::{
-    apply_relocations, build_call_trampoline, find_export, load_plan, parse_pe, resolve_imports,
-    resolve_imports_ex, rva_to_offset, section_protection, tls_callbacks, tls_callbacks_ex,
-    ImportRef, LoadPlan, LoadSegment, PeInfo,
+    apply_relocations, build_call_trampoline, find_export, find_export_ordinal, load_plan,
+    parse_pe, resolve_imports, resolve_imports_ex, rva_to_offset, section_protection,
+    tls_callbacks, tls_callbacks_ex, ImportRef, LoadPlan, LoadSegment, PeInfo,
 };
 
 /// Subsystem name (scaffold marker kept from Phase 0).

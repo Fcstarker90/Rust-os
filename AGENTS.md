@@ -97,7 +97,7 @@ All commands run from repo root.
 # NOTE: On Windows hosts with MinGW64 (no MSVC link.exe), use `+nightly-x86_64-pc-windows-gnu`
 # (installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`). Replace with `+nightly` on MSVC hosts.
 
-# Host-testable pure crates (all 592 tests, incl. shell_ui; 594 with GTA:SA scoreboard tests)
+# Host-testable pure crates (all 595 tests, incl. shell_ui + GTA:SA scoreboard tests)
 cargo +nightly-x86_64-pc-windows-gnu test
 
 # Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)

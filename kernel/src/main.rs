@@ -3821,7 +3821,7 @@ impl ldr::VaMem for KernelVaMem {
 }
 
 #[repr(C, align(16))]
-struct PeBuffer([u8; 8192]);
+struct PeBuffer([u8; 0x4000]); // 16 KiB: sized for the SA-extended kernel32_32 image
 #[repr(C, align(16))]
 struct UserThreadStack([u8; 16 * 1024]);
 
@@ -3832,7 +3832,7 @@ struct UserStartInfo {
     teb_va: u64,
 }
 
-static mut TEST_PE: PeBuffer = PeBuffer([0; 8192]);
+static mut TEST_PE: PeBuffer = PeBuffer([0; 0x4000]);
 /// GTA3.EXE staging buffer (2.5 MiB; file is 2,383,872 bytes).
 static mut GTA3_FILE: [u8; 0x250000] = [0; 0x250000];
 static mut USER_THREAD_STACK: UserThreadStack = UserThreadStack([0; 16 * 1024]);
@@ -4257,8 +4257,10 @@ fn run_pe32_spike() {
             .expect("std handle");
 
         // --- Build + map the PE32 spike image ---
-        let spike_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let spike_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_wow64_spike_image(spike_mem).expect("build spike image");
         let mut flog = FrameLog::new();
         let root = alloc_logged_frame(&mut flog).expect("PML4 frame");
@@ -4420,8 +4422,10 @@ fn run_win32_test() {
         ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
 
         // Map synthetic 32-bit kernel32 first (no imports of its own).
-        let k32_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let k32_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_kernel32_32_image(k32_mem, std_handle).expect("build k32_32");
         let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             Err(ntabi::NtStatus::NOT_IMPLEMENTED)
@@ -4435,8 +4439,10 @@ fn run_win32_test() {
         let k32_base = k32_img.base;
 
         // Build + map the test exe with a kernel32-only resolver.
-        let exe_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let exe_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_win32_test_image(exe_mem).expect("build win32 test exe");
         let mut exe_resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             let name = match imp {
@@ -4652,8 +4658,10 @@ fn run_win32_gui_test() {
         let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             Err(ntabi::NtStatus::NOT_IMPLEMENTED)
         };
-        let k32_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let k32_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_kernel32_32_image(k32_mem, std_handle).expect("build k32_32 (gui)");
         let k32_img = load_image_into(root, &*k32_mem, &mut no_imports, &mut flog, true)
             .expect("load kernel32_32 (gui)");
@@ -4663,8 +4671,10 @@ fn run_win32_gui_test() {
         serial::write_u64_hex(k32_base);
         serial::write_str("\n");
 
-        let u32_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let u32_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_user32_32_image(u32_mem).expect("build user32_32");
         let u32_img = load_image_into(root, &*u32_mem, &mut no_imports, &mut flog, true)
             .expect("load user32_32");
@@ -4675,8 +4685,10 @@ fn run_win32_gui_test() {
         serial::write_str("\n");
 
         // Build + map the GUI test exe; resolver serves kernel32+user32.
-        let exe_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let exe_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_win32_gui_test_image(exe_mem).expect("build win32 gui test exe");
         let mut exe_resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             let name = match imp {
@@ -5050,8 +5062,10 @@ fn run_gta3_compat(force: bool) {
         });
 
         // Map the compat loader stub (DllMain sequence + GTA3 entry jump).
-        let stub_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let stub_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_gta3_loader_stub_image(stub_mem).expect("build loader stub");
         let stub_img = load_image_into(root, &*stub_mem, &mut no_imports, &mut flog, true)
             .expect("load loader stub");
@@ -5060,8 +5074,10 @@ fn run_gta3_compat(force: bool) {
         serial::write_str("\n");
 
         // Map the compat thread trampoline stub (worker entry point).
-        let tstub_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let tstub_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         ldr::synthetic32::build_compat_thread_stub_image(tstub_mem).expect("build thread stub");
         let tstub_img = load_image_into(root, &*tstub_mem, &mut no_imports, &mut flog, true)
             .expect("load thread stub");
@@ -5394,8 +5410,10 @@ fn run_dynamic_image(
         let k32_mem =
             core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(K32_BUF) as *mut u8, 8192);
         ldr::synthetic::build_kernel32_image(k32_mem).expect("build kernel32");
-        let exe_mem =
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEST_PE) as *mut u8, 8192);
+        let exe_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
         build_exe(exe_mem).expect("build exe image");
 
         // --- Process PML4 + shared kernel half ---
@@ -7932,168 +7950,65 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                                         fb_info.height as i32,
                                         0x000A_0A0C,
                                     );
-                                    serial::write_str("FB: clean dark boot frame (desktop owns framebuffer)\n");
+                                    serial::write_str(
+                                        "FB: clean dark boot frame (desktop owns framebuffer)\n",
+                                    );
                                 }
                                 if M11_DEBUG {
-                                let mut console = win32k::Console::new(&fb_info);
-                                console.fg = 0x00FF_FFFF;
-                                console.bg = 0x0000_0010;
-                                console.clear(&mut sink);
-                                // Border FIRST: console glyphs start at x=1
-                                // (cells are 8 px, glyph inset 1 px), so a
-                                // 0..2 px border painted afterwards would
-                                // erase the left column of the first glyph
-                                // (the "clipped at column 0" report).
-                                let w = fb_info.width as i32;
-                                let h = fb_info.height as i32;
-                                win32k::fill_rect(&mut sink, 0, 0, w, 2, 0x0000_FF00);
-                                win32k::fill_rect(&mut sink, 0, h - 2, w, 2, 0x0000_FF00);
-                                win32k::fill_rect(&mut sink, 0, 0, 2, h, 0x0000_FF00);
-                                win32k::fill_rect(&mut sink, w - 2, 0, 2, h, 0x0000_FF00);
-                                console
-                                    .write_str(&mut sink, "NTOS M11 framebuffer console\nREADY\n");
-                                // M13.2: WM-driven z-order compositing —
-                                // two overlapping visible windows painted
-                                // bottom-to-top over the console, then a
-                                // WM_PAINT dispatch to the focused window.
-                                // (FB_DIM_W/H stores moved above, unconditional.)
-                                {
-                                    let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
-                                    let _ = wm.register_class("NTOSWindow");
-                                    let w1 = wm.create_window(
-                                        "NTOSWindow",
-                                        "NTOS M13 WINDOW",
-                                        48,
-                                        48,
-                                        360,
-                                        220,
-                                        0,
-                                        0,
-                                        win32k::Hwnd::INVALID,
+                                    let mut console = win32k::Console::new(&fb_info);
+                                    console.fg = 0x00FF_FFFF;
+                                    console.bg = 0x0000_0010;
+                                    console.clear(&mut sink);
+                                    // Border FIRST: console glyphs start at x=1
+                                    // (cells are 8 px, glyph inset 1 px), so a
+                                    // 0..2 px border painted afterwards would
+                                    // erase the left column of the first glyph
+                                    // (the "clipped at column 0" report).
+                                    let w = fb_info.width as i32;
+                                    let h = fb_info.height as i32;
+                                    win32k::fill_rect(&mut sink, 0, 0, w, 2, 0x0000_FF00);
+                                    win32k::fill_rect(&mut sink, 0, h - 2, w, 2, 0x0000_FF00);
+                                    win32k::fill_rect(&mut sink, 0, 0, 2, h, 0x0000_FF00);
+                                    win32k::fill_rect(&mut sink, w - 2, 0, 2, h, 0x0000_FF00);
+                                    console.write_str(
+                                        &mut sink,
+                                        "NTOS M11 framebuffer console\nREADY\n",
                                     );
-                                    let w2 = wm.create_window(
-                                        "NTOSWindow",
-                                        "TOP WINDOW",
-                                        180,
-                                        140,
-                                        320,
-                                        190,
-                                        0,
-                                        0,
-                                        win32k::Hwnd::INVALID,
-                                    );
-                                    if let (Ok(h1), Ok(h2)) = (w1, w2) {
-                                        let _ = wm.show_window(h1, true);
-                                        let _ = wm.show_window(h2, true);
-                                        let focused = wm.focused();
-                                        let colors =
-                                            |win: &win32k::window::Window| win32k::WindowColors {
-                                                border: 0x00FF_FFFF,
-                                                title_bar: if win.hwnd == focused {
-                                                    0x0080_0080
-                                                } else {
-                                                    0x0060_6060
-                                                },
-                                                client: 0x0020_2020,
-                                                title_fg: 0x00FF_FFFF,
-                                            };
-                                        let (px, drawn) = win32k::composite(&mut sink, wm, &colors);
-                                        serial::write_str("M13: composited windows=");
-                                        serial::write_u64_dec(drawn as u64);
-                                        serial::write_str(" pixels=");
-                                        serial::write_u64_dec(px as u64);
-                                        serial::write_str("\n");
-                                        wm_smoke_done = true;
-                                        let queue = &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUE);
-                                        let _ = queue.post(win32k::Msg::new(
-                                            focused.get(),
-                                            win32k::queue::wm::PAINT,
+                                    // M13.2: WM-driven z-order compositing —
+                                    // two overlapping visible windows painted
+                                    // bottom-to-top over the console, then a
+                                    // WM_PAINT dispatch to the focused window.
+                                    // (FB_DIM_W/H stores moved above, unconditional.)
+                                    {
+                                        let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
+                                        let _ = wm.register_class("NTOSWindow");
+                                        let w1 = wm.create_window(
+                                            "NTOSWindow",
+                                            "NTOS M13 WINDOW",
+                                            48,
+                                            48,
+                                            360,
+                                            220,
                                             0,
                                             0,
-                                        ));
-                                        let mut msg = win32k::Msg::new(0, 0, 0, 0);
-                                        if queue.get_message(&mut msg) {
-                                            let proc: win32k::WndProc = kernel_wndproc;
-                                            let result =
-                                                proc(msg.hwnd, msg.message, msg.wparam, msg.lparam);
-                                            serial::write_str(
-                                                "WM: paint dispatched, wndproc result=",
-                                            );
-                                            serial::write_u64_dec(result as u64);
-                                            serial::write_str(" calls=");
-                                            serial::write_u64_dec(
-                                                WNDPROC_CALLS
-                                                    .load(core::sync::atomic::Ordering::Relaxed)
-                                                    as u64,
-                                            );
-                                            serial::write_str("\n");
-                                        }
-                                        // M13.3 shell loop (scripted input
-                                        // through the real Shell API +
-                                        // live IRQ-accumulated cursor):
-                                        // move → press (focus+drag) →
-                                        // drag → wild clamp → release,
-                                        // collecting damage, then repaint
-                                        // ONLY the damaged region.
-                                        {
-                                            let mut shell =
-                                                win32k::Shell::new(fb_info.width, fb_info.height);
-                                            let mut damage = win32k::DamageSet::new(
-                                                fb_info.width,
-                                                fb_info.height,
-                                            );
-                                            let step = |sh: &mut win32k::Shell,
-                                                        wm: &mut win32k::WindowManager,
-                                                        ds: &mut win32k::DamageSet,
-                                                        dx: i32,
-                                                        dy: i32,
-                                                        left: bool| {
-                                                let d = sh.on_pointer(
-                                                    wm,
-                                                    win32k::PointerDelta { dx, dy, left },
-                                                );
-                                                win32k::shell::Shell::add_damage(ds, d);
-                                            };
-                                            step(&mut shell, wm, &mut damage, -300, -180, false);
-                                            step(&mut shell, wm, &mut damage, 0, 0, true);
-                                            step(&mut shell, wm, &mut damage, 40, 30, true);
-                                            step(&mut shell, wm, &mut damage, -600, -500, true);
-                                            step(&mut shell, wm, &mut damage, 0, 0, false);
-                                            // Live IRQ cursor: fold the
-                                            // handler-accumulated position
-                                            // into the shell (delta form).
-                                            let (rx, ry) = (
-                                                MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
-                                                MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed),
-                                            );
-                                            let (ddx, ddy) = (
-                                                rx.wrapping_sub(shell.cursor_x),
-                                                ry.wrapping_sub(shell.cursor_y),
-                                            );
-                                            step(&mut shell, wm, &mut damage, ddx, ddy, false);
-                                            // Drain any real keyboard bytes
-                                            // (HEAD = consumer, TAIL = IRQ
-                                            // producer; bounded at 16).
-                                            let mut keys = 0u32;
-                                            let end = KEY_RING_TAIL
-                                                .load(core::sync::atomic::Ordering::Relaxed);
-                                            loop {
-                                                let head = KEY_RING_HEAD
-                                                    .load(core::sync::atomic::Ordering::Relaxed);
-                                                if head == end || keys >= 16 {
-                                                    break;
-                                                }
-                                                let c = (*core::ptr::addr_of!(KEY_RING))[head];
-                                                shell.on_key(c);
-                                                KEY_RING_HEAD.store(
-                                                    (head + 1) % 128,
-                                                    core::sync::atomic::Ordering::Release,
-                                                );
-                                                keys += 1;
-                                            }
-                                            let (rx2, ry2) = (shell.cursor_x, shell.cursor_y);
+                                            win32k::Hwnd::INVALID,
+                                        );
+                                        let w2 = wm.create_window(
+                                            "NTOSWindow",
+                                            "TOP WINDOW",
+                                            180,
+                                            140,
+                                            320,
+                                            190,
+                                            0,
+                                            0,
+                                            win32k::Hwnd::INVALID,
+                                        );
+                                        if let (Ok(h1), Ok(h2)) = (w1, w2) {
+                                            let _ = wm.show_window(h1, true);
+                                            let _ = wm.show_window(h2, true);
                                             let focused = wm.focused();
-                                            let colors2 = |win: &win32k::window::Window| {
+                                            let colors = |win: &win32k::window::Window| {
                                                 win32k::WindowColors {
                                                     border: 0x00FF_FFFF,
                                                     title_bar: if win.hwnd == focused {
@@ -8105,127 +8020,271 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                                                     title_fg: 0x00FF_FFFF,
                                                 }
                                             };
-                                            let nrects = damage.count() as u64;
-                                            let (repx, _touched) = win32k::composite_damage(
-                                                &mut sink,
-                                                wm,
-                                                &colors2,
-                                                damage.rects(),
-                                            );
-                                            damage.clear();
-                                            serial::write_str("M13.3: shell cursor=(");
-                                            serial::write_u64_dec(rx2 as u64);
-                                            serial::write_str(",");
-                                            serial::write_u64_dec(ry2 as u64);
-                                            serial::write_str(") focused=");
-                                            serial::write_u64_hex(focused.get() as u64);
-                                            serial::write_str(" damage_rects=");
-                                            serial::write_u64_dec(nrects);
-                                            serial::write_str(" repaint_px=");
-                                            serial::write_u64_dec(repx as u64);
-                                            serial::write_str(" keys=");
-                                            serial::write_u64_dec(keys as u64);
-                                            serial::write_str(" irq_cursor=(");
-                                            serial::write_u64_dec(rx as u64);
-                                            serial::write_str(",");
-                                            serial::write_u64_dec(ry as u64);
-                                            serial::write_str(") packets=");
-                                            serial::write_u64_dec(
-                                                MOUSE_PACKETS
-                                                    .load(core::sync::atomic::Ordering::Relaxed),
-                                            );
+                                            let (px, drawn) =
+                                                win32k::composite(&mut sink, wm, &colors);
+                                            serial::write_str("M13: composited windows=");
+                                            serial::write_u64_dec(drawn as u64);
+                                            serial::write_str(" pixels=");
+                                            serial::write_u64_dec(px as u64);
                                             serial::write_str("\n");
-                                            // M13.5+S7: launch the dedicated
-                                            // shell thread under scheduler
-                                            // control (main blocks here in
-                                            // the handshake until the phase
-                                            // finishes; tick preemption runs
-                                            // shell⇄hog meanwhile).
-                                            {
-                                                let sched =
-                                                    &mut *core::ptr::addr_of_mut!(SCHEDULER);
-                                                let _ = sched.add_thread(ke::ThreadId(7), 8, false);
-                                                let _ =
-                                                    sched.add_thread(ke::ThreadId(9), 12, false);
-                                                let _ = sched.block(ke::ThreadId(1));
-                                                let args =
-                                                    &mut *core::ptr::addr_of_mut!(SHELL_ARGS);
-                                                args.main_ctx =
-                                                    core::ptr::addr_of_mut!(SHELL_MAIN_CONTEXT);
-                                                args.wm = wm as *mut win32k::WindowManager;
-                                                args.fb_info = fb_info;
-                                                args.fb_mem = fb_mem_ptr;
-                                                let process =
-                                                    &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
-                                                let stack_slice = core::slice::from_raw_parts_mut(
-                                                    core::ptr::addr_of_mut!(SHELL_THREAD_STACK)
-                                                        as *mut u8,
-                                                    16 * 1024,
+                                            wm_smoke_done = true;
+                                            let queue =
+                                                &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUE);
+                                            let _ = queue.post(win32k::Msg::new(
+                                                focused.get(),
+                                                win32k::queue::wm::PAINT,
+                                                0,
+                                                0,
+                                            ));
+                                            let mut msg = win32k::Msg::new(0, 0, 0, 0);
+                                            if queue.get_message(&mut msg) {
+                                                let proc: win32k::WndProc = kernel_wndproc;
+                                                let result = proc(
+                                                    msg.hwnd,
+                                                    msg.message,
+                                                    msg.wparam,
+                                                    msg.lparam,
                                                 );
-                                                let entry = shell_thread_entry
-                                                    as *const core::ffi::c_void
-                                                    as u64;
-                                                let thread = ps::Thread::create_kernel_thread(
-                                                    ke::ThreadId(7),
-                                                    process,
-                                                    8,
-                                                    entry,
-                                                    args as *const ShellThreadArgs as u64,
-                                                    stack_slice,
-                                                )
-                                                .expect("shell thread creation");
-                                                let slot =
-                                                    &mut *core::ptr::addr_of_mut!(SHELL_THREAD);
-                                                *slot = Some(thread);
-                                                let tref = slot.as_mut().unwrap();
-                                                tref.pin_fpu_state();
-                                                args.thread_ctx = &mut tref.context as *mut _;
-                                                // SAFETY: cli window makes
-                                                // wake+mark_running atomic wrt
-                                                // the tick hook (no tick can
-                                                // observe current==NONE here).
-                                                unsafe {
-                                                    core::arch::asm!(
-                                                        "cli",
-                                                        options(nomem, nostack, preserves_flags)
-                                                    );
-                                                    let _ = sched.wake(ke::ThreadId(7));
-                                                    let _ = sched.mark_running(ke::ThreadId(7));
-                                                    core::arch::asm!(
-                                                        "sti",
-                                                        options(nomem, nostack, preserves_flags)
-                                                    );
-                                                }
-                                                serial::write_str("M13.5: shell thread launched\n");
-                                                let (mctx, tctx) = (args.main_ctx, args.thread_ctx);
-                                                while !SHELL_DONE
-                                                    .load(core::sync::atomic::Ordering::Acquire)
-                                                {
-                                                    ke::context::context_switch(mctx, tctx);
-                                                }
                                                 serial::write_str(
-                                                    "S7: phase complete preemptions=",
+                                                    "WM: paint dispatched, wndproc result=",
                                                 );
+                                                serial::write_u64_dec(result as u64);
+                                                serial::write_str(" calls=");
                                                 serial::write_u64_dec(
-                                                    SCHED_SWITCHES.load(
+                                                    WNDPROC_CALLS
+                                                        .load(core::sync::atomic::Ordering::Relaxed)
+                                                        as u64,
+                                                );
+                                                serial::write_str("\n");
+                                            }
+                                            // M13.3 shell loop (scripted input
+                                            // through the real Shell API +
+                                            // live IRQ-accumulated cursor):
+                                            // move → press (focus+drag) →
+                                            // drag → wild clamp → release,
+                                            // collecting damage, then repaint
+                                            // ONLY the damaged region.
+                                            {
+                                                let mut shell = win32k::Shell::new(
+                                                    fb_info.width,
+                                                    fb_info.height,
+                                                );
+                                                let mut damage = win32k::DamageSet::new(
+                                                    fb_info.width,
+                                                    fb_info.height,
+                                                );
+                                                let step = |sh: &mut win32k::Shell,
+                                                        wm: &mut win32k::WindowManager,
+                                                        ds: &mut win32k::DamageSet,
+                                                        dx: i32,
+                                                        dy: i32,
+                                                        left: bool| {
+                                                let d = sh.on_pointer(
+                                                    wm,
+                                                    win32k::PointerDelta { dx, dy, left },
+                                                );
+                                                win32k::shell::Shell::add_damage(ds, d);
+                                            };
+                                                step(
+                                                    &mut shell,
+                                                    wm,
+                                                    &mut damage,
+                                                    -300,
+                                                    -180,
+                                                    false,
+                                                );
+                                                step(&mut shell, wm, &mut damage, 0, 0, true);
+                                                step(&mut shell, wm, &mut damage, 40, 30, true);
+                                                step(&mut shell, wm, &mut damage, -600, -500, true);
+                                                step(&mut shell, wm, &mut damage, 0, 0, false);
+                                                // Live IRQ cursor: fold the
+                                                // handler-accumulated position
+                                                // into the shell (delta form).
+                                                let (rx, ry) = (
+                                                    MOUSE_X.load(
+                                                        core::sync::atomic::Ordering::Relaxed,
+                                                    ),
+                                                    MOUSE_Y.load(
                                                         core::sync::atomic::Ordering::Relaxed,
                                                     ),
                                                 );
-                                                serial::write_str(" hog_iters=");
+                                                let (ddx, ddy) = (
+                                                    rx.wrapping_sub(shell.cursor_x),
+                                                    ry.wrapping_sub(shell.cursor_y),
+                                                );
+                                                step(&mut shell, wm, &mut damage, ddx, ddy, false);
+                                                // Drain any real keyboard bytes
+                                                // (HEAD = consumer, TAIL = IRQ
+                                                // producer; bounded at 16).
+                                                let mut keys = 0u32;
+                                                let end = KEY_RING_TAIL
+                                                    .load(core::sync::atomic::Ordering::Relaxed);
+                                                loop {
+                                                    let head = KEY_RING_HEAD.load(
+                                                        core::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    if head == end || keys >= 16 {
+                                                        break;
+                                                    }
+                                                    let c = (*core::ptr::addr_of!(KEY_RING))[head];
+                                                    shell.on_key(c);
+                                                    KEY_RING_HEAD.store(
+                                                        (head + 1) % 128,
+                                                        core::sync::atomic::Ordering::Release,
+                                                    );
+                                                    keys += 1;
+                                                }
+                                                let (rx2, ry2) = (shell.cursor_x, shell.cursor_y);
+                                                let focused = wm.focused();
+                                                let colors2 = |win: &win32k::window::Window| {
+                                                    win32k::WindowColors {
+                                                        border: 0x00FF_FFFF,
+                                                        title_bar: if win.hwnd == focused {
+                                                            0x0080_0080
+                                                        } else {
+                                                            0x0060_6060
+                                                        },
+                                                        client: 0x0020_2020,
+                                                        title_fg: 0x00FF_FFFF,
+                                                    }
+                                                };
+                                                let nrects = damage.count() as u64;
+                                                let (repx, _touched) = win32k::composite_damage(
+                                                    &mut sink,
+                                                    wm,
+                                                    &colors2,
+                                                    damage.rects(),
+                                                );
+                                                damage.clear();
+                                                serial::write_str("M13.3: shell cursor=(");
+                                                serial::write_u64_dec(rx2 as u64);
+                                                serial::write_str(",");
+                                                serial::write_u64_dec(ry2 as u64);
+                                                serial::write_str(") focused=");
+                                                serial::write_u64_hex(focused.get() as u64);
+                                                serial::write_str(" damage_rects=");
+                                                serial::write_u64_dec(nrects);
+                                                serial::write_str(" repaint_px=");
+                                                serial::write_u64_dec(repx as u64);
+                                                serial::write_str(" keys=");
+                                                serial::write_u64_dec(keys as u64);
+                                                serial::write_str(" irq_cursor=(");
+                                                serial::write_u64_dec(rx as u64);
+                                                serial::write_str(",");
+                                                serial::write_u64_dec(ry as u64);
+                                                serial::write_str(") packets=");
                                                 serial::write_u64_dec(
-                                                    HOG_ITERS.load(
+                                                    MOUSE_PACKETS.load(
                                                         core::sync::atomic::Ordering::Relaxed,
                                                     ),
                                                 );
                                                 serial::write_str("\n");
+                                                // M13.5+S7: launch the dedicated
+                                                // shell thread under scheduler
+                                                // control (main blocks here in
+                                                // the handshake until the phase
+                                                // finishes; tick preemption runs
+                                                // shell⇄hog meanwhile).
+                                                {
+                                                    let sched =
+                                                        &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                                                    let _ =
+                                                        sched.add_thread(ke::ThreadId(7), 8, false);
+                                                    let _ = sched.add_thread(
+                                                        ke::ThreadId(9),
+                                                        12,
+                                                        false,
+                                                    );
+                                                    let _ = sched.block(ke::ThreadId(1));
+                                                    let args =
+                                                        &mut *core::ptr::addr_of_mut!(SHELL_ARGS);
+                                                    args.main_ctx =
+                                                        core::ptr::addr_of_mut!(SHELL_MAIN_CONTEXT);
+                                                    args.wm = wm as *mut win32k::WindowManager;
+                                                    args.fb_info = fb_info;
+                                                    args.fb_mem = fb_mem_ptr;
+                                                    let process = &mut *core::ptr::addr_of_mut!(
+                                                        SYSTEM_PROCESS
+                                                    );
+                                                    let stack_slice =
+                                                        core::slice::from_raw_parts_mut(
+                                                            core::ptr::addr_of_mut!(
+                                                                SHELL_THREAD_STACK
+                                                            )
+                                                                as *mut u8,
+                                                            16 * 1024,
+                                                        );
+                                                    let entry = shell_thread_entry
+                                                        as *const core::ffi::c_void
+                                                        as u64;
+                                                    let thread = ps::Thread::create_kernel_thread(
+                                                        ke::ThreadId(7),
+                                                        process,
+                                                        8,
+                                                        entry,
+                                                        args as *const ShellThreadArgs as u64,
+                                                        stack_slice,
+                                                    )
+                                                    .expect("shell thread creation");
+                                                    let slot =
+                                                        &mut *core::ptr::addr_of_mut!(SHELL_THREAD);
+                                                    *slot = Some(thread);
+                                                    let tref = slot.as_mut().unwrap();
+                                                    tref.pin_fpu_state();
+                                                    args.thread_ctx = &mut tref.context as *mut _;
+                                                    // SAFETY: cli window makes
+                                                    // wake+mark_running atomic wrt
+                                                    // the tick hook (no tick can
+                                                    // observe current==NONE here).
+                                                    unsafe {
+                                                        core::arch::asm!(
+                                                            "cli",
+                                                            options(
+                                                                nomem,
+                                                                nostack,
+                                                                preserves_flags
+                                                            )
+                                                        );
+                                                        let _ = sched.wake(ke::ThreadId(7));
+                                                        let _ = sched.mark_running(ke::ThreadId(7));
+                                                        core::arch::asm!(
+                                                            "sti",
+                                                            options(
+                                                                nomem,
+                                                                nostack,
+                                                                preserves_flags
+                                                            )
+                                                        );
+                                                    }
+                                                    serial::write_str(
+                                                        "M13.5: shell thread launched\n",
+                                                    );
+                                                    let (mctx, tctx) =
+                                                        (args.main_ctx, args.thread_ctx);
+                                                    while !SHELL_DONE
+                                                        .load(core::sync::atomic::Ordering::Acquire)
+                                                    {
+                                                        ke::context::context_switch(mctx, tctx);
+                                                    }
+                                                    serial::write_str(
+                                                        "S7: phase complete preemptions=",
+                                                    );
+                                                    serial::write_u64_dec(SCHED_SWITCHES.load(
+                                                        core::sync::atomic::Ordering::Relaxed,
+                                                    ));
+                                                    serial::write_str(" hog_iters=");
+                                                    serial::write_u64_dec(HOG_ITERS.load(
+                                                        core::sync::atomic::Ordering::Relaxed,
+                                                    ));
+                                                    serial::write_str("\n");
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                serial::write_str("FB: GOP console drawn (");
-                                serial::write_u64_dec(fb_info.width as u64);
-                                serial::write_u64_dec(fb_info.height as u64);
-                                serial::write_str(")\n");
+                                    serial::write_str("FB: GOP console drawn (");
+                                    serial::write_u64_dec(fb_info.width as u64);
+                                    serial::write_u64_dec(fb_info.height as u64);
+                                    serial::write_str(")\n");
                                 }
                             }
                             Err(s) => {
@@ -8252,35 +8311,36 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
         // Skipped when the FB path already created+painted windows.
         if M11_DEBUG {
             let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
-        if !wm_smoke_done && wm.register_class("NTOSWindow").is_ok() {
-            if let Ok(hwnd) = wm.create_window(
-                "NTOSWindow",
-                "M11 Smoke",
-                10,
-                10,
-                320,
-                200,
-                0,
-                0,
-                win32k::Hwnd::INVALID,
-            ) {
-                let _ = wm.show_window(hwnd, true);
-                let queue = &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUE);
-                let _ = queue.post(win32k::Msg::new(hwnd.get(), win32k::queue::wm::PAINT, 0, 0));
-                let mut msg = win32k::Msg::new(0, 0, 0, 0);
-                if queue.get_message(&mut msg) {
-                    let proc: win32k::WndProc = kernel_wndproc;
-                    let result = proc(msg.hwnd, msg.message, msg.wparam, msg.lparam);
-                    serial::write_str("WM: paint dispatched, wndproc result=");
-                    serial::write_u64_dec(result as u64);
-                    serial::write_str(" calls=");
-                    serial::write_u64_dec(
-                        WNDPROC_CALLS.load(core::sync::atomic::Ordering::Relaxed) as u64,
-                    );
-                    serial::write_str("\n");
+            if !wm_smoke_done && wm.register_class("NTOSWindow").is_ok() {
+                if let Ok(hwnd) = wm.create_window(
+                    "NTOSWindow",
+                    "M11 Smoke",
+                    10,
+                    10,
+                    320,
+                    200,
+                    0,
+                    0,
+                    win32k::Hwnd::INVALID,
+                ) {
+                    let _ = wm.show_window(hwnd, true);
+                    let queue = &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUE);
+                    let _ =
+                        queue.post(win32k::Msg::new(hwnd.get(), win32k::queue::wm::PAINT, 0, 0));
+                    let mut msg = win32k::Msg::new(0, 0, 0, 0);
+                    if queue.get_message(&mut msg) {
+                        let proc: win32k::WndProc = kernel_wndproc;
+                        let result = proc(msg.hwnd, msg.message, msg.wparam, msg.lparam);
+                        serial::write_str("WM: paint dispatched, wndproc result=");
+                        serial::write_u64_dec(result as u64);
+                        serial::write_str(" calls=");
+                        serial::write_u64_dec(
+                            WNDPROC_CALLS.load(core::sync::atomic::Ordering::Relaxed) as u64,
+                        );
+                        serial::write_str("\n");
+                    }
                 }
             }
-        }
         }
 
         // PS/2 IRQ1: register handler BEFORE unmasking the pin.
@@ -11551,7 +11611,8 @@ fn term_exec(
 /// small rects. CURSOR_W/H + 1px margin on each side.
 const CURSOR_PATCH_W: usize = win32k::CURSOR_W as usize + 2;
 const CURSOR_PATCH_H: usize = win32k::CURSOR_H as usize + 2;
-static mut CURSOR_SAVE: [u32; CURSOR_PATCH_W * CURSOR_PATCH_H] = [0; CURSOR_PATCH_W * CURSOR_PATCH_H];
+static mut CURSOR_SAVE: [u32; CURSOR_PATCH_W * CURSOR_PATCH_H] =
+    [0; CURSOR_PATCH_W * CURSOR_PATCH_H];
 static mut CURSOR_SAVE_POS: (i32, i32) = (0, 0);
 static mut CURSOR_SAVE_VALID: bool = false;
 
@@ -14379,7 +14440,8 @@ fn init_desktop() -> ! {
             for r in &blit_rects[..nrects] {
                 win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, *r);
             }
-            static FIRST_FRAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            static FIRST_FRAME: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
             if !FIRST_FRAME.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 serial::write_str("DESKTOP: first frame presented tick=");
                 serial::write_u64_dec(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed));
@@ -14800,7 +14862,9 @@ fn init_desktop_slint() -> ! {
                     pos += 10;
                     let pos2 = fmt_dec_into(&mut sbuf[pos..], running as u64);
                     sbuf[pos + pos2..pos + pos2 + 8].copy_from_slice(b" running");
-                    shell.set_mon_processes(core::str::from_utf8(&sbuf[..pos + pos2 + 8]).unwrap_or(""));
+                    shell.set_mon_processes(
+                        core::str::from_utf8(&sbuf[..pos + pos2 + 8]).unwrap_or(""),
+                    );
                     let st = (&*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
                     let total = st.total_frames;
                     let used = total.saturating_sub(st.free_frames);
@@ -14816,7 +14880,9 @@ fn init_desktop_slint() -> ! {
                     p += 9;
                     let p2 = fmt_dec_into(&mut sbuf2[p..], total as u64);
                     sbuf2[p + p2..p + p2 + 6].copy_from_slice(b" total");
-                    shell.set_mon_frames_text(core::str::from_utf8(&sbuf2[..p + p2 + 6]).unwrap_or(""));
+                    shell.set_mon_frames_text(
+                        core::str::from_utf8(&sbuf2[..p + p2 + 6]).unwrap_or(""),
+                    );
                     let hs = kheap::stats();
                     let hpct = if hs.used_bytes > 0 {
                         (hs.used_bytes as u64) * 100 / (kheap::HEAP_SIZE as u64)
@@ -14830,7 +14896,9 @@ fn init_desktop_slint() -> ! {
                     p += 3;
                     let p2 = fmt_dec_into(&mut sbuf3[p..], kheap::HEAP_SIZE as u64);
                     sbuf3[p + p2..p + p2 + 6].copy_from_slice(b" bytes");
-                    shell.set_mon_heap_text(core::str::from_utf8(&sbuf3[..p + p2 + 6]).unwrap_or(""));
+                    shell.set_mon_heap_text(
+                        core::str::from_utf8(&sbuf3[..p + p2 + 6]).unwrap_or(""),
+                    );
                     let sec = tick / 100;
                     let mut sbuf4 = [0u8; 24];
                     let p = fmt_dec_into(&mut sbuf4, sec);
@@ -14842,7 +14910,8 @@ fn init_desktop_slint() -> ! {
                         let n = fmt_ip_into(&mut sbuf5, ip.to_be_bytes());
                         if n + 11 <= sbuf5.len() {
                             sbuf5[n..n + 11].copy_from_slice(b" DHCP lease");
-                            shell.set_net_text(core::str::from_utf8(&sbuf5[..n + 11]).unwrap_or(""));
+                            shell
+                                .set_net_text(core::str::from_utf8(&sbuf5[..n + 11]).unwrap_or(""));
                         } else {
                             shell.set_net_text(core::str::from_utf8(&sbuf5[..n]).unwrap_or(""));
                         }
@@ -14946,7 +15015,8 @@ fn init_desktop_slint() -> ! {
                 pending_pos = cur;
             }
         }
-        if pending_cycles > 0 && (moved_since_log >= 300 || (!cursor_moved && moved_since_log > 0)) {
+        if pending_cycles > 0 && (moved_since_log >= 300 || (!cursor_moved && moved_since_log > 0))
+        {
             moved_since_log = 0;
             serial::write_str("SLINT: cursor x=");
             serial::write_u64_dec(pending_pos.0.max(0) as u64);
@@ -15051,10 +15121,9 @@ fn init_desktop_slint() -> ! {
                             let l = &clines[i][..clens[i]];
                             term_out_push_line(l);
                         }
-                        shell.set_term_output(core::str::from_utf8(
-                            &TERM_OUT[..TERM_OUT_LEN],
-                        )
-                        .unwrap_or(""));
+                        shell.set_term_output(
+                            core::str::from_utf8(&TERM_OUT[..TERM_OUT_LEN]).unwrap_or(""),
+                        );
                     }
                 }
                 "monitor" => {
@@ -15082,21 +15151,19 @@ fn init_desktop_slint() -> ! {
                 }
                 s if s.starts_with("notepad-save:") => {
                     let text = &s[13..];
-                    let saved: Result<(), ntabi::NtStatus> =
-                        with_explorer_dev(false, |dev| {
-                            fs::fat32::mount(dev, 0).and_then(|vol| {
-                                vol.create_root_file(dev, "NOTEPAD.TXT", text.as_bytes())
-                            })
+                    let saved: Result<(), ntabi::NtStatus> = with_explorer_dev(false, |dev| {
+                        fs::fat32::mount(dev, 0).and_then(|vol| {
+                            vol.create_root_file(dev, "NOTEPAD.TXT", text.as_bytes())
                         })
-                        .unwrap_or(Err(ntabi::NtStatus::UNSUCCESSFUL));
+                    })
+                    .unwrap_or(Err(ntabi::NtStatus::UNSUCCESSFUL));
                     if saved.is_ok() {
                         let mut sbuf = [0u8; 64];
                         let n = fmt_dec_into(&mut sbuf, text.len() as u64);
                         sbuf[n..n + 12].copy_from_slice(b" bytes saved");
-                        shell.set_notepad_status(core::str::from_utf8(
-                            &sbuf[..n + 12],
-                        )
-                        .unwrap_or("saved"));
+                        shell.set_notepad_status(
+                            core::str::from_utf8(&sbuf[..n + 12]).unwrap_or("saved"),
+                        );
                     } else {
                         shell.set_notepad_status("save failed");
                     }
@@ -15426,4 +15493,3 @@ fn panic(info: &PanicInfo) -> ! {
     };
     hal::bugcheck::panic_dump(file, line, column)
 }
-
