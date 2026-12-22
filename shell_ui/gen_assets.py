@@ -31,8 +31,11 @@ FONTS = ASSETS / "fonts"
 VENDOR_FONT = HERE.parent / "crates" / "ntfont" / "vendor" / "Inter-Variable.ttf"
 
 
+MONO_VENDOR_FONT = HERE.parent / "crates" / "ntfont" / "vendor" / "JetBrainsMono-Variable.ttf"
+
+
 def gen_fonts() -> None:
-    """Instantiate static Inter weights from the vendored variable font."""
+    """Instantiate static Inter + JetBrains Mono weights from vendored fonts."""
     try:
         from fontTools.ttLib import TTFont
         from fontTools.varLib.instancer import instantiateVariableFont
@@ -40,8 +43,13 @@ def gen_fonts() -> None:
         print("fonttools missing: keeping committed TTFs in assets/fonts/")
         return
     FONTS.mkdir(parents=True, exist_ok=True)
-    for weight, name in [(400, "Inter-Regular.ttf"), (600, "Inter-SemiBold.ttf")]:
-        font = TTFont(str(VENDOR_FONT))
+    jobs = [
+        (VENDOR_FONT, 400, "Inter-Regular.ttf"),
+        (VENDOR_FONT, 600, "Inter-SemiBold.ttf"),
+        (MONO_VENDOR_FONT, 400, "JetBrainsMono-Regular.ttf"),
+    ]
+    for src, weight, name in jobs:
+        font = TTFont(str(src))
         instantiateVariableFont(font, {"wght": weight}, inplace=True)
         dest = FONTS / name
         font.save(str(dest))

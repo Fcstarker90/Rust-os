@@ -121,6 +121,83 @@ impl Shell {
         self.app.get_start_open()
     }
 
+    // -- App-window data properties (Phase 4) --
+    pub fn set_files(&self, files: Vec<FileEntry>) {
+        self.app
+            .set_files(slint::ModelRc::new(slint::VecModel::from(files)));
+    }
+    pub fn set_exp_path(&self, s: &str) {
+        self.app.set_exp_path(s.into());
+    }
+    pub fn set_exp_status(&self, s: &str) {
+        self.app.set_exp_status(s.into());
+    }
+    pub fn set_term_output(&self, s: &str) {
+        self.app.set_term_output(s.into());
+    }
+    pub fn set_notepad_text(&self, s: &str) {
+        self.app.set_notepad_text(s.into());
+    }
+    pub fn set_notepad_status(&self, s: &str) {
+        self.app.set_notepad_status(s.into());
+    }
+    pub fn set_mon_processes(&self, s: &str) {
+        self.app.set_mon_processes(s.into());
+    }
+    pub fn set_mon_uptime(&self, s: &str) {
+        self.app.set_mon_uptime(s.into());
+    }
+    pub fn set_mon_heap_text(&self, s: &str) {
+        self.app.set_mon_heap_text(s.into());
+    }
+    pub fn set_mon_frames_text(&self, s: &str) {
+        self.app.set_mon_frames_text(s.into());
+    }
+    pub fn set_mon_net(&self, s: &str) {
+        self.app.set_mon_net(s.into());
+    }
+    pub fn set_mon_heap_pct(&self, pct: i32) {
+        self.app.set_mon_heap_pct(pct);
+    }
+    pub fn set_mon_frames_pct(&self, pct: i32) {
+        self.app.set_mon_frames_pct(pct);
+    }
+    pub fn set_display_text(&self, s: &str) {
+        self.app.set_display_text(s.into());
+    }
+    pub fn set_net_text(&self, s: &str) {
+        self.app.set_net_text(s.into());
+    }
+
+    // -- App-window callbacks (kernel handlers registered once) --
+    pub fn on_explorer_open<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_explorer_open(f);
+    }
+    pub fn on_explorer_back<F: Fn() + 'static>(&self, f: F) {
+        self.app.on_explorer_back(f);
+    }
+    pub fn on_explorer_up<F: Fn() + 'static>(&self, f: F) {
+        self.app.on_explorer_up(f);
+    }
+    pub fn on_explorer_drive<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_explorer_drive(f);
+    }
+    pub fn on_explorer_search<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_explorer_search(f);
+    }
+    pub fn on_term_exec<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_term_exec(f);
+    }
+    pub fn on_notepad_save<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_notepad_save(f);
+    }
+    pub fn on_notepad_open<F: Fn() + 'static>(&self, f: F) {
+        self.app.on_notepad_open(f);
+    }
+    pub fn on_notepad_changed<F: Fn(slint::SharedString) + 'static>(&self, f: F) {
+        self.app.on_notepad_changed(f);
+    }
+
     fn dispatch(&self, event: WindowEvent) {
         self.window.dispatch_event(event);
     }
@@ -359,13 +436,13 @@ mod tests {
         // Desktop corner stays transparent (wallpaper shows through).
         let corner = buf[5 * 640 + 5];
         assert_eq!(corner.alpha, 0, "corner must be transparent: {corner:?}");
-        // 'NTOS' title ink: bright pixels in the text band. Card at
-        // (220,140), padding 28 -> text top ~168, baseline ~191.
+        // Clock-text uprightness guard (bottom-right tray island,
+        // Inter-Regular 13px; y-band straddles the baseline).
         // Flipped glyphs would ink the band below the baseline instead.
-        let bright = |y0: usize, y1: usize| -> usize {
+        let clock_bright = |y0: usize, y1: usize| -> usize {
             let mut n = 0;
             for y in y0..y1 {
-                for x in 248..340usize {
+                for x in 500..630usize {
                     let p = buf[y * 640 + x];
                     if p.alpha > 200 && p.red > 200 && p.green > 200 && p.blue > 200 {
                         n += 1;
@@ -374,11 +451,11 @@ mod tests {
             }
             n
         };
-        let upper = bright(165, 190);
-        let lower = bright(193, 225);
+        let upper = clock_bright(436, 455);
+        let lower = clock_bright(458, 472);
         assert!(
             upper > 20,
-            "title ink missing above baseline: upper={upper}"
+            "clock ink missing above baseline: upper={upper}"
         );
         assert!(
             upper > lower * 2,

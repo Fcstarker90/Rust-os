@@ -8,15 +8,27 @@
 
 import "../assets/fonts/Inter-Regular.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
+import "../assets/fonts/JetBrainsMono-Regular.ttf";
+
+export struct FileEntry {
+    name: string,
+    modified: string,
+    type-text: string,
+    size-text: string,
+    folder: bool,
+}
 
 component DesktopIcon inherits Rectangle {
     in property <image> icon;
     in property <string> label;
+    callback clicked;
     width: 96px;
     height: 88px;
     border-radius: 10px;
     background: touch.pressed ? #ffffff26 : touch.has-hover ? #ffffff14 : #00000000;
-    touch := TouchArea { }
+    touch := TouchArea {
+        clicked => { clicked(); }
+    }
     VerticalLayout {
         padding-top: 8px;
         spacing: 4px;
@@ -39,6 +51,7 @@ component DesktopIcon inherits Rectangle {
 component TaskbarButton inherits Rectangle {
     in property <image> icon;
     in property <bool> active: false;
+    in property <bool> running: false;
     callback clicked;
     width: 44px;
     height: 40px;
@@ -55,6 +68,15 @@ component TaskbarButton inherits Rectangle {
         height: 24px;
     }
     Rectangle {
+        visible: running && !active;
+        x: 20px;
+        y: 37px;
+        width: 4px;
+        height: 3px;
+        border-radius: 1px;
+        background: #8a8a92;
+    }
+    Rectangle {
         visible: active;
         x: 18px;
         y: 37px;
@@ -68,13 +90,16 @@ component TaskbarButton inherits Rectangle {
 component StartTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
+    in property <color> hover-bg: #ffffff1a;
+    in property <color> pressed-bg: #ffffff2e;
+    in property <color> text-col: #e8e8ea;
     callback clicked;
     // Fixed tile geometry (explicit positioning, not layout-driven):
     // the panel packs 4x2 of these at 132x84 with 24px column gaps.
     width: 132px;
     height: 84px;
     border-radius: 10px;
-    background: touch.pressed ? #ffffff2e : touch.has-hover ? #ffffff1a : #00000000;
+    background: touch.pressed ? pressed-bg : touch.has-hover ? hover-bg : #00000000;
     touch := TouchArea {
         clicked => { clicked(); }
     }
@@ -91,7 +116,7 @@ component StartTile inherits Rectangle {
         width: 124px;
         height: 16px;
         text: label;
-        color: #e8e8ea;
+        color: text-col;
         font-size: 12px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -100,12 +125,388 @@ component StartTile inherits Rectangle {
     }
 }
 
+// In-shell window frame: Fluent/Obsidian chrome with drag, resize,
+// snap, minimize/maximize/close, z-order via the `active` binding set
+// by the root WM state. Content is supplied as @children at explicit
+// positions relative to the window (content area starts at y=42px).
+component AppWindow inherits Rectangle {
+    in property <string> title;
+    in property <image> icon;
+    in property <color> bg;
+    in property <color> fg;
+    in property <color> fg-dim;
+    in property <color> border-col;
+    in property <color> title-active-bg;
+    in property <color> title-inactive-bg;
+    in property <length> work-w;
+    in property <length> work-h;
+    in property <int> z-base: 0;
+    in property <length> min-w: 360px;
+    in property <length> min-h: 260px;
+    in-out property <length> win-x;
+    in-out property <length> win-y;
+    in-out property <length> win-w;
+    in-out property <length> win-h;
+    in-out property <bool> open: false;
+    in-out property <bool> minimized: false;
+    in-out property <bool> maximized: false;
+    in-out property <bool> active: false;
+    callback focus-requested;
+
+    property <length> prev-x;
+    property <length> prev-y;
+    property <length> prev-w;
+    property <length> prev-h;
+    property <length> grab-x;
+    property <length> grab-y;
+    property <bool> dragging: false;
+
+    function save-prev() {
+        root.prev-x = root.win-x;
+        root.prev-y = root.win-y;
+        root.prev-w = root.win-w;
+        root.prev-h = root.win-h;
+    }
+    function toggle-maximize() {
+        if root.maximized {
+            root.win-x = root.prev-x;
+            root.win-y = root.prev-y;
+            root.win-w = root.prev-w;
+            root.win-h = root.prev-h;
+            root.maximized = false;
+        } else {
+            root.save-prev();
+            root.win-x = 8px;
+            root.win-y = 8px;
+            root.win-w = root.work-w;
+            root.win-h = root.work-h;
+            root.maximized = true;
+        }
+    }
+    function snap-left() {
+        if !root.maximized {
+            root.save-prev();
+            root.win-x = 8px;
+            root.win-y = 8px;
+            root.win-w = root.work-w / 2 - 4px;
+            root.win-h = root.work-h;
+        }
+    }
+    function snap-right() {
+        if !root.maximized {
+            root.save-prev();
+            root.win-x = root.work-w / 2 + 12px;
+            root.win-y = 8px;
+            root.win-w = root.work-w / 2 - 4px;
+            root.win-h = root.work-h;
+        }
+    }
+
+    x: win-x;
+    y: win-y;
+    width: win-w;
+    height: win-h;
+    visible: open && !minimized;
+    z: active ? 500 + z-base : 100 + z-base;
+    border-radius: maximized ? 0px : 12px;
+    background: bg;
+    border-width: 1px;
+    border-color: border-col;
+    clip: true;
+
+    // Click-to-focus surface under the content (content controls on
+    // top still receive their own events first).
+    Rectangle {
+        x: 0px;
+        y: 42px;
+        width: root.win-w;
+        height: root.win-h - 42px;
+        touch := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.focus-requested();
+                }
+            }
+        }
+    }
+
+    // Title bar.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.win-w;
+        height: 42px;
+        background: root.active ? root.title-active-bg : root.title-inactive-bg;
+        drag-touch := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.focus-requested();
+                    if !root.maximized {
+                        root.dragging = true;
+                        root.grab-x = self.mouse-x;
+                        root.grab-y = self.mouse-y;
+                    }
+                }
+                if event.kind == PointerEventKind.move && root.dragging {
+                    root.win-x = max(-root.win-w + 96px, min(root.win-x + (self.mouse-x - root.grab-x), root.work-w - 96px + 8px));
+                    root.win-y = max(8px, min(root.win-y + (self.mouse-y - root.grab-y), root.work-h - 24px));
+                }
+                if event.kind == PointerEventKind.up {
+                    if root.dragging {
+                        root.dragging = false;
+                        if root.win-x <= 8px {
+                            root.snap-left();
+                        } else if root.win-x + root.win-w >= root.work-w + 8px {
+                            root.snap-right();
+                        } else if root.win-y <= 8px {
+                            root.toggle-maximize();
+                        }
+                    }
+                }
+            }
+            double-clicked => {
+                root.toggle-maximize();
+            }
+        }
+        Rectangle {
+            x: 0px;
+            y: 41px;
+            width: root.win-w;
+            height: 1px;
+            background: root.border-col;
+        }
+        Image {
+            source: root.icon;
+            x: 10px;
+            y: 10px;
+            width: 22px;
+            height: 22px;
+        }
+        Text {
+            x: 40px;
+            y: 0px;
+            height: 42px;
+            width: root.win-w - 190px;
+            text: root.title;
+            color: root.active ? root.fg : root.fg-dim;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        // Minimize button.
+        Rectangle {
+            x: root.win-w - 138px;
+            y: 0px;
+            width: 46px;
+            height: 42px;
+            background: min-touch.pressed ? #ffffff2e : min-touch.has-hover ? #ffffff14 : #00000000;
+            min-touch := TouchArea {
+                clicked => { root.minimized = true; }
+            }
+            Rectangle {
+                x: 17px;
+                y: 20px;
+                width: 12px;
+                height: 2px;
+                background: root.fg-dim;
+            }
+        }
+        // Maximize / restore button.
+        Rectangle {
+            x: root.win-w - 92px;
+            y: 0px;
+            width: 46px;
+            height: 42px;
+            background: max-touch.pressed ? #ffffff2e : max-touch.has-hover ? #ffffff14 : #00000000;
+            max-touch := TouchArea {
+                clicked => { root.toggle-maximize(); }
+            }
+            Rectangle {
+                visible: !root.maximized;
+                x: 17px;
+                y: 15px;
+                width: 11px;
+                height: 11px;
+                border-width: 1.5px;
+                border-color: root.fg-dim;
+                background: #00000000;
+            }
+            Rectangle {
+                visible: root.maximized;
+                x: 19px;
+                y: 13px;
+                width: 10px;
+                height: 10px;
+                border-width: 1.5px;
+                border-color: root.fg-dim;
+                background: #00000000;
+            }
+            Rectangle {
+                visible: root.maximized;
+                x: 16px;
+                y: 16px;
+                width: 10px;
+                height: 10px;
+                border-width: 1.5px;
+                border-color: root.fg-dim;
+                background: root.title-active-bg;
+            }
+        }
+        // Close button (red hover).
+        Rectangle {
+            x: root.win-w - 46px;
+            y: 0px;
+            width: 46px;
+            height: 42px;
+            background: close-touch.pressed ? #b00020 : close-touch.has-hover ? #e81123 : #00000000;
+            close-touch := TouchArea {
+                clicked => {
+                    root.open = false;
+                    root.minimized = false;
+                }
+            }
+            Text {
+                x: 0px;
+                y: 0px;
+                width: 46px;
+                height: 42px;
+                text: "×";
+                color: close-touch.has-hover ? #ffffff : root.fg-dim;
+                font-size: 18px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    @children
+
+    // Resize grips (topmost): right edge, bottom edge, corner.
+    Rectangle {
+        visible: !root.maximized;
+        x: root.win-w - 14px;
+        y: 42px;
+        width: 14px;
+        height: root.win-h - 58px;
+        grip-r := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.grab-x = self.mouse-x;
+                    root.focus-requested();
+                }
+                if event.kind == PointerEventKind.move {
+                    root.win-w = max(root.min-w, root.win-w + (self.mouse-x - root.grab-x));
+                }
+            }
+        }
+    }
+    Rectangle {
+        visible: !root.maximized;
+        x: 0px;
+        y: root.win-h - 14px;
+        width: root.win-w - 16px;
+        height: 14px;
+        grip-b := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.grab-y = self.mouse-y;
+                    root.focus-requested();
+                }
+                if event.kind == PointerEventKind.move {
+                    root.win-h = max(root.min-h, root.win-h + (self.mouse-y - root.grab-y));
+                }
+            }
+        }
+    }
+    Rectangle {
+        visible: !root.maximized;
+        x: root.win-w - 16px;
+        y: root.win-h - 16px;
+        width: 16px;
+        height: 16px;
+        grip-c := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.grab-x = self.mouse-x;
+                    root.grab-y = self.mouse-y;
+                    root.focus-requested();
+                }
+                if event.kind == PointerEventKind.move {
+                    root.win-w = max(root.min-w, root.win-w + (self.mouse-x - root.grab-x));
+                    root.win-h = max(root.min-h, root.win-h + (self.mouse-y - root.grab-y));
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     in property <string> clock-text: "00:00";
     in property <string> status-text: "Slint shell";
     in-out property <bool> start-open: false;
+    in-out property <bool> qs-open: false;
     in-out property <string> search-text: "";
     callback app-activated(string);
+
+    // Explorer data (kernel VFS).
+    in property <[FileEntry]> files;
+    in property <string> exp-path: "C:\\";
+    in property <string> exp-status: "";
+    in-out property <int> exp-selected: 0;
+    in-out property <string> exp-search: "";
+    callback explorer-open(string);
+    callback explorer-back;
+    callback explorer-up;
+    callback explorer-drive(string);
+    callback explorer-search(string);
+
+    // Terminal.
+    in property <string> term-output: "";
+    in-out property <string> term-input: "";
+    callback term-exec(string);
+
+    // System Monitor.
+    in-out property <int> mon-tab: 1;
+    in property <string> mon-processes: "";
+    in property <string> mon-uptime: "";
+    in property <string> mon-heap-text: "";
+    in property <string> mon-frames-text: "";
+    in property <string> mon-net: "";
+    in property <int> mon-heap-pct: 0;
+    in property <int> mon-frames-pct: 0;
+
+    // Notepad.
+    in-out property <string> notepad-text: "";
+    in property <string> notepad-status: "";
+    callback notepad-save(string);
+    callback notepad-open;
+    callback notepad-changed(string);
+
+    // Shell info (kernel-fed).
+    in property <string> display-text: "";
+    in property <string> net-text: "";
+
+    // Window-manager state: 0 none, 1 explorer, 2 terminal, 3 monitor,
+    // 4 notepad, 5 about, 6 settings.
+    in-out property <int> active-win: 0;
+
+    // Theme (dark default; light via quick-settings flyout / Settings).
+    in-out property <bool> light-theme: false;
+    property <color> c-panel-bg: light-theme ? #f9f9fbee : #101012f2;
+    property <color> c-window-bg: light-theme ? #f3f3f5 : #17171a;
+    property <color> c-title-active: light-theme ? #e9e9ee : #1d1d21;
+    property <color> c-title-inactive: light-theme ? #f3f3f5 : #141416;
+    property <color> c-text: light-theme ? #1b1b1f : #f0f0f2;
+    property <color> c-text-dim: light-theme ? #5a5a62 : #9a9aa2;
+    property <color> c-border: light-theme ? #0000001f : #ffffff1f;
+    property <color> c-taskbar-bg: light-theme ? #f6f6f8d9 : #141416d9;
+    property <color> c-tile-hover: light-theme ? #0000000f : #ffffff1a;
+    property <color> c-tile-pressed: light-theme ? #0000001f : #ffffff2e;
+    property <color> c-input-bg: light-theme ? #ffffff : #1c1c1fee;
+    property <length> work-w: root.width - 16px;
+    property <length> work-h: root.height - 84px;
 
     title: "NTOS Shell";
     // No width/height here: the backend set_size() drives the layout
@@ -122,75 +523,771 @@ export component MainWindow inherits Window {
         DesktopIcon {
             icon: @image-url("../assets/icons/folder.png");
             label: "Explorer";
+            clicked => {
+                explorer-win.open = true;
+                explorer-win.minimized = false;
+                root.active-win = 1;
+            }
         }
         DesktopIcon {
             icon: @image-url("../assets/icons/terminal.png");
             label: "Terminal";
+            clicked => {
+                terminal-win.open = true;
+                terminal-win.minimized = false;
+                root.active-win = 2;
+            }
         }
         DesktopIcon {
             icon: @image-url("../assets/icons/monitor.png");
             label: "Monitor";
+            clicked => {
+                monitor-win.open = true;
+                monitor-win.minimized = false;
+                root.active-win = 3;
+            }
         }
         DesktopIcon {
             icon: @image-url("../assets/icons/notepad.png");
             label: "Notepad";
+            clicked => {
+                notepad-win.open = true;
+                notepad-win.minimized = false;
+                root.active-win = 4;
+            }
         }
     }
 
-    // Welcome glass card (proves rounded translucent surfaces over wallpaper).
-    Rectangle {
-        x: 220px;
-        y: 140px;
-        width: 560px;
-        height: 300px;
-        border-radius: 16px;
-        background: #101012d9;
-        border-width: 1px;
-        border-color: #ffffff1f;
-        VerticalLayout {
-            padding: 28px;
-            spacing: 14px;
-            Text {
-                text: "NTOS";
-                color: #f5f5f7;
-                font-size: 24px;
-                font-weight: 600;
-            }
-            Text {
-                text: status-text;
-                color: #c9c9ce;
-                font-size: 14px;
-                wrap: word-wrap;
-            }
-            Text {
-                text: "Fluent shell on Slint software renderer";
-                color: #9a9aa2;
-                font-size: 13px;
-            }
-            Text {
-                text: "Heap 48 MiB · Display to fit · Phase 3 spike";
-                color: #9a9aa2;
-                font-size: 13px;
-            }
-            HorizontalLayout {
-                spacing: 8px;
+    // -- App windows (Phase 4 WM; instances are the WM's window list) --
+
+    explorer-win := AppWindow {
+        title: "File Explorer";
+        icon: @image-url("../assets/icons/folder.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 1;
+        min-w: 640px;
+        min-h: 420px;
+        win-x: 120px;
+        win-y: 90px;
+        win-w: 1040px;
+        win-h: 640px;
+        active: root.active-win == 1;
+        focus-requested => { root.active-win = 1; }
+
+        // Sidebar (drives).
+        Rectangle {
+            x: 0px;
+            y: 42px;
+            width: 176px;
+            height: parent.height - 42px - 28px;
+            VerticalLayout {
+                x: 12px;
+                y: 54px;
+                width: 152px;
+                spacing: 6px;
+                Text {
+                    text: "Pinned";
+                    color: root.c-text-dim;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
                 Rectangle {
-                    width: 120px;
                     height: 32px;
                     border-radius: 8px;
-                    background: #b88cff;
-                    Text {
-                        text: "Open Start";
-                        color: #14101c;
-                        font-size: 13px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    background: side-home.pressed ? root.c-tile-pressed : side-home.has-hover ? root.c-tile-hover : #00000000;
+                    side-home := TouchArea { clicked => { root.explorer-drive("C:"); } }
+                    Text { x: 12px; y: 8px; text: "Home"; color: root.c-text; font-size: 13px; }
+                }
+                Text {
+                    text: "Drives";
+                    color: root.c-text-dim;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    background: side-c.pressed ? root.c-tile-pressed : side-c.has-hover ? root.c-tile-hover : #00000000;
+                    side-c := TouchArea { clicked => { root.explorer-drive("C:"); } }
+                    Text { x: 12px; y: 8px; text: "Data (C:)"; color: root.c-text; font-size: 13px; }
+                }
+                Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    background: side-r.pressed ? root.c-tile-pressed : side-r.has-hover ? root.c-tile-hover : #00000000;
+                    side-r := TouchArea { clicked => { root.explorer-drive("R:"); } }
+                    Text { x: 12px; y: 8px; text: "RamDisk (R:)"; color: root.c-text; font-size: 13px; }
+                }
+            }
+            Rectangle {
+                x: 175px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: root.c-border;
+            }
+        }
+
+        // Toolbar: nav buttons, breadcrumb path, search.
+        Rectangle {
+            x: 188px;
+            y: 54px;
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: back-t.pressed ? root.c-tile-pressed : back-t.has-hover ? root.c-tile-hover : #00000000;
+            back-t := TouchArea { clicked => { root.explorer-back(); } }
+            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "←"; color: root.c-text; font-size: 16px; }
+        }
+        Rectangle {
+            x: 224px;
+            y: 54px;
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: #00000000;
+            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "→"; color: root.c-text-dim; font-size: 16px; }
+        }
+        Rectangle {
+            x: 260px;
+            y: 54px;
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: up-t.pressed ? root.c-tile-pressed : up-t.has-hover ? root.c-tile-hover : #00000000;
+            up-t := TouchArea { clicked => { root.explorer-up(); } }
+            Text { x: 0px; y: 4px; width: 32px; horizontal-alignment: center; text: "↑"; color: root.c-text; font-size: 16px; }
+        }
+        Rectangle {
+            x: 300px;
+            y: 54px;
+            width: parent.width - 300px - 248px - 240px;
+            height: 32px;
+            border-radius: 8px;
+            background: root.c-input-bg;
+            border-width: 1px;
+            border-color: root.c-border;
+            Text {
+                x: 12px;
+                y: 8px;
+                width: parent.width - 16px;
+                text: root.exp-path;
+                color: root.c-text;
+                font-size: 13px;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            x: parent.width - 248px - 228px;
+            y: 54px;
+            width: 220px;
+            height: 32px;
+            border-radius: 8px;
+            background: root.c-input-bg;
+            border-width: 1px;
+            border-color: root.c-border;
+            Text {
+                visible: root.exp-search == "";
+                x: 12px;
+                y: 8px;
+                text: "Search files";
+                color: root.c-text-dim;
+                font-size: 13px;
+            }
+            exp-search-input := TextInput {
+                x: 12px;
+                y: 7px;
+                width: parent.width - 16px;
+                height: 18px;
+                color: root.c-text;
+                font-size: 13px;
+                single-line: true;
+                text: root.exp-search;
+                edited => {
+                    root.exp-search = self.text;
+                    root.explorer-search(self.text);
+                }
+            }
+            TouchArea { clicked => { exp-search-input.focus(); } }
+        }
+
+        // Column headers (list area between sidebar and details pane).
+        Text { x: 220px; y: 98px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: 512px; y: 98px; text: "Date modified"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: 672px; y: 98px; text: "Type"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Text { x: parent.width - 248px - 140px; y: 98px; width: 120px; horizontal-alignment: right; text: "Size"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        Rectangle {
+            x: 188px;
+            y: 118px;
+            width: parent.width - 188px - 248px;
+            height: 1px;
+            background: root.c-border;
+        }
+
+        // File rows.
+        Flickable {
+            x: 184px;
+            y: 122px;
+            width: parent.width - 184px - 248px - 6px;
+            height: parent.height - 122px - 30px;
+            content-height: root.files.length * 32px;
+            rows := VerticalLayout {
+                width: parent.width;
+                spacing: 0px;
+                for entry[idx] in root.files: Rectangle {
+                    height: 32px;
+                    width: parent.width;
+                    background: idx == root.exp-selected ? #b88cff2e : row-touch.has-hover ? root.c-tile-hover : #00000000;
+                    row-touch := TouchArea {
+                        clicked => { root.exp-selected = idx; }
+                        double-clicked => {
+                            root.exp-selected = idx;
+                            root.explorer-open(entry.name);
+                        }
                     }
-                    TouchArea {
-                        clicked => { start-open = true; }
+                    Image {
+                        source: entry.folder ? @image-url("../assets/icons/folder.png") : @image-url("../assets/icons/file.png");
+                        x: 8px;
+                        y: 6px;
+                        width: 20px;
+                        height: 20px;
+                    }
+                    Text { x: 36px; y: 8px; width: 280px; text: entry.name; color: root.c-text; font-size: 13px; wrap: no-wrap; overflow: elide; }
+                    Text { x: 328px; y: 9px; width: 150px; text: entry.modified; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
+                    Text { x: 488px; y: 9px; width: 110px; text: entry.type-text; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
+                    Text { x: parent.width - 128px; y: 9px; width: 120px; horizontal-alignment: right; text: entry.size-text; color: root.c-text; font-size: 13px; }
+                }
+            }
+        }
+
+        // Details pane.
+        Rectangle {
+            x: parent.width - 248px;
+            y: 42px;
+            width: 248px;
+            height: parent.height - 42px - 28px;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: root.c-border;
+            }
+            if root.exp-selected >= 0 && root.exp-selected < root.files.length: VerticalLayout {
+                x: 16px;
+                y: 58px;
+                width: 216px;
+                spacing: 10px;
+                Image {
+                    source: root.files[root.exp-selected].folder ? @image-url("../assets/icons/folder.png") : @image-url("../assets/icons/file.png");
+                    width: 48px;
+                    height: 48px;
+                }
+                Text {
+                    text: root.files[root.exp-selected].name;
+                    color: root.c-text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text { text: "Type"; color: root.c-text-dim; font-size: 11px; font-weight: 600; }
+                Text { text: root.files[root.exp-selected].type-text; color: root.c-text; font-size: 13px; }
+                Text { text: "Size"; color: root.c-text-dim; font-size: 11px; font-weight: 600; }
+                Text { text: root.files[root.exp-selected].size-text; color: root.c-text; font-size: 13px; }
+                Text { text: "Modified"; color: root.c-text-dim; font-size: 11px; font-weight: 600; }
+                Text { text: root.files[root.exp-selected].modified; color: root.c-text; font-size: 13px; }
+            }
+        }
+
+        // Status bar.
+        Rectangle {
+            x: 0px;
+            y: parent.height - 28px;
+            width: parent.width;
+            height: 28px;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px;
+                y: 6px;
+                text: root.exp-status;
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
+        }
+    }
+
+    terminal-win := AppWindow {
+        title: "Terminal";
+        icon: @image-url("../assets/icons/terminal.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 2;
+        min-w: 480px;
+        min-h: 320px;
+        win-x: 320px;
+        win-y: 170px;
+        win-w: 760px;
+        win-h: 480px;
+        active: root.active-win == 2;
+        focus-requested => { root.active-win = 2; }
+
+        Rectangle {
+            x: 12px;
+            y: 50px;
+            width: 150px;
+            height: 26px;
+            border-radius: 8px;
+            background: #b88cff26;
+            border-width: 1px;
+            border-color: root.c-border;
+            Text {
+                x: 0px;
+                y: 5px;
+                width: 150px;
+                horizontal-alignment: center;
+                text: "Shell";
+                color: root.c-text;
+                font-size: 12px;
+                font-weight: 600;
+            }
+        }
+        Rectangle {
+            x: 168px;
+            y: 50px;
+            width: 26px;
+            height: 26px;
+            border-radius: 8px;
+            background: newtab-t.pressed ? root.c-tile-pressed : newtab-t.has-hover ? root.c-tile-hover : #00000000;
+            newtab-t := TouchArea {
+                clicked => { root.term-exec("@newtab"); }
+            }
+            Text {
+                x: 0px;
+                y: 3px;
+                width: 26px;
+                horizontal-alignment: center;
+                text: "+";
+                color: root.c-text;
+                font-size: 16px;
+            }
+        }
+        Flickable {
+            x: 0px;
+            y: 84px;
+            width: parent.width;
+            height: parent.height - 84px - 40px;
+            content-height: term-text.height;
+            content-y: max(-(term-text.height - (parent.height - 84px - 40px)), 0px);
+            term-text := Text {
+                x: 12px;
+                y: 0px;
+                width: parent.width - 24px;
+                text: root.term-output;
+                color: root.c-text;
+                font-family: "JetBrains Mono";
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+        Rectangle {
+            x: 0px;
+            y: parent.height - 40px;
+            width: parent.width;
+            height: 40px;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px;
+                y: 10px;
+                text: ">";
+                color: #b88cff;
+                font-family: "JetBrains Mono";
+                font-size: 14px;
+                font-weight: 600;
+            }
+            term-input-el := TextInput {
+                x: 32px;
+                y: 10px;
+                width: parent.width - 44px;
+                height: 20px;
+                color: root.c-text;
+                font-family: "JetBrains Mono";
+                font-size: 13px;
+                single-line: true;
+                text: root.term-input;
+                edited => { root.term-input = self.text; }
+                accepted => {
+                    root.term-exec(root.term-input);
+                    root.term-input = "";
+                }
+            }
+            TouchArea { clicked => { term-input-el.focus(); } }
+        }
+    }
+
+    monitor-win := AppWindow {
+        title: "System Monitor";
+        icon: @image-url("../assets/icons/monitor.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 3;
+        min-w: 560px;
+        min-h: 380px;
+        win-x: 420px;
+        win-y: 130px;
+        win-w: 760px;
+        win-h: 540px;
+        active: root.active-win == 3;
+        focus-requested => { root.active-win = 3; }
+
+        VerticalLayout {
+            x: 12px;
+            y: 56px;
+            width: 150px;
+            spacing: 6px;
+            Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: root.mon-tab == 0 ? #b88cff26 : (tab0-t.has-hover ? root.c-tile-hover : #00000000);
+                tab0-t := TouchArea { clicked => { root.mon-tab = 0; } }
+                Text { x: 12px; y: 10px; text: "Processes"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 0 ? 600 : 400; }
+            }
+            Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: root.mon-tab == 1 ? #b88cff26 : (tab1-t.has-hover ? root.c-tile-hover : #00000000);
+                tab1-t := TouchArea { clicked => { root.mon-tab = 1; } }
+                Text { x: 12px; y: 10px; text: "Performance"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 1 ? 600 : 400; }
+            }
+            Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: root.mon-tab == 2 ? #b88cff26 : (tab2-t.has-hover ? root.c-tile-hover : #00000000);
+                tab2-t := TouchArea { clicked => { root.mon-tab = 2; } }
+                Text { x: 12px; y: 10px; text: "Memory"; color: root.c-text; font-size: 13px; font-weight: root.mon-tab == 2 ? 600 : 400; }
+            }
+        }
+        Rectangle {
+            x: 170px;
+            y: 42px;
+            width: 1px;
+            height: parent.height - 42px;
+            background: root.c-border;
+        }
+        if root.mon-tab == 0: Text {
+            x: 186px;
+            y: 58px;
+            width: parent.width - 202px;
+            text: root.mon-processes;
+            color: root.c-text;
+            font-family: "JetBrains Mono";
+            font-size: 12px;
+        }
+        if root.mon-tab == 1: VerticalLayout {
+            x: 186px;
+            y: 58px;
+            width: parent.width - 202px;
+            spacing: 18px;
+            Text { text: "Performance"; color: root.c-text; font-size: 18px; font-weight: 600; }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Kernel heap — " + root.mon-heap-text; color: root.c-text; font-size: 13px; }
+                Rectangle {
+                    width: 320px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.c-tile-hover;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 320px * root.mon-heap-pct / 100;
+                        height: 14px;
+                        border-radius: 7px;
+                        background: #b88cff;
                     }
                 }
             }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Physical frames — " + root.mon-frames-text; color: root.c-text; font-size: 13px; }
+                Rectangle {
+                    width: 320px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.c-tile-hover;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 320px * root.mon-frames-pct / 100;
+                        height: 14px;
+                        border-radius: 7px;
+                        background: #ff6b1a;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "CPU utilization"; color: root.c-text-dim; font-size: 13px; }
+                Text { text: "N/A (no per-thread accounting)"; color: root.c-text-dim; font-size: 13px; }
+            }
+            Text { text: root.mon-net; color: root.c-text; font-size: 13px; }
+            Text { text: "Uptime: " + root.mon-uptime; color: root.c-text; font-size: 13px; }
+        }
+        if root.mon-tab == 2: VerticalLayout {
+            x: 186px;
+            y: 58px;
+            width: parent.width - 202px;
+            spacing: 14px;
+            Text { text: "Memory"; color: root.c-text; font-size: 18px; font-weight: 600; }
+            Text { text: root.mon-heap-text; color: root.c-text; font-size: 13px; }
+            Text { text: root.mon-frames-text; color: root.c-text; font-size: 13px; }
+            Text {
+                text: "Kernel heap is a 48 MiB window backed by frame-allocator pages; frame counts cover all physical memory.";
+                color: root.c-text-dim;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    notepad-win := AppWindow {
+        title: "Notepad";
+        icon: @image-url("../assets/icons/notepad.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 4;
+        min-w: 440px;
+        min-h: 320px;
+        win-x: 260px;
+        win-y: 160px;
+        win-w: 640px;
+        win-h: 520px;
+        active: root.active-win == 4;
+        focus-requested => { root.active-win = 4; }
+
+        HorizontalLayout {
+            x: 12px;
+            y: 52px;
+            spacing: 8px;
+            Rectangle {
+                width: 84px;
+                height: 28px;
+                border-radius: 8px;
+                background: #b88cff;
+                save-t := TouchArea {
+                    clicked => { root.notepad-save(root.notepad-text); }
+                }
+                Text {
+                    x: 0px;
+                    y: 6px;
+                    width: 84px;
+                    horizontal-alignment: center;
+                    text: "Save";
+                    color: #14101c;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+            }
+            Rectangle {
+                width: 84px;
+                height: 28px;
+                border-radius: 8px;
+                background: reload-t.pressed ? root.c-tile-pressed : reload-t.has-hover ? root.c-tile-hover : #00000000;
+                reload-t := TouchArea {
+                    clicked => { root.notepad-open(); }
+                }
+                Text {
+                    x: 0px;
+                    y: 6px;
+                    width: 84px;
+                    horizontal-alignment: center;
+                    text: "Reload";
+                    color: root.c-text;
+                    font-size: 13px;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #00000000;
+            }
+            Text {
+                vertical-alignment: center;
+                text: "NOTEPAD.TXT";
+                color: root.c-text-dim;
+                font-family: "JetBrains Mono";
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 12px;
+            y: 88px;
+            width: parent.width - 24px;
+            height: parent.height - 88px - 34px;
+            border-radius: 8px;
+            background: root.c-input-bg;
+            border-width: 1px;
+            border-color: root.c-border;
+            notepad-input := TextInput {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: parent.height - 20px;
+                color: root.c-text;
+                font-size: 14px;
+                text: root.notepad-text;
+                edited => {
+                    root.notepad-text = self.text;
+                    root.notepad-changed(self.text);
+                }
+            }
+        }
+        Rectangle {
+            x: 0px;
+            y: parent.height - 28px;
+            width: parent.width;
+            height: 28px;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px;
+                y: 6px;
+                text: root.notepad-status;
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
+        }
+    }
+
+    about-win := AppWindow {
+        title: "About NTOS";
+        icon: @image-url("../assets/icons/cpu.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 5;
+        min-w: 400px;
+        min-h: 280px;
+        win-x: 500px;
+        win-y: 230px;
+        win-w: 520px;
+        win-h: 350px;
+        active: root.active-win == 5;
+        focus-requested => { root.active-win = 5; }
+
+        VerticalLayout {
+            x: 24px;
+            y: 66px;
+            width: parent.width - 48px;
+            spacing: 12px;
+            Text { text: "NTOS"; color: root.c-text; font-size: 24px; font-weight: 600; }
+            Text { text: root.status-text; color: root.c-text; font-size: 14px; wrap: word-wrap; }
+            Text { text: "Slint 1.19 shell · kernel heap 48 MiB"; color: root.c-text-dim; font-size: 13px; }
+            Text { text: root.display-text; color: root.c-text-dim; font-size: 13px; }
+            Text { text: root.net-text; color: root.c-text-dim; font-size: 13px; }
+            Text { text: "Uptime: " + root.mon-uptime; color: root.c-text-dim; font-size: 13px; }
+        }
+    }
+
+    settings-win := AppWindow {
+        title: "Settings";
+        icon: @image-url("../assets/icons/settings.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 6;
+        min-w: 440px;
+        min-h: 320px;
+        win-x: 460px;
+        win-y: 210px;
+        win-w: 560px;
+        win-h: 400px;
+        active: root.active-win == 6;
+        focus-requested => { root.active-win = 6; }
+
+        VerticalLayout {
+            x: 24px;
+            y: 66px;
+            width: parent.width - 48px;
+            spacing: 18px;
+            Text { text: "Settings"; color: root.c-text; font-size: 20px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { vertical-alignment: center; text: "Theme"; color: root.c-text; font-size: 14px; }
+                Rectangle {
+                    width: 120px;
+                    height: 34px;
+                    border-radius: 8px;
+                    background: #b88cff;
+                    theme-t := TouchArea {
+                        clicked => { root.light-theme = !root.light-theme; }
+                    }
+                    Text {
+                        x: 0px;
+                        y: 8px;
+                        width: 120px;
+                        horizontal-alignment: center;
+                        text: root.light-theme ? "Light" : "Dark";
+                        color: #14101c;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+                }
+            }
+            Text { text: root.display-text; color: root.c-text-dim; font-size: 13px; }
+            Text { text: root.mon-heap-text; color: root.c-text-dim; font-size: 13px; }
+            Text { text: root.net-text; color: root.c-text-dim; font-size: 13px; }
         }
     }
 
@@ -203,18 +1300,18 @@ export component MainWindow inherits Window {
         width: 640px;
         height: 356px;
         border-radius: 16px;
-        background: #101012f2;
+        background: root.c-panel-bg;
         border-width: 1px;
-        border-color: #ffffff26;
+        border-color: root.c-border;
         VerticalLayout {
             padding: 20px;
             spacing: 12px;
             Rectangle {
                 height: 36px;
                 border-radius: 8px;
-                background: #1c1c1fee;
+                background: root.c-input-bg;
                 border-width: 1px;
-                border-color: #ffffff26;
+                border-color: root.c-border;
                 Image {
                     source: @image-url("../assets/icons/search.png");
                     x: 10px;
@@ -227,7 +1324,7 @@ export component MainWindow inherits Window {
                     x: 38px;
                     y: 10px;
                     text: "Search apps";
-                    color: #8a8a92;
+                    color: root.c-text-dim;
                     font-size: 13px;
                 }
                 search-input := TextInput {
@@ -235,7 +1332,7 @@ export component MainWindow inherits Window {
                     y: 8px;
                     width: parent.width - 48px;
                     height: 20px;
-                    color: #f0f0f2;
+                    color: root.c-text;
                     font-size: 13px;
                     single-line: true;
                     text: search-text;
@@ -247,7 +1344,7 @@ export component MainWindow inherits Window {
             }
             Text {
                 text: "Pinned";
-                color: #e8e8ea;
+                color: root.c-text;
                 font-size: 14px;
                 font-weight: 600;
             }
@@ -260,22 +1357,59 @@ export component MainWindow inherits Window {
                     StartTile {
                         icon: @image-url("../assets/icons/folder.png");
                         label: "Explorer";
-                        clicked => { app-activated("explorer"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("explorer");
+                            explorer-win.open = true;
+                            explorer-win.minimized = false;
+                            root.active-win = 1;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/terminal.png");
                         label: "Terminal";
-                        clicked => { app-activated("terminal"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("terminal");
+                            terminal-win.open = true;
+                            terminal-win.minimized = false;
+                            root.active-win = 2;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/monitor.png");
                         label: "Monitor";
-                        clicked => { app-activated("monitor"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("monitor");
+                            root.mon-tab = 1;
+                            monitor-win.open = true;
+                            monitor-win.minimized = false;
+                            root.active-win = 3;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/notepad.png");
                         label: "Notepad";
-                        clicked => { app-activated("notepad"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("notepad");
+                            notepad-win.open = true;
+                            notepad-win.minimized = false;
+                            root.active-win = 4;
+                            start-open = false;
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -285,34 +1419,72 @@ export component MainWindow inherits Window {
                     StartTile {
                         icon: @image-url("../assets/icons/cpu.png");
                         label: "Task Manager";
-                        clicked => { app-activated("taskmgr"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("taskmgr");
+                            root.mon-tab = 0;
+                            monitor-win.open = true;
+                            monitor-win.minimized = false;
+                            root.active-win = 3;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/settings.png");
                         label: "Settings";
-                        clicked => { app-activated("settings"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("settings");
+                            settings-win.open = true;
+                            settings-win.minimized = false;
+                            root.active-win = 6;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/file.png");
-                        label: "Files";
-                        clicked => { app-activated("explorer"); start-open = false; }
+                        label: "About";
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("about");
+                            about-win.open = true;
+                            about-win.minimized = false;
+                            root.active-win = 5;
+                            start-open = false;
+                        }
                     }
                     StartTile {
                         icon: @image-url("../assets/icons/wifi.png");
                         label: "Network";
-                        clicked => { app-activated("network"); start-open = false; }
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("network");
+                            root.mon-tab = 1;
+                            monitor-win.open = true;
+                            monitor-win.minimized = false;
+                            root.active-win = 3;
+                            start-open = false;
+                        }
                     }
                 }
             }
             Rectangle {
                 height: 1px;
-                background: #ffffff1a;
+                background: root.c-border;
             }
             HorizontalLayout {
                 height: 32px;
                 Text {
                     text: "NTOS User";
-                    color: #e8e8ea;
+                    color: root.c-text;
                     font-size: 13px;
                     vertical-alignment: center;
                 }
@@ -324,7 +1496,7 @@ export component MainWindow inherits Window {
                     width: 32px;
                     height: 32px;
                     border-radius: 8px;
-                    background: touch.pressed ? #ffffff2e : touch.has-hover ? #ffffff1a : #00000000;
+                    background: touch.pressed ? root.c-tile-pressed : touch.has-hover ? root.c-tile-hover : #00000000;
                     touch := TouchArea {
                         clicked => { app-activated("shutdown"); start-open = false; }
                     }
@@ -340,16 +1512,16 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Centered floating taskbar.
+    // Centered floating taskbar (running/active indicators drive the WM).
     Rectangle {
         x: (root.width - 640px) / 2;
         y: root.height - 68px;
         width: 640px;
         height: 56px;
         border-radius: 16px;
-        background: #141416d9;
+        background: root.c-taskbar-bg;
         border-width: 1px;
-        border-color: #ffffff1f;
+        border-color: root.c-border;
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
@@ -359,42 +1531,171 @@ export component MainWindow inherits Window {
             alignment: center;
             TaskbarButton {
                 icon: @image-url("../assets/icons/start.png");
-                clicked => { start-open = !start-open; }
+                active: root.start-open;
+                clicked => {
+                    root.start-open = !root.start-open;
+                    root.qs-open = false;
+                }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/folder.png");
-                active: true;
-                clicked => { app-activated("explorer"); }
+                running: explorer-win.open;
+                active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
+                clicked => {
+                    app-activated("explorer");
+                    if !explorer-win.open {
+                        explorer-win.open = true;
+                        explorer-win.minimized = false;
+                        root.active-win = 1;
+                    } else if root.active-win == 1 && !explorer-win.minimized {
+                        explorer-win.minimized = true;
+                    } else {
+                        explorer-win.minimized = false;
+                        root.active-win = 1;
+                    }
+                }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/terminal.png");
-                clicked => { app-activated("terminal"); }
+                running: terminal-win.open;
+                active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
+                clicked => {
+                    app-activated("terminal");
+                    if !terminal-win.open {
+                        terminal-win.open = true;
+                        terminal-win.minimized = false;
+                        root.active-win = 2;
+                    } else if root.active-win == 2 && !terminal-win.minimized {
+                        terminal-win.minimized = true;
+                    } else {
+                        terminal-win.minimized = false;
+                        root.active-win = 2;
+                    }
+                }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/monitor.png");
-                clicked => { app-activated("monitor"); }
+                running: monitor-win.open;
+                active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
+                clicked => {
+                    app-activated("monitor");
+                    if !monitor-win.open {
+                        monitor-win.open = true;
+                        monitor-win.minimized = false;
+                        root.active-win = 3;
+                    } else if root.active-win == 3 && !monitor-win.minimized {
+                        monitor-win.minimized = true;
+                    } else {
+                        monitor-win.minimized = false;
+                        root.active-win = 3;
+                    }
+                }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/notepad.png");
-                clicked => { app-activated("notepad"); }
+                running: notepad-win.open;
+                active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
+                clicked => {
+                    app-activated("notepad");
+                    if !notepad-win.open {
+                        notepad-win.open = true;
+                        notepad-win.minimized = false;
+                        root.active-win = 4;
+                    } else if root.active-win == 4 && !notepad-win.minimized {
+                        notepad-win.minimized = true;
+                    } else {
+                        notepad-win.minimized = false;
+                        root.active-win = 4;
+                    }
+                }
             }
             TaskbarButton {
                 icon: @image-url("../assets/icons/settings.png");
-                clicked => { app-activated("settings"); }
+                running: settings-win.open;
+                active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
+                clicked => {
+                    app-activated("settings");
+                    if !settings-win.open {
+                        settings-win.open = true;
+                        settings-win.minimized = false;
+                        root.active-win = 6;
+                    } else if root.active-win == 6 && !settings-win.minimized {
+                        settings-win.minimized = true;
+                    } else {
+                        settings-win.minimized = false;
+                        root.active-win = 6;
+                    }
+                }
             }
         }
     }
 
-    // Tray island, bottom-right.
+    // Quick-settings flyout (tray click).
+    if root.qs-open: Rectangle {
+        x: root.width - 260px;
+        y: root.height - 68px - 168px;
+        width: 244px;
+        height: 156px;
+        border-radius: 16px;
+        background: root.c-panel-bg;
+        border-width: 1px;
+        border-color: root.c-border;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Text {
+                text: "Quick settings";
+                color: root.c-text;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { vertical-alignment: center; text: "Theme"; color: root.c-text; font-size: 13px; }
+                Rectangle {
+                    width: 110px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: #b88cff;
+                    qs-theme-t := TouchArea {
+                        clicked => { root.light-theme = !root.light-theme; }
+                    }
+                    Text {
+                        x: 0px;
+                        y: 8px;
+                        width: 110px;
+                        horizontal-alignment: center;
+                        text: root.light-theme ? "Light" : "Dark";
+                        color: #14101c;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+                }
+            }
+            Text {
+                text: root.net-text;
+                color: root.c-text-dim;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.display-text;
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
+        }
+    }
+
+    // Tray island, bottom-right (click toggles quick settings).
     Rectangle {
         x: root.width - 196px;
         y: root.height - 68px;
         width: 180px;
         height: 56px;
         border-radius: 16px;
-        background: #141416d9;
+        background: root.c-taskbar-bg;
         border-width: 1px;
-        border-color: #ffffff1f;
+        border-color: root.c-border;
         HorizontalLayout {
             padding: 10px;
             spacing: 10px;
@@ -406,9 +1707,15 @@ export component MainWindow inherits Window {
             }
             Text {
                 text: clock-text;
-                color: #f0f0f2;
+                color: root.c-text;
                 font-size: 13px;
                 vertical-alignment: center;
+            }
+        }
+        TouchArea {
+            clicked => {
+                root.qs-open = !root.qs-open;
+                root.start-open = false;
             }
         }
     }
