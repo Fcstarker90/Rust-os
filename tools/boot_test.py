@@ -2,7 +2,7 @@
 """Drive a QEMU boot over a TCP serial socket for interactive triage.
 
 Usage:
-  py -3 tools/boot_test.py [--seconds N] [--gdb] [--gui] [--debug-int] [--whpx] [shell commands...]
+  py -3 tools/boot_test.py [--seconds N] [--gdb] [--gui] [--debug-kernel] [--debug-int] [--whpx] [shell commands...]
 
   --debug-int   pass -d int,cpu_reset -D target/qemu-debug.log (off by default;
                 very noisy and slows TCG dramatically)
@@ -13,7 +13,10 @@ QEMU launches headless (OVMF pflash + ESP ide drive) at the monitor-selected
 GOP mode (1920x1080 on QEMU's default VGA; -m 512M), serial is a TCP server on 127.0.0.1:4444, and a
 QEMU monitor TCP socket on 127.0.0.1:4445 supports headless `screendump`
 capture (`nc 127.0.0.1 4445` -> `screendump target/boot-screen.ppm`).
-Pass --gui for an interactive SDL window (-display sdl). The script
+Pass --gui for an interactive SDL window (-display sdl); GUI mode uses
+target/esp-release.img (release kernel) by default for usable software-
+rendering speed -- build it with make_esp.py + the --release kernel, or
+pass --debug-kernel to use the debug target/esp.img instead. The script
 connects, skips the shell countdown, sends each command, collects serial
 output + debugcon (port 0xE9) to target/boot-serial.log / target/boot-debug.log,
 then kills QEMU. Exit code is QEMU's (killed = 0 for harness purposes).
@@ -151,6 +154,7 @@ def main(argv) -> int:
     seconds = 40
     gdb = False
     gui = False
+    debug_kernel = False
     debug_int = False
     whpx = False
     commands = []
@@ -167,6 +171,8 @@ def main(argv) -> int:
             commands.append("__GDB_STOP__")
         elif a == "--gui":
             gui = True
+        elif a == "--debug-kernel":
+            debug_kernel = True
         elif a == "--debug-int":
             # Interrupt/reset tracing (-d int,cpu_reset). Very noisy and
             # slows TCG dramatically; opt-in only for triage.
@@ -199,6 +205,16 @@ def main(argv) -> int:
     # 512 MiB: headroom for a 1920x1080 32-bpp double buffer (~15.8 MiB)
     # plus the kernel heap, frame allocator, and GOP MMIO mapping.
     display_arg = ["-display", "sdl"] if gui else ["-display", "none"]
+    # GUI runs default to the release-kernel ESP (software rendering at
+    # opt-level 0 under TCG is unusably slow); --debug-kernel opts back
+    # into target/esp.img. Headless runs keep using target/esp.img.
+    esp_img = "target/esp.img"
+    if gui and not debug_kernel:
+        if os.path.exists("target/esp-release.img"):
+            esp_img = "target/esp-release.img"
+        else:
+            print("warning: target/esp-release.img not found; falling back "
+                  "to debug target/esp.img (build release ESP for GUI)", flush=True)
     args = [
         QEMU,
         "-machine", "q35",
@@ -207,7 +223,7 @@ def main(argv) -> int:
         # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
         "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
         "-drive", "if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd",
-        "-drive", "format=raw,file=target/esp.img,if=ide,index=0",
+        "-drive", f"format=raw,file={esp_img},if=ide,index=0",
         "-drive", "format=raw,file=target/blk-test.img,if=none,id=blk0",
         "-device", "virtio-blk-pci,drive=blk0",
         "-netdev", f"socket,id=n0,listen=:{NET_PORT}",

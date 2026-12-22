@@ -14492,6 +14492,7 @@ fn init_desktop_slint() -> ! {
     // (Tick-gating was tried first: guest ticks crawl under TCG.)
     let mut moved_since_log: u64 = 0;
     let mut pending_cycles: u64 = 0;
+    let mut pending_dirty_px: u64 = 0;
     let mut pending_pos = (0i32, 0i32);
 
     loop {
@@ -14575,15 +14576,31 @@ fn init_desktop_slint() -> ! {
         let out = shell.render();
         let world_dirty = out.count > 0;
         if world_dirty {
-            shell_ui::composite_dirty(
-                shell.buffer(),
-                fb_info.width,
-                fb_info.width,
-                fb_info.height,
-                sink.mem(),
-                pitch,
-                &out.rects[..out.count],
-            );
+            // Restore clean wallpaper under each dirty rect BEFORE
+            // compositing: Slint's premultiplied buffer holds alpha=0
+            // where translucent surfaces unhovered/moved/closed, and
+            // blending alpha=0 over the backbuffer would leave the
+            // previous frame's hover/window pixels ghosted forever
+            // (stuck hover boxes, 2026-12-22 user report). Wallpaper
+            // copy is row-memcpy from the cache at cache speed.
+            for r in &out.rects[..out.count] {
+                let clip = win32k::ClipRect {
+                    x: r.0,
+                    y: r.1,
+                    w: r.2 as i32,
+                    h: r.3 as i32,
+                };
+                draw_wallpaper_rect(&mut sink, clip, fb_h);
+                shell_ui::composite_dirty(
+                    shell.buffer(),
+                    fb_info.width,
+                    fb_info.width,
+                    fb_info.height,
+                    sink.mem(),
+                    pitch,
+                    &[*r],
+                );
+            }
             for r in &out.rects[..out.count] {
                 win32k::copy_damage_to_framebuffer(
                     &mut fb_mem,
@@ -14624,10 +14641,15 @@ fn init_desktop_slint() -> ! {
         // Present-cost sample (render+composite+flush+cursor stamp).
         // SAFETY: see frame_t0 note.
         let frame_cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(frame_t0);
+        let dirty_px: u64 = out.rects[..out.count]
+            .iter()
+            .map(|r| r.2 as u64 * r.3 as u64)
+            .sum();
         if cursor_moved {
             moved_since_log += 1;
             if frame_cycles > pending_cycles {
                 pending_cycles = frame_cycles;
+                pending_dirty_px = dirty_px;
                 pending_pos = cur;
             }
         }
@@ -14639,8 +14661,11 @@ fn init_desktop_slint() -> ! {
             serial::write_u64_dec(pending_pos.1.max(0) as u64);
             serial::write_str(" frame_cycles=");
             serial::write_u64_dec(pending_cycles);
+            serial::write_str(" dirty_px=");
+            serial::write_u64_dec(pending_dirty_px);
             serial::write_str("\n");
             pending_cycles = 0;
+            pending_dirty_px = 0;
         }
 
         prev_pos = cur;

@@ -307,6 +307,27 @@ mod tests {
         assert_eq!(dst[4..8], [0, 0, 255, 0]);
         // blend: R = 100 + 0x10*(255-128)/255 = 100 + 7 = 107
         assert_eq!(dst[10], 107);
+        // Ghost-restore sequence (kernel protocol): hover paint gone ->
+        // restore clean wallpaper bytes for the rect, then composite the
+        // cleared (alpha=0) frame -> dst must equal the original exactly.
+        let mut dst2 = vec![0u8; 4 * 4 * 4];
+        for px_ in dst2.chunks_exact_mut(4) {
+            px_.copy_from_slice(&[0x30, 0x20, 0x10, 0]);
+        }
+        let orig = dst2.clone();
+        let mut hover = [PremultipliedRgbaColor::default(); 4];
+        hover[1] = PremultipliedRgbaColor {
+            red: 40,
+            green: 40,
+            blue: 44,
+            alpha: 217,
+        };
+        composite_dirty(&hover, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)]);
+        assert_ne!(dst2[4..8], orig[4..8], "hover must paint");
+        dst2[4..8].copy_from_slice(&orig[4..8]); // wallpaper restore
+        let cleared = [PremultipliedRgbaColor::default(); 4];
+        composite_dirty(&cleared, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)]);
+        assert_eq!(dst2, orig, "unhover must restore exact wallpaper");
         // dst holding only the transparent first pixel: nothing written
         let mut tiny = vec![0u8; 4];
         assert_eq!(
@@ -424,6 +445,53 @@ mod tests {
                 ppm.push((p.blue as u32 + bg[2] * inv / 255) as u8);
             }
             std::fs::write(&path, ppm).expect("ppm dump");
+        }
+        // Dirty-scope diagnostics (Step 0): empty moves must not redraw
+        // at all; hover must dirty only the hovered element's rect.
+        {
+            let area = |o: &RenderOutcome| -> u64 {
+                o.rects[..o.count]
+                    .iter()
+                    .map(|r| r.2 as u64 * r.3 as u64)
+                    .sum()
+            };
+            shell.pointer_moved(300, 100);
+            let o = shell.render();
+            assert_eq!(
+                o.count, 0,
+                "empty-wallpaper move must not redraw: {:?}",
+                &o.rects[..o.count]
+            );
+            shell.pointer_moved(68, 64); // DesktopIcon 1 hover
+            let o = shell.render();
+            assert!(
+                o.count >= 1 && area(&o) <= 20_000,
+                "icon hover dirty too large: {:?} area={}",
+                &o.rects[..o.count],
+                area(&o)
+            );
+            shell.pointer_moved(70, 66); // move within same icon
+            let o = shell.render();
+            assert_eq!(
+                o.count, 0,
+                "move within hovered icon must not redraw: {:?}",
+                &o.rects[..o.count]
+            );
+            shell.pointer_moved(400, 60); // unhover to empty wallpaper
+            let o = shell.render();
+            assert!(
+                o.count >= 1 && area(&o) <= 20_000,
+                "unhover dirty too large: {:?} area={}",
+                &o.rects[..o.count],
+                area(&o)
+            );
+            shell.pointer_moved(420, 60);
+            let o = shell.render();
+            assert_eq!(
+                o.count, 0,
+                "empty move after unhover must not redraw: {:?}",
+                &o.rects[..o.count]
+            );
         }
         // Idle render: nothing redraws without new events.
         let idle = shell.render();

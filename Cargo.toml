@@ -85,3 +85,15 @@ ntabi = { path = "crates/ntabi" }
 panic = "abort"
 debug = true
 strip = "none"
+
+# Slint renderer code is hot in dev builds too (kernel debug builds run
+# the GUI); compile the Slint packages at opt-level 3 in dev profile.
+# Our own crates stay opt-level 0 for fast compile/debug.
+[profile.dev.package.slint]
+opt-level = 3
+[profile.dev.package.i-slint-core]
+opt-level = 3
+[profile.dev.package.i-slint-renderer-software]
+opt-level = 3
+[profile.dev.package.i-slint-common]
+opt-level = 3
