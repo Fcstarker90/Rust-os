@@ -14553,7 +14553,7 @@ fn init_desktop_slint() -> ! {
     shell.set_display_text("NTOS · Slint shell · 1920x1080");
     let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
     if ip != 0 {
-        let mut sbuf = [0u8; 32];
+        let mut sbuf = [0u8; 64];
         let mut p = 0usize;
         for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
             if i > 0 {
@@ -14967,7 +14967,7 @@ fn init_desktop_slint() -> ! {
                         })
                         .unwrap_or(Err(ntabi::NtStatus::UNSUCCESSFUL));
                     if saved.is_ok() {
-                        let mut sbuf = [0u8; 32];
+                        let mut sbuf = [0u8; 64];
                         let n = fmt_dec_into(&mut sbuf, text.len() as u64);
                         sbuf[n..n + 13].copy_from_slice(b" bytes saved");
                         shell.set_notepad_status(core::str::from_utf8(
@@ -15302,3 +15302,4 @@ fn panic(info: &PanicInfo) -> ! {
     };
     hal::bugcheck::panic_dump(file, line, column)
 }
+
