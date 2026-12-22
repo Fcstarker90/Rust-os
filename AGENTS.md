@@ -81,7 +81,8 @@ Ours (Cargo workspace at root):
 | `cm/` | `cm` | Registry hives (binary parse + in-memory tree) |
 | `ldr/` | `ldr` | PE32/PE32+ loader: sections, reloc, IAT/EAT, TLS, synthetic system DLLs |
 | `se/` | `se` | SIDs, tokens, ACLs, access checks |
-| `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`), and the pure-integer software D3D8 rasterizer (`d3d8_sw`, SSDT 41) that renders GTA III to GOP |
+| `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`), and the pure-integer software D3D8 rasterizer (`d3d8_sw`, SSDT 41) that renders GTA III to GOP. **Legacy desktop — do not extend** (replaced by `shell_ui`; retained behind `USE_SLINT_SHELL=false` for regression comparison) |
+| `shell_ui/` | `shell_ui` | **Active desktop shell (Phase 3+)**: Slint 1.19.1 `#![no_std]` Fluent-style UI (`ui/main.slint`, `slint-build` + `EmbedForSoftwareRenderer`), `MinimalSoftwareWindow` dirty-region rendering into premultiplied RGBA, embedded Inter bitmap font + PNG icons (`gen_assets.py` → `assets/`). Kernel wiring: `kernel/src/main.rs::init_desktop_slint` |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` | Win32 API subsystem crates over `ntdll`/`win32k` |
 | `net/` | `net` | Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP stack behind AFD/Winsock |
 | `targets/` | — | Custom target JSON (`x86_64-nt-os.json`) |
@@ -96,7 +97,7 @@ All commands run from repo root.
 # NOTE: On Windows hosts with MinGW64 (no MSVC link.exe), use `+nightly-x86_64-pc-windows-gnu`
 # (installed with `rust-src`, `rustfmt`, and `x86_64-unknown-uefi`). Replace with `+nightly` on MSVC hosts.
 
-# Host-testable pure crates (all 560 tests)
+# Host-testable pure crates (all 593 tests, incl. shell_ui)
 cargo +nightly-x86_64-pc-windows-gnu test
 
 # Kernel for the custom bare-metal target (add `--release` for smooth QEMU TCG speed)
@@ -112,6 +113,7 @@ cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-
 # Rebuild offline font/icon atlases (only when changing fonts or icons; requires Python Pillow)
 py -3 crates\ntfont\gen_atlas.py
 py -3 win32k\gen_icons.py
+py -3 shell_ui\gen_assets.py   # Slint Inter bitmap-font blob + PNG icons
 
 # Render 4 pixel-exact 1280x800 GopSink visual QA snapshots (List, Grid+Details, Settings+Toast, Desktop Shell)
 $env:RF_RENDER_DIR = "target\rf_snapshots"

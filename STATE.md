@@ -102,6 +102,7 @@ Host facts at Phase 0 (verified on this machine, 2026-12-12):
 | `kernelbase` | `subsystems/kernelbase/` | 🟢 VERIFIED (M10) | NTSTATUS→Win32 mapping (never 0 on failure), last-error, VirtualAlloc/Free over ntdll — host tests pass (host invoke honestly NOT_IMPLEMENTED) |
 | `kernel32` | `subsystems/kernel32/` | 🟢 VERIFIED (M10) | GetStdHandle (PEB walk), CreateFileW CON-alias classification, Read/Write/CloseHandle BOOL wrappers, ExitProcess — host tests pass |
 | `win32k` | `win32k/` | 🟢 VERIFIED (M11 + RustyFiles 1:1 GUI, live QEMU 2026-12-15) | FB validation/clipping, window manager, GDI, plus full RustyFiles 1:1 Obsidian Glass compositor (`rf_theme`, `rf_gfx`, `rf_icons`, `rf_wallpaper`, `rf_explorer`, `rf_shell` — 265 host tests pass, 4×1280×800 GopSink PNGs visually verified + live-boot screendumps audited) |
+| `shell_ui` | `shell_ui/` | 🟢 VERIFIED (Phase 3 spike, 2026-12-22) | Slint 1.19.1 `#![no_std]` desktop shell: `MinimalSoftwareWindow` + `RepaintBufferType::ReusedBuffer` dirty-region rendering into premultiplied-RGBA buffer, embedded Inter bitmap font (OFL, PIL-generated `assets/inter_bitmap.bin`, registered via `Renderer::register_bitmap_font`), Fluent-style `.slint` UI with embedded PNG icons (`@image-url`, `EmbedForSoftwareRenderer`), palette `#141416` taskbar / `#B88CFF` accent. Kernel composites dirty rects over wallpaper backbuffer (`composite_dirty`) and flushes via `copy_damage_to_framebuffer`. 3 host tests pass; QEMU-boot verified (see Verification Log). Replaces `rf_*` desktop behind `USE_SLINT_SHELL` flag; old desktop retained for regression comparison only — do not extend it |
 | `user32` | `subsystems/user32/` | 🟢 VERIFIED (M11) | CreateWindowEx/Destroy/Show/GetMessage/Dispatch/Post wrappers over explicit WindowManager state (S14 deviation) — host test passes |
 | `gdi32` | `subsystems/gdi32/` | 🟢 VERIFIED (M11) | Rectangle/FillRect/TextOut with coord sanity + last-error — host test passes |
 | `net` | `net/` | 🟢 VERIFIED (M12) | Packet parse/build with checksums, ARP/ICMP/UDP, TCP state machine w/ retransmit, AFD/Winsock layer + WSA mapping — 13 host tests pass; kernel loopback smoke integrated. VirtIO-Net transport deferred (S15) |
@@ -210,6 +211,8 @@ Host facts at Phase 0 (verified on this machine, 2026-12-12):
 
 | 2026-12-22 | **Phase 2 — kernel `alloc` + real heap** | ✅ **Done.** `-Z build-std=core,alloc` (kernel only); new `mm::kheap` (boundary-tag coalescing first-fit, first-fit block carving, O(1) coalescing, 16 B alignment, 12 host-tested cases incl. align-64, exhaustion, split/merge, high-water) + `kernel/src/kheap.rs` (`#[global_allocator]` `KernelAlloc`, local-IRQ-save spinlock, logged `alloc_error_handler`). Heap window `0xFFFF_A200_0000_0000` (PML4 slot 324, RW+NX), 12,288 frames (48 MiB) mapped at boot from `FrameAllocator` by `map_kernel_heap()` (W^X holds, `IdentityPhysMem` page-by-page). Boot log: `frames total=` down by 12,288+~26 tables; `MM: kernel heap online base=0xffffa20000000000 size=48 MiB frames=12288`; `MM: kernel heap smoke vec_len=1024 … live_bytes=8192`. `cargo test` workspace green (incl. new mm tests), debug+release `ntoskrnl` build, headless boot clean to desktop (first frame tick≈191, no BugCheck). |
 
+| 2026-12-22 | **Phase 3 - Slint 1.19.1 `shell_ui` spike (Phase 4 gate PASSED)** | ✅ **Done.** New `shell_ui/` crate (`#![no_std]`+`alloc`): `slint =1.19.1`, `default-features=false`, features `renderer-software, compat-1-2, libm, unsafe-single-threaded` (+ direct `i-slint-core` for `BitmapFont` construction); `slint-build` with `with_style("fluent")` + `EmbedForSoftwareRenderer`. **Gate (Phase 4): PASS** - crate + `slint-build` transitives compile clean on `targets/x86_64-nt-os.json` (soft-float/no-SSE via `libm` path); kernel links Slint, debug+release `ntoskrnl` builds ✅. UI (`shell_ui/ui/main.slint`): single window sized by backend `set_size` (1920x1080 GOP), transparent background, desktop icons, glass welcome card, centered floating taskbar (hover/active states), floating Start panel (search `TextInput`, 8 PNG-icon tiles, power tile), tray island with live clock property. Text: embedded Inter bitmap font (`shell_ui/gen_assets.py` -> `assets/inter_bitmap.bin`, 109,198 B; glyphs at 10/12/13/14/16/18/20/24 px, ASCII+extras incl. middle-dot; `x`=left-bearing<<6, `y`=ymin<<6 baseline-up-positive per `pixelfont.rs` semantics) registered at startup; compiler's "no system Inter font" warning is benign (runtime registration matches family `Inter` first). Icons: 11 PIL-drawn 64x64 RGBA PNGs in `assets/icons/`. Kernel wiring (`kernel/src/main.rs::init_desktop_slint`, `USE_SLINT_SHELL=true` default): wallpaper primed+presented first, Slint renders dirty-only (`ReusedBuffer`) into premultiplied RGBA, `shell_ui::composite_dirty` blends over backbuffer, per-rect `copy_damage_to_framebuffer` flush, cursor save/restore patch on top; PS/2 mouse (move/down/up edges) + keyboard ring dispatched as Slint `WindowEvent`s; `SLINT: ptr down/up x= y=` + `SLINT: app-activated '<name>'` serial logs; 1 s RTC clock property refresh. **Verification (text-only, no image viewing):** host `cargo test -p shell_ui` 3/3 (font metrics incl. baseline/descender invariants, blend math, 640x480 render: taskbar opaque dark, transparent corners, title ink above baseline = upright, idle frame = 0 rects); full host suite **593 passed**; headless QEMU (`target/slint_verify.py`, monitor screendump PPM stats only): `SLINT: first frame presented rects=1`, 1920x1080, 1102 unique colors @1/4 scale, taskbar pixel (18,18,19), wallpaper gradient varies + non-black, card title ink 241 px, start-icon pixels 140, Start click at (830,1040) opens panel (184,817 dark-glass px, folder orange 432 px), tile click at measured icon centroid (676,841) -> serial `SLINT: app-activated 'explorer'`, coords exact (zero drift), no PANIC/BUGCHECK. Legacy `rf_*` desktop untouched behind flag. **Next (after user review):** Explorer/Terminal/Monitor/Notepad as Slint windows on this shell. |
+
 ## Active Stubs
 
 A stub = returns `STATUS_NOT_IMPLEMENTED` (or, for scaffold crates, exports
@@ -298,7 +301,7 @@ First `STATUS_NOT_IMPLEMENTED`-returning functions landed in M6 (`nt/src/vm.rs` 
 ### License
 - Repo `LICENSE`: **GPL v3** (copyleft). Unchanged.
 - `[workspace.package] license` in `Cargo.toml`: `"MIT OR Apache-2.0"` → **`"GPL-3.0-only"`** (resolved the conflict with `LICENSE`).
-- Third-party crates: none (Cargo.lock is all 0.1.0 path deps). vello_cpu 0.5.x is **Apache-2.0 OR MIT** (permissive, compatible with a GPLv3 combined work) — evaluated but **NOT adopted** (see gate below).
+- Third-party crates: Slint 1.19.1 family (`slint`, `i-slint-core`, `i-slint-renderer-software`, `slint-build` + transitives; GPL-3.0-only OR Slint royalty/software licenses per crate manifests) for `shell_ui` only — see Phase 3 verification row. vello_cpu 0.5.x is **Apache-2.0 OR MIT** (permissive, compatible with a GPLv3 combined work) — evaluated but **NOT adopted** (see gate below).
 
 ### 1080p GOP + BootInfo pixel format (implemented + host-tested + target-built)
 | Component | Status | File | Notes |
@@ -361,13 +364,19 @@ scope: the shell is being rebuilt on **Slint** (see handoff phases), not `rf_gfx
    host-tested), 48 MiB window at `0xFFFF_A200_0000_0000` backed by 12,288
    frames from `FrameAllocator` (mapped RW+NX at boot, PML4 slot 324); layout
    documented in this file (see "alloc / heap — DONE") and `AGENTS.md`.
-2. **Phase 3** — `shell_ui` Slint spike: Slint 1.16+, built-in Fluent 2 style,
-   `default-features = false`, `renderer-software` + `libm`, exact feature set
-   taken from crates.io `Cargo.toml`; single 1920×1080 window, `MinimalSoftwareWindow`,
-   dirty-region flush to GOP; embedded AA font + crisp RGBA icons (no ntfont/rf_*).
-3. **Phase 4 gate** — if Slint/`slint-build`/transitives fail on `x86_64-nt-os`
-   (soft-float, no SSE): STOP, do NOT fall back to `rf_*`; report the exact
+2. **Phase 3 ✅ (2026-12-22)** — `shell_ui` Slint spike: Slint **1.19.1**,
+   built-in Fluent style (`with_style("fluent")`), `default-features = false`,
+   `renderer-software` + `libm` + `unsafe-single-threaded` + `compat-1-2`;
+   single window at GOP resolution (1920×1080), `MinimalSoftwareWindow`
+   (`ReusedBuffer` dirty regions), premultiplied-RGBA buffer composited over
+   the wallpaper backbuffer, per-rect GOP flush; embedded Inter bitmap font +
+   PIL PNG icons (no ntfont/rf_*). Verified end-to-end in QEMU (render, Start
+   panel, tile click -> kernel callback) — see Verification Log.
+3. **Phase 4 gate ✅ PASSED (2026-12-22)** — Slint/`slint-build`/transitives
+   compile and link on `x86_64-nt-os` (soft-float, no SSE) via the `libm`
+   feature path; no target-spec change and no SSE user-space compositor
+   needed. (Had it failed: STOP, do NOT fall back to `rf_*`; report the exact
    error, offending crate/feature, and options ((a) separate SSE-enabled
    user-space compositor target + kernel FPU/SSE context-switch audit,
-   (b) target-spec change).
+   (b) target-spec change).)
 4. **Phase 5** — full report; PAUSE for user review after the Slint spike.

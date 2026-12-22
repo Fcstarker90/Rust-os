@@ -488,7 +488,13 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
     serial::write_str(
         "NTOS boot complete (Win32 console subsystem up). Entering persistent desktop.\n",
     );
-    init_desktop()
+    // Phase 3: the Slint shell replaces the rf_* desktop. The old
+    // desktop stays behind this flag for regression comparison only.
+    if USE_SLINT_SHELL {
+        init_desktop_slint()
+    } else {
+        init_desktop()
+    }
 }
 
 /// Form a byte slice over a physical (identity-mapped) firmware table.
@@ -14357,6 +14363,249 @@ fn init_desktop() -> ! {
             }
         }
         prev = cur;
+        core::hint::spin_loop();
+    }
+}
+
+/// Phase 3 gate flag: boot into the Slint shell (default) instead of
+/// the legacy `rf_*` desktop. Flipping to `false` restores the old
+/// desktop verbatim for regression comparison; no other code differs.
+const USE_SLINT_SHELL: bool = true;
+
+/// Persistent graphical desktop on Slint 1.19 (Phase 3 spike):
+/// single 1920x1080 (or GOP-mode) window rendered by the software
+/// renderer into a premultiplied-RGBA buffer with dirty-region
+/// partial rendering. Dirty rects composite over the
+/// wallpaper-primed backbuffer and flush to GOP; the cursor keeps
+/// the proven save/restore patch path on top. Input comes from the
+/// same PS/2 drains the legacy desktop uses. Runs until the Start
+/// menu power tile is activated. Never returns.
+fn init_desktop_slint() -> ! {
+    // SAFETY: statics published once by init_m11 (see init_desktop).
+    let fb_info = match unsafe { *core::ptr::addr_of!(FB_INFO_STATIC) } {
+        Some(info) => info,
+        None => {
+            serial::write_str("SLINT: no GOP framebuffer - halting (serial only)\n");
+            halt_forever()
+        }
+    };
+    let fb_mem_ptr = unsafe { *core::ptr::addr_of!(FB_MEM_PTR_STATIC) };
+    if fb_mem_ptr.is_null() {
+        serial::write_str("SLINT: no GOP framebuffer - halting (serial only)\n");
+        halt_forever()
+    }
+    serial::write_str("SLINT: entering graphical session\n");
+    // SAFETY: GOP window mapped by init_m11, outlives the session.
+    let fb_total = fb_info.total_bytes() as usize;
+    let mut fb_mem = unsafe { core::slice::from_raw_parts_mut(fb_mem_ptr, fb_total) };
+    if fb_total > BACKBUFFER_CAP {
+        serial::write_str("SLINT: framebuffer exceeds backbuffer - halting (serial only)\n");
+        halt_forever()
+    }
+    // SAFETY: BACKBUFFER is desktop-session-owned (see init_desktop).
+    let backbuffer = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(BACKBUFFER) as *mut u8, fb_total)
+    };
+    let mut sink = win32k::GopSink::new(fb_info, backbuffer).expect("slint sink");
+    let (fb_w, fb_h) = (fb_info.width as i32, fb_info.height as i32);
+    let pitch = fb_info.pitch_bytes as usize;
+
+    // Wallpaper first: primed into the backbuffer and presented, so
+    // the desktop backdrop is visible while the first Slint frame
+    // renders (it composites premultiplied UI over these pixels).
+    render_wallpaper_cache();
+    draw_wallpaper_rect(
+        &mut sink,
+        win32k::ClipRect {
+            x: 0,
+            y: 0,
+            w: fb_w,
+            h: fb_h,
+        },
+        fb_h,
+    );
+    win32k::copy_damage_to_framebuffer(
+        &mut fb_mem,
+        sink.mem(),
+        &fb_info,
+        win32k::ClipRect {
+            x: 0,
+            y: 0,
+            w: fb_w,
+            h: fb_h,
+        },
+    );
+
+    shell_ui::set_time_ms(0);
+    let mut shell = match shell_ui::Shell::new(fb_info.width, fb_info.height) {
+        Ok(s) => s,
+        Err(e) => {
+            serial::write_str("SLINT BUGCHECK: shell init failed: ");
+            serial::write_str(e);
+            serial::write_str("\n");
+            halt_forever()
+        }
+    };
+    shell.on_app_activated(|name| {
+        serial::write_str("SLINT: app-activated '");
+        serial::write_str(&name);
+        serial::write_str("'\n");
+        if &*name == "shutdown" {
+            serial::write_str("SLINT: shutdown requested\n");
+            halt_forever()
+        }
+    });
+    shell.set_status_text("Slint software renderer - kernel heap online");
+    {
+        let (tb, tn, _db, _dn) = tray_clock_strings();
+        if tn > 0 {
+            if let Ok(t) = core::str::from_utf8(&tb[..tn]) {
+                shell.set_clock_text(t);
+            }
+        }
+    }
+    shell.request_redraw();
+    serial::write_str("SLINT: shell online ");
+    serial::write_u64_dec(fb_info.width as u64);
+    serial::write_str("x");
+    serial::write_u64_dec(fb_info.height as u64);
+    serial::write_str("\n");
+
+    let mut prev_pos = (
+        MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
+        MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    let mut prev_btns: u8 = 0;
+    let mut patch_valid = false;
+    let mut first_frame = false;
+    let mut last_clock_tick: u64 = u64::MAX;
+
+    loop {
+        let tick = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+        shell_ui::set_time_ms(tick.wrapping_mul(10));
+        ps2_drain_mouse(48);
+        ps2_drain_keyboard(16);
+
+        let cur = (
+            MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
+            MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed),
+        );
+        let btns = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed);
+        let cursor_moved = cur != prev_pos;
+        if cursor_moved {
+            shell.pointer_moved(cur.0, cur.1);
+        }
+        if btns & 1 != 0 && prev_btns & 1 == 0 {
+            serial::write_str("SLINT: ptr down x=");
+            serial::write_u64_dec(cur.0.max(0) as u64);
+            serial::write_str(" y=");
+            serial::write_u64_dec(cur.1.max(0) as u64);
+            serial::write_str("\n");
+            shell.pointer_pressed(cur.0, cur.1);
+        }
+        if btns & 1 == 0 && prev_btns & 1 != 0 {
+            serial::write_str("SLINT: ptr up x=");
+            serial::write_u64_dec(cur.0.max(0) as u64);
+            serial::write_str(" y=");
+            serial::write_u64_dec(cur.1.max(0) as u64);
+            serial::write_str("\n");
+            shell.pointer_released(cur.0, cur.1);
+        }
+
+        // Keyboard ring -> Slint key events (chars + named keys).
+        for _ in 0..16 {
+            let head = KEY_RING_HEAD.load(core::sync::atomic::Ordering::Relaxed);
+            let tail = KEY_RING_TAIL.load(core::sync::atomic::Ordering::Relaxed);
+            if head == tail {
+                break;
+            }
+            // SAFETY: head/tail are the ring indices guarded above.
+            let c = unsafe { (*core::ptr::addr_of!(KEY_RING))[head] };
+            KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
+            let text: [u8; 4] = match c {
+                0x08 => [0x08, 0, 0, 0],
+                b'\r' => [b'\r', 0, 0, 0],
+                b'\t' => [b'\t', 0, 0, 0],
+                0x1B => [0x1B, 0, 0, 0],
+                0x20..=0x7E => [c, 0, 0, 0],
+                _ => continue,
+            };
+            let len = if text[1] == 0 { 1 } else { 4 };
+            if let Ok(s) = core::str::from_utf8(&text[..len]) {
+                shell.key_pressed(s);
+                shell.key_released(s);
+            }
+        }
+
+        // 1-second clock refresh (10 ms ticks).
+        if tick.wrapping_sub(last_clock_tick) >= 100 {
+            last_clock_tick = tick;
+            let (tb, tn, _db, _dn) = tray_clock_strings();
+            if tn > 0 {
+                if let Ok(t) = core::str::from_utf8(&tb[..tn]) {
+                    shell.set_clock_text(t);
+                    shell.request_redraw();
+                }
+            }
+        }
+
+        // Erase last frame's cursor in the backbuffer before compositing.
+        if patch_valid {
+            restore_cursor_patch(&mut sink, fb_w, fb_h);
+            patch_valid = false;
+        }
+
+        let out = shell.render();
+        let world_dirty = out.count > 0;
+        if world_dirty {
+            shell_ui::composite_dirty(
+                shell.buffer(),
+                fb_info.width,
+                fb_info.width,
+                fb_info.height,
+                sink.mem(),
+                pitch,
+                &out.rects[..out.count],
+            );
+            for r in &out.rects[..out.count] {
+                win32k::copy_damage_to_framebuffer(
+                    &mut fb_mem,
+                    sink.mem(),
+                    &fb_info,
+                    win32k::ClipRect {
+                        x: r.0,
+                        y: r.1,
+                        w: r.2 as i32,
+                        h: r.3 as i32,
+                    },
+                );
+            }
+            if !first_frame {
+                first_frame = true;
+                serial::write_str("SLINT: first frame presented rects=");
+                serial::write_u64_dec(out.count as u64);
+                serial::write_str(" tick=");
+                serial::write_u64_dec(tick);
+                serial::write_str("\n");
+            }
+        }
+
+        if world_dirty || cursor_moved {
+            save_cursor_patch(&mut sink, cur.0, cur.1, fb_w, fb_h);
+            patch_valid = true;
+            win32k::draw_cursor(&mut sink, cur.0, cur.1);
+            if let Some(r) = cursor_footprint(cur.0, cur.1, fb_w, fb_h) {
+                win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, r);
+            }
+            if cursor_moved {
+                if let Some(r) = cursor_footprint(prev_pos.0, prev_pos.1, fb_w, fb_h) {
+                    win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, r);
+                }
+            }
+        }
+
+        prev_pos = cur;
+        prev_btns = btns;
         core::hint::spin_loop();
     }
 }

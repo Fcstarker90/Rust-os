@@ -30,3 +30,4 @@ ntgfx = { path = "../crates/ntgfx" }
 ntfont = { path = "../crates/ntfont" }
 ntui = { path = "../crates/ntui" }
 net = { path = "../net" }
+shell_ui = { path = "../shell_ui" }

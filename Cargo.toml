@@ -31,6 +31,7 @@ members = [
     "net",
     "kernel",
     "boot",
+    "shell_ui",
 ]
 # Host-buildable crates only: bare `cargo build` / `cargo test` must work on
 # the dev host. The kernel and bootloader bins are target-only and are built
@@ -62,6 +63,7 @@ default-members = [
     "subsystems/user32",
     "subsystems/gdi32",
     "net",
+    "shell_ui",
 ]
 
 [workspace.package]
