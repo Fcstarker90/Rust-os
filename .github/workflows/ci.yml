@@ -26,7 +26,10 @@ jobs:
           cargo +nightly build -Z build-std=core,alloc
           -Z build-std-features=compiler-builtins-mem
           -Zjson-target-spec
-          --target targets/x86_64-nt-os.json -p ntoskrnl --release
+          --target targets/x86_64-nt-os.json
+          -p ntoskrnl --release
 
       - name: UEFI bootloader
-        run: cargo +nightly build --target x86_64-unknown-uefi -p uefi-bootloader
+        run: >
+          cargo +nightly build
+          --target x86_64-unknown-uefi -p uefi-bootloader
