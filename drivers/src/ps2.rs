@@ -265,6 +265,104 @@ impl MouseState {
     }
 }
 
+/// One mouse-button edge transition, captured at the position the
+/// cursor held when the packet arrived.
+///
+/// The desktop loop drains up to 48 mouse bytes per iteration and
+/// samples the final `MOUSE_BUTTONS` state; a press+release inside
+/// one drain batch would collapse to "no change" and the click would
+/// be lost. The drain therefore records every button-state change
+/// into a [`ButtonEdgeQueue`]; the consumer dispatches one
+/// pressed/released event per edge at its recorded position, so
+/// rapid clicks can never be coalesced away. Movement deltas remain
+/// coalesced by the consumer (latest position wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ButtonEdge {
+    /// Button bitmask after the transition (bit0 left, bit1 right,
+    /// bit2 middle).
+    pub buttons: u8,
+    /// Cursor position when the transition packet arrived.
+    pub x: i32,
+    pub y: i32,
+}
+
+const BUTTON_EDGE_CAP: usize = 32;
+
+/// Lock-free single-producer/single-consumer ring of button edges
+/// (same single-CPU contract as `MouseState`: the producer is the
+/// IRQ12 handler or the desktop poll, the consumer is the desktop
+/// loop; no locks, no allocation). Packed cells hold
+/// `buttons | x<<8 | y<<32` plus a valid bit (bit 63) so a
+/// legitimate `(0, 0, buttons=0)` edge is distinguishable from an
+/// empty slot. When full, the oldest edges are dropped (the
+/// consumer drains every iteration; overflow only happens while no
+/// consumer runs, e.g. the legacy desktop).
+pub struct ButtonEdgeQueue {
+    cells: [core::sync::atomic::AtomicU64; BUTTON_EDGE_CAP],
+    head: core::sync::atomic::AtomicU32,
+    tail: core::sync::atomic::AtomicU32,
+}
+
+impl ButtonEdgeQueue {
+    pub const fn new() -> Self {
+        const ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        Self {
+            cells: [ZERO; BUTTON_EDGE_CAP],
+            head: core::sync::atomic::AtomicU32::new(0),
+            tail: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Record a button-state transition. Never blocks; overwrites
+    /// the oldest unconsumed edge when full.
+    pub fn push(&self, edge: ButtonEdge) {
+        let packed = (edge.buttons as u64)
+            | (((edge.x as u32) as u64) << 8)
+            | (((edge.y as u32) as u64) << 32)
+            | (1u64 << 63);
+        let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
+        self.cells[(head % BUTTON_EDGE_CAP as u32) as usize].store(
+            packed,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        self.head.store(head + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Pop the oldest unconsumed edge, or None when drained.
+    /// Skips stale cells when the producer lapped the consumer.
+    pub fn pop(&self) -> Option<ButtonEdge> {
+        let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
+        let mut tail = self.tail.load(core::sync::atomic::Ordering::Relaxed);
+        if head - tail > BUTTON_EDGE_CAP as u32 {
+            tail = head - BUTTON_EDGE_CAP as u32;
+            self.tail.store(tail, core::sync::atomic::Ordering::Relaxed);
+        }
+        if tail == head {
+            return None;
+        }
+        let packed = self.cells[(tail % BUTTON_EDGE_CAP as u32) as usize]
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.tail.store(tail + 1, core::sync::atomic::Ordering::Relaxed);
+        if packed & (1u64 << 63) == 0 {
+            return None;
+        }
+        Some(ButtonEdge {
+            buttons: packed as u8,
+            x: ((packed >> 8) & 0x00FF_FFFF) as u32 as i32,
+            // x occupies bits 8..31 (24 bits); y bits 32..62 (31
+            // bits — bit 63 is the valid flag).
+            y: ((packed >> 32) & 0x7FFF_FFFF) as u32 as i32,
+        })
+    }
+
+    /// Drop all pending edges (session handover; the legacy desktop
+    /// reads `MOUSE_BUTTONS` directly and never consumes edges).
+    pub fn reset(&self) {
+        let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
+        self.tail.store(head, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 // --- Target port access (bounded; status polling only) ---
 
 /// Poll the PS/2 data port without blocking long: returns one byte
@@ -427,6 +525,45 @@ mod tests {
         let p = m.feed(0x00).unwrap();
         assert_eq!(p.dx, -16);
         assert_eq!(p.dy, 0);
+    }
+
+    #[test]
+    fn button_edges_preserve_rapid_press_release_in_one_drain() {
+        // Press + release arriving in a single drain batch must
+        // yield BOTH edges, in order, at their recorded positions.
+        let q = ButtonEdgeQueue::new();
+        q.push(ButtonEdge { buttons: 1, x: 100, y: 200 });
+        q.push(ButtonEdge { buttons: 0, x: 100, y: 200 });
+        assert_eq!(
+            q.pop(),
+            Some(ButtonEdge { buttons: 1, x: 100, y: 200 })
+        );
+        assert_eq!(
+            q.pop(),
+            Some(ButtonEdge { buttons: 0, x: 100, y: 200 })
+        );
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn button_edges_right_middle_and_reset() {
+        let q = ButtonEdgeQueue::new();
+        q.push(ButtonEdge { buttons: 2, x: -5, y: -7 });
+        q.push(ButtonEdge { buttons: 0, x: -5, y: -7 });
+        assert_eq!(q.pop().unwrap().buttons, 2);
+        // reset drops pending edges (session handover).
+        q.reset();
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn button_edges_overflow_drops_oldest() {
+        let q = ButtonEdgeQueue::new();
+        for i in 0..BUTTON_EDGE_CAP + 4 {
+            q.push(ButtonEdge { buttons: 1, x: i as i32, y: 0 });
+        }
+        // Oldest 4 dropped; first surviving edge is i == 4.
+        assert_eq!(q.pop().unwrap().x, 4);
     }
 
     #[test]

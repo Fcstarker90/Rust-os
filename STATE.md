@@ -447,4 +447,45 @@ shapes or custom bitmap-font blobs remain in the shell path.
   clean; headless boot reaches `SLINT: first frame presented`; GUI
   screendumps (1920ÃƒÆ’Ã¢â‚¬â€1080) inspected: idle desktop, Start (Recommended
   populated), Explorer (populated list, details pane), Terminal.
-  `ABI_MAP.md` unchanged ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no new syscalls, `NTSTATUS` codes, or ABI types.
+  `ABI_MAP.md` unchanged — no new syscalls, `NTSTATUS` codes, or ABI types.
+
+## Visual Polish Pass — Floating Pill Dock + Feathered Shadows + Integrated Tabs + PS/2 Click Fix (2026-12-22)
+
+QEMU-verified (release ESP, `--gui`, 1920×1080).
+
+- **Floating 3-island pill dock** replaces the full-width taskbar:
+  54px capsules floating 10px above the bottom edge, frosted
+  `rgba(32,32,36,0.9)` + 1px `rgba(255,255,255,0.12)` rim + feathered
+  pill shadow. Left island: silver 4-pane Start (40px) + 190×36
+  Search capsule (opens Start with the search input focused via
+  `search-focus-req` + `init`). Center island: 5 app slots, 36px
+  resvg icons with per-app radial glow behind active/hovered,
+  white 16×3 active pill / 4×4 running dot 4px from the pill bottom.
+  Right island: chevron, shield, ENG, Wi-Fi, volume, dividers,
+  2-line clock, bell. `work-h = root.height - 70` (1010) so
+  maximized/snap windows clear the pills.
+- **True feathered shadows:** `tools/gen_shadows.py` (PIL Gaussian
+  blur, ~45% peak alpha, 18–22px falloff) emits a 9-slice PNG set
+  (`shell_ui/assets/shadows/`) drawn around windows + Start, and a
+  stretchable pill shadow for the dock islands. Frosted chrome:
+  windows `rgba(32,32,36,0.78)`, panels 0.85, 1px top specular.
+- **Integrated tabs:** Terminal/Explorer/Notepad tabs live inside
+  the single 40px titlebar (`AppWindow.show-tab`, tab fills with
+  content color, borderless, + button via `tab-plus`). Terminal
+  console runs titlebar→bottom with a seeded startup header
+  (`NTOS Shell [Version 0.1]`) and inline `C:\>` prompt.
+- **PS/2 click fix:** `drivers::ps2::ButtonEdgeQueue` (lock-free
+  32-cell ring) records every button edge at its position in
+  `ps2_drain_mouse`; the Slint loop dispatches pressed/released
+  from the queue instead of sampling final `MOUSE_BUTTONS`, so
+  press+release inside one drain batch can no longer coalesce.
+  Movement stays coalesced. Unit-tested
+  (`button_edges_preserve_rapid_press_release_in_one_drain`).
+- **Assets:** colored SVGs upgraded (multi-stop gradients, sheen,
+  depth); new shield/bell/chevron SVGs; `tools/icon_raster` now
+  emits 48/36/32/24/22/16 (colored) and 32/24/16/14 (Fluent).
+- **Verification:** full host tests green; debug + release kernel
+  builds clean; GUI screendumps inspected: idle 3-island dock,
+  Explorer + Terminal with integrated tabs + feathered shadows,
+  Start above the dock, Start-tile click opening Explorer on the
+  first try. `ABI_MAP.md` unchanged (no new ABI surface).

@@ -6497,6 +6497,12 @@ static MOUSE_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::n
 static MOUSE_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(400);
 static MOUSE_PACKETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MOUSE_BUTTONS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Button edge transitions captured per packet (see
+/// `drivers::ps2::ButtonEdgeQueue`); the Slint loop dispatches
+/// pressed/released from these instead of sampling the final
+/// `MOUSE_BUTTONS` state, so rapid press+release in one drain
+/// batch can never be coalesced away.
+static BUTTON_EDGES: drivers::ps2::ButtonEdgeQueue = drivers::ps2::ButtonEdgeQueue::new();
 static FB_DIM_W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static FB_DIM_H: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -6608,6 +6614,18 @@ fn ps2_drain_mouse(limit: u32) {
                         let new_btns =
                             (p.left as u8) | ((p.right as u8) << 1) | ((p.middle as u8) << 2);
                         MOUSE_BUTTONS.store(new_btns, core::sync::atomic::Ordering::Relaxed);
+                        // Preserve every button edge for the Slint
+                        // loop: it drains up to 48 bytes per
+                        // iteration, so a press+release inside one
+                        // batch would otherwise collapse to the
+                        // final state and the click would be lost.
+                        if new_btns != prev_btns {
+                            BUTTON_EDGES.push(drivers::ps2::ButtonEdge {
+                                buttons: new_btns,
+                                x: nx,
+                                y: ny,
+                            });
+                        }
                         MOUSE_PACKETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         if nt::entry::compat_budget_remaining() < u64::MAX {
                             DI_MOUSE_DX.fetch_add(p.dx, core::sync::atomic::Ordering::Relaxed);
@@ -14754,6 +14772,10 @@ fn init_desktop_slint() -> ! {
     load_explorer_listing(&mut explorer, b"\\", false);
     sync_explorer_to_shell(&shell, &explorer);
 
+    // Drop edges captured while the legacy desktop owned the
+    // mouse (it reads MOUSE_BUTTONS directly and never consumes
+    // the edge queue).
+    BUTTON_EDGES.reset();
     let mut prev_pos = (
         MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
         MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed),
@@ -14782,26 +14804,33 @@ fn init_desktop_slint() -> ! {
             MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
             MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed),
         );
-        let btns = MOUSE_BUTTONS.load(core::sync::atomic::Ordering::Relaxed);
+        // Button edges: dispatch one pressed/released per recorded
+        // transition (never coalesced — a press+release inside one
+        // drain batch still yields both events at their positions).
+        // Movement stays coalesced: one pointer_moved at the latest
+        // position, after the edges.
+        while let Some(edge) = BUTTON_EDGES.pop() {
+            if edge.buttons & 1 != 0 && prev_btns & 1 == 0 {
+                serial::write_str("SLINT: ptr down x=");
+                serial::write_u64_dec(edge.x.max(0) as u64);
+                serial::write_str(" y=");
+                serial::write_u64_dec(edge.y.max(0) as u64);
+                serial::write_str("\n");
+                shell.pointer_pressed(edge.x, edge.y);
+            }
+            if edge.buttons & 1 == 0 && prev_btns & 1 != 0 {
+                serial::write_str("SLINT: ptr up x=");
+                serial::write_u64_dec(edge.x.max(0) as u64);
+                serial::write_str(" y=");
+                serial::write_u64_dec(edge.y.max(0) as u64);
+                serial::write_str("\n");
+                shell.pointer_released(edge.x, edge.y);
+            }
+            prev_btns = edge.buttons;
+        }
         let cursor_moved = cur != prev_pos;
         if cursor_moved {
             shell.pointer_moved(cur.0, cur.1);
-        }
-        if btns & 1 != 0 && prev_btns & 1 == 0 {
-            serial::write_str("SLINT: ptr down x=");
-            serial::write_u64_dec(cur.0.max(0) as u64);
-            serial::write_str(" y=");
-            serial::write_u64_dec(cur.1.max(0) as u64);
-            serial::write_str("\n");
-            shell.pointer_pressed(cur.0, cur.1);
-        }
-        if btns & 1 == 0 && prev_btns & 1 != 0 {
-            serial::write_str("SLINT: ptr up x=");
-            serial::write_u64_dec(cur.0.max(0) as u64);
-            serial::write_str(" y=");
-            serial::write_u64_dec(cur.1.max(0) as u64);
-            serial::write_str("\n");
-            shell.pointer_released(cur.0, cur.1);
         }
 
         // Keyboard ring -> Slint key events (chars + named keys).
@@ -15190,7 +15219,6 @@ fn init_desktop_slint() -> ! {
         }
 
         prev_pos = cur;
-        prev_btns = btns;
         core::hint::spin_loop();
     }
 }

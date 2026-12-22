@@ -519,13 +519,26 @@ mod tests {
         // Desktop corner stays transparent (wallpaper shows through).
         let corner = buf[5 * 640 + 5];
         assert_eq!(corner.alpha, 0, "corner must be transparent: {corner:?}");
-        // Clock-text uprightness guard (bottom-right tray island,
+        if let Ok(path) = std::env::var("SHELL_UI_DUMP_PPM") {
+            let mut ppm: Vec<u8> = Vec::new();
+            ppm.extend_from_slice(b"P6\n640 480\n255\n");
+            for p in buf.iter() {
+                let a = p.alpha as u32;
+                let inv = 255 - a;
+                let bg = [12u32, 12, 16];
+                ppm.push((p.red as u32 + bg[0] * inv / 255) as u8);
+                ppm.push((p.green as u32 + bg[1] * inv / 255) as u8);
+                ppm.push((p.blue as u32 + bg[2] * inv / 255) as u8);
+            }
+            std::fs::write(&path, ppm).expect("ppm dump");
+        }
+        // Clock-text uprightness guard (right dock island,
         // Inter-Regular 13px; y-band straddles the baseline).
         // Flipped glyphs would ink the band below the baseline instead.
         let clock_bright = |y0: usize, y1: usize| -> usize {
             let mut n = 0;
             for y in y0..y1 {
-                for x in 500..630usize {
+                for x in 270..630usize {
                     let p = buf[y * 640 + x];
                     if p.alpha > 200 && p.red > 200 && p.green > 200 && p.blue > 200 {
                         n += 1;
@@ -534,8 +547,11 @@ mod tests {
             }
             n
         };
-        let upper = clock_bright(436, 455);
-        let lower = clock_bright(458, 472);
+        // Time line ink sits at 418..428 (13px); below the
+        // baseline (430+) only the dim date line lives, which
+        // falls under the >200 bright threshold.
+        let upper = clock_bright(416, 430);
+        let lower = clock_bright(430, 452);
         assert!(
             upper > 20,
             "clock ink missing above baseline: upper={upper}"
@@ -556,9 +572,12 @@ mod tests {
                 let p = buf[y * 640 + x];
                 p.red > 160 && p.green > 160 && p.blue > 160
             };
-            let (bx0, by0, bx1, by1) = (8usize, 40usize, 128usize, 112usize);
+            // Label band only (y 74..96): the desktop icon above
+            // it is legitimately bright and must not merge letter
+            // columns into one cluster.
+            let (bx0, by0, bx1, by1) = (8usize, 74usize, 128usize, 96usize);
             let mut cols = [false; 120];
-            let mut rows = [false; 72];
+            let mut rows = [false; 22];
             for y in by0..by1 {
                 for x in bx0..bx1 {
                     if bright_at(x, y) {

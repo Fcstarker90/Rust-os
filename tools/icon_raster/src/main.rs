@@ -73,14 +73,17 @@ fn main() -> Result<(), String> {
     }
     fs::create_dir_all(OUT_DIR).map_err(|e| format!("{OUT_DIR}: {e}"))?;
     let mut total = 0;
+    // Colored: 48 desktop / 36 dock / 32 Start / 24 / 22 Start-btn /
+    // 16 chrome.
     total += run_dir(
         &svg_dir.join("colored").to_string_lossy(),
-        &[48, 32, 24, 16],
+        &[48, 36, 32, 24, 22, 16],
         false,
     )?;
+    // Fluent monochrome: 32 Start / 24 / 16 chrome / 14 search capsule.
     total += run_dir(
         &svg_dir.join("fluent").to_string_lossy(),
-        &[32, 24, 16],
+        &[32, 24, 16, 14],
         true,
     )?;
     println!("done: {total} icons");

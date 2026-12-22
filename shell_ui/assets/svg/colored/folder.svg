@@ -1,13 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFC766"/><stop offset="1" stop-color="#F7931E"/>
+      <stop offset="0" stop-color="#FFD27A"/><stop offset="0.55" stop-color="#FFB73D"/><stop offset="1" stop-color="#E8890C"/>
     </linearGradient>
     <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFB900"/><stop offset="1" stop-color="#F7931E"/>
+      <stop offset="0" stop-color="#FFC93C"/><stop offset="0.45" stop-color="#FFAA1E"/><stop offset="1" stop-color="#F07E06"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.55"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
   </defs>
   <path d="M8 14a4 4 0 0 1 4-4h12l6 6h22a4 4 0 0 1 4 4v4H8z" fill="url(#back)"/>
   <path d="M8 24a4 4 0 0 1 4-4h40a4 4 0 0 1 4 4v22a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4z" fill="url(#front)"/>
-  <path d="M8 28h48v18a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4z" fill="#ffffff" opacity="0.14"/>
+  <path d="M8 24a4 4 0 0 1 4-4h40a4 4 0 0 1 4 4v8H8z" fill="url(#sheen)"/>
+  <path d="M8 46v2a4 4 0 0 0 4 4h40a4 4 0 0 0 4-4v-2H8z" fill="#000000" opacity="0.18"/>
 </svg>
