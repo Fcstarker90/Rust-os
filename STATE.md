@@ -520,3 +520,178 @@ windowed). QEMU-verified (release ESP, `--gui`, 1920×1080).
 - **Kernel formatting helpers:** `fmt_grouped_into`,
   `fmt_mib_into`, `fmt_size_into` (shared by Monitor + Explorer
   sync). `ABI_MAP.md` unchanged (no new ABI surface).
+
+## Two-Stage Architecture — Stage 1: gelenmedya Suite Alignment (Phase A + B)
+
+### Phase A — 6 reference repos cloned + extracted (2026-12-22)
+
+All shallow-cloned into `.ref/` (gitignored, read-only, zero files
+committed). Licenses verified before extraction:
+
+| Repo | License | Copyright |
+|---|---|---|
+| `gelenmedya/rustyfiles` | MIT | Özer Güzel (gelenmedya) |
+| `gelenmedya/hypertask` | MIT | denfry |
+| `gelenmedya/inalterm` | MIT | Özer Güzel (gelenmedya) |
+| `gelenmedya/hypersnip` | MIT | gelenmedya |
+| `gelenmedya/hyperdownload` | MIT | Özer Güzel (gelenmedya) |
+| `gelenmedya/gpui-pre-windows` | Apache-2.0 | Zed Industries, Inc. (upstream 0.3.11) + rustyfiles fork |
+
+All GPLv3-compatible. Notices recorded in `THIRD_PARTY_NOTICES.md`.
+
+**Extracted tokens / geometry (concrete, from source):**
+
+- **Theme schema (`themes/*/theme.toml`):** 22 keys — `window_bg`,
+  `titlebar_bg`, `sidebar_bg`, `content_bg`, `card_bg`, `bar_bg`,
+  `tile_bg`, `tile_hover`, `border`, `divider`, `text`,
+  `text_secondary`, `text_tertiary`, `accent`, `accent_text`,
+  `hover`, `pressed`, `selection`, `selection_border`, `tab_active`,
+  `danger` (+ `tab_active` = content color, active tab merges into
+  canvas). Defaults: **Obsidian** dark `#15141B` window / `#111016`
+  content / `#1E1C26` cards / accent `#9D7CFF`, text `#E8E6F0`;
+  light `#EDECF3` / `#F8F7FB` / `#FFFFFF` / accent `#5A3FD1`.
+  **Carbon** dark `#1C1C1C` / `#171717` / `#252525` / accent
+  `#A3D96B` (neutral default). `border = #FFFFFF26`, `divider =
+  #FFFFFF18` (dark) — matches our `c-border`/`c-specular` family.
+  Accent wash on active tab: 12% dark / 8% light (`wash()`).
+- **Geometry (`crates/rf-app/src/theme.rs`):** `RADIUS = 8px`,
+  `RADIUS_SM = 6px`, `ROW_H = 30px`, `TITLEBAR_H = 40px` (32px
+  "Compact window", tabs 28px at its bottom). Selection pill
+  insets 8px from row edges (1px toward a selected neighbour).
+  `LookSettings` (Quick Look) persisted separately in
+  `directlook.toml`: backdrop Mica, hold-to-close, extension
+  allow/blocklists, text font/size/wrap/line-numbers.
+- **Dock HyperGlass (`crates/rf-app/src/dock/look.rs`):** island
+  fallback fill `#1C1C1E` @ 72% alpha dark / `#F5F5F7` @ 78% light
+  (opaque when glass unavailable); text white @ 94% dark;
+  secondary white @ 70%; field fill white @ 10% dark (search);
+  hover white @ 10%, pressed white @ 22%; separator white @ 18%.
+  Dock builds on `gpui-kit 1.0.0` (official GPUI + `rf-gpui` fork
+  patched via `[patch.crates-io]`, rev `bed0992`).
+- **HyperTask snapshot pattern:** background collector thread
+  (1s visible / 5s hidden tier), bounded mpsc channel of
+  `Arc<Snapshot>` (`taken`, `procs`, `threads`, `handles`,
+  `cpu_total`, `mem_used/total`, `devices`), UI reads only the
+  latest snapshot; stale = age > 3× interval; status bar shows
+  last pass cost + self usage. Heat cells (`src/procs/heat.rs`):
+  intensity floor/full — CPU 0.1%/25%, memory 0.2%/15%,
+  I/O 64KiB/s/20MB/s, GPU 0.1%/25%, net 8kbit/20Mbit; fill hue
+  48°→10°, lightness 0.56, alpha 0.16+0.50t (dark).
+- **inalterm:** ConPTY via `conpty.dll` (inbox or bundled Windows
+  Terminal copy), VT engine + OSC/links, pane tree, status strip.
+- **hypersnip:** GPUI overlay (`OverlayView::render`), toolbar
+  modes Region / Window / Screen at monitor top-centre; PNG/JPEG/
+  lossless-WebP output via `image`.
+- **hyperdownload:** `hd-engine` segmented range downloads
+  (`Download`, `Phase`, `Status`, resume via state file),
+  `ureq` rustls; `hd-torrent` media/torrent engine.
+- **gpui-pre-windows (hybrid renderer):** fork of `gpui_windows`
+  0.3.11; `src/hybrid.rs` public API: `current_backend()`
+  (Gpu|Cpu), `mode()`/`set_mode(Auto|Gpu|Cpu)`,
+  `load_snapshot() { gpu_percent, cpu_percent, last_frame_ms }`,
+  `switch_count()`; `directx_devices.rs` gains `backend`,
+  `graceful_switch`, `prewarmed`; WARP via `EnumWarpAdapter`
+  fallback; vsync thread picks up pre-warmed devices and
+  `switch_backend()`; env `RUSTYFILES_RENDERER=auto|gpu|cpu`.
+  Platform traits live in `platform.rs` / `window.rs` /
+  `events.rs` / `directx_renderer.rs`.
+
+Phase C/D must re-extract exact values before porting; do not
+invent tokens from memory.
+
+### Phase B — Cursor-lag root cause (fixed this checkpoint)
+
+Resize-grip `TouchArea`s mutated `win-w`/`win-h` on **any**
+`moved` event using a stale `grab-x`/`grab-y` — every hover move
+across a 14px window edge re-rendered the window + 9-slice
+shadow. All grips are now press-gated (`resizing` flag set on
+`down`, cleared on `up`); titlebar drag was already gated by
+`root.dragging`. Desktop-click Start dismiss added (full-screen
+background TouchArea at the bottom of paint order). Shadows
+already 14px / ≤31% / zero-alpha edges (prior pass); sweep
+serial logs showed `dirty_px=0` on edge/tab/wallpaper hovers.
+`--fullscreen` remains opt-in; `--gui` is windowed by default.
+
+## Phase A — gelenmedya 6-Repo Reference Extraction (2026-12-22)
+
+All 6 repos shallow-cloned into `.ref/` (gitignored, read-only).
+Licenses verified before any extraction (see `THIRD_PARTY_NOTICES.md`):
+`rustyfiles` / `hypertask` / `inalterm` / `hypersnip` /
+`hyperdownload` = MIT (2026, gelenmedya / denfry); `gpui-pre-windows`
+= Apache-2.0 (Zed Industries, Inc. 2022–2025). All GPLv3-compatible;
+nothing vendored into the workspace yet.
+
+### HyperGlass / Fluent tokens (source of truth)
+`rustyfiles` `crates/rf-app/src/theme.rs` `Palette::dark()` (default
+accent `#60CDFF`): window wash `#202020 @ 0.40` over Mica; titlebar
+`#1C1C1C`; content `#141414 @ 0.45`; card `#2C2C2C`; tile
+`#FFFFFF @ 0.0512` / hover `0.0837`; border `#FFFFFF @ 0.08`;
+divider `0.07`; text `#FFFFFF @ 0.94 / 0.70 / 0.46`; hover `0.06`,
+pressed `0.10`, selection `0.085` + accent border `0.55`, tab_active
+`0.06`, danger `#FF99A4`. Light: window `#F3F3F3 @ 0.30`, content
+`#FFFFFF @ 0.50`, card `#F9F9F9`, tile `0.70`, text `0.90/0.62/0.45`,
+accent default `#005FB8`. 21-key `theme.toml` schema (obsidian:
+accent `#9D7CFF` dark / `#5A3FD1` light). Dock `look.rs`: fallback
+fill `#1C1C1E @ 0.72` (dark) / `#F5F5F7 @ 0.78` (light); text
+`#FFFFFF @ 0.94` / `#1A1A1A @ 0.92`; field/hover `0.10`, pressed
+`0.16`, press plate `0.24`, separator `0.22`; running dot 14×4
+(in-front, 0.95) / 4×4 (0.60); failed/attention `#E5484D`.
+`rf-glass` = GPU blur engine (glass.hlsl, capture/luma/lens modules).
+
+### Dock / Start / Explorer geometry (`rf-win/src/dock/layout.rs`)
+Middle island 72px, side islands 48px, radius 24 (0–32 setting),
+side margin 12, bottom margin 4 (0–16 setting), icon rest 44px,
+padding 12, icon gap 10, separator 1px, magnify reach 2.5 slots,
+shadow margin 28 (experimental, region-clipped). Start page:
+side pad 28, top 24, search radius 18, section gap 24.
+Explorer: Quick Look via Space (`quicklook.rs`, QL-Win/DirectLook),
+dual panes (`folder_view.rs`), color tags, archive-as-folder.
+
+### HyperTask (MIT, denfry)
+`collector.rs`: background collector thread → immutable snapshot,
+sleep tiers, stale check. `procs/heat.rs`: cell fill intensity —
+cpu floor 0.1% / full 25%, memory floor 0.2% / full 15%, io full
+20 MB/s, gpu full 25%, net full 20 Mbit/s; fill = HSL hue
+48→10°, lightness 0.56 (dark) / 0.55, alpha `0.16+0.50t` (dark) /
+`0.22+0.58t` (light). `look/palette.rs` MetricColors: dark cpu
+`#4F8CFF`, memory `#A46BFF`, disk `#3CCF91`, network `#FFB454`,
+gpu `#FF6B9A`, warm `#FFB454`, hot `#FF6B6B`. 15 process columns.
+
+### inalterm / hypersnip / hyperdownload
+`inalterm`: ConPTY engine (`inal-term/src/conpty.rs`, own ConPTY
+creation, win32-input-mode), pane/tree UI. `hypersnip`: snip modes
+Region/Window/Screen (`snip/model.rs`, `rect.rs`), capture+encode
+(`snip/capture.rs`, `encode.rs`), save (`snip/save.rs`), glass
+overlay. `hyperdownload`: `hd-engine` (range/pieces/job/net),
+extension + store.
+
+### gpui-pre-windows (Apache-2.0, Zed upstream fork)
+`src/hybrid.rs`: GPU/CPU hot-swap — `RendererBackend` (Gpu/Cpu),
+`RendererMode::Auto|Gpu|Cpu` (`RUSTYFILES_RENDERER` env, default
+auto), `set_mode`, `switch_count`, `LoadSnapshot`; CPU path = WARP
+(DirectX software rasterizer, `directx_renderer.rs`) with
+DirectWrite text. `src/platform.rs`: window/input traits;
+`window.rs`, `dispatcher.rs`, `events.rs`. (Phase D detail audit
+deferred to Checkpoint 2.)
+
+## Checkpoint 1 — Phase A + Phase B Verified (2026-12-22)
+
+Phase B defects (from the last live test) were fixed in `6f6f2aa`
+and re-verified here; no Phase C/D work started.
+
+- Host tests green; debug + release kernel builds clean; headless
+  boot reaches `SLINT: first frame presented` (1920×1080).
+- Windowed GUI screendumps inspected: idle 3-island dock (no dark
+  square corners, single-row centered tray with dividers, 2-line
+  clock), Start floating `12 px` above the dock with populated
+  Recommended and human sizes, System Monitor (compact cards,
+  `8.0 / 48.0 MiB`, `12,323 / 102,865 total`, Uptime inside the
+  frame), Settings (compact 52px cards, no clipping).
+- Cursor-sweep serial benchmark: 68/72 logged frames had
+  `dirty_px=0` (wallpaper, outline-edge, and titlebar sweeps);
+  the only 4 non-zero frames dirtied exactly one hover rect
+  (7040 px = 80×88 desktop icon, 6408 px = one tab/button rect).
+  Zero full-window/shadow repaints on outline or tab hover.
+- `--fullscreen` remains strictly opt-in (`--gui` windowed).
+
+**STOP — awaiting user "continue" before Phase C + Phase D.**

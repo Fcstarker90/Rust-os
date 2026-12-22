@@ -10,3 +10,6 @@
 
 __pycache__/
 /GTA-San-Andreas/
+
+# Upstream reference clones (read-only, never committed).
+/.ref/

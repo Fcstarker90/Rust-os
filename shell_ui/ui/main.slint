@@ -575,12 +575,17 @@ component AppWindow inherits Rectangle {
         width: 14px;
         height: root.win-h - root.title-h - 16px;
         grip-r := TouchArea {
+            property <bool> resizing: false;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
                     root.grab-x = self.mouse-x;
                     root.focus-requested();
+                    self.resizing = true;
                 }
-                if event.kind == PointerEventKind.move {
+                if event.kind == PointerEventKind.up {
+                    self.resizing = false;
+                }
+                if event.kind == PointerEventKind.move && self.resizing {
                     root.win-w = max(root.min-w, root.win-w + (self.mouse-x - root.grab-x));
                 }
             }
@@ -593,12 +598,17 @@ component AppWindow inherits Rectangle {
         width: root.win-w - 16px;
         height: 14px;
         grip-b := TouchArea {
+            property <bool> resizing: false;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
                     root.grab-y = self.mouse-y;
                     root.focus-requested();
+                    self.resizing = true;
                 }
-                if event.kind == PointerEventKind.move {
+                if event.kind == PointerEventKind.up {
+                    self.resizing = false;
+                }
+                if event.kind == PointerEventKind.move && self.resizing {
                     root.win-h = max(root.min-h, root.win-h + (self.mouse-y - root.grab-y));
                 }
             }
@@ -611,13 +621,18 @@ component AppWindow inherits Rectangle {
         width: 16px;
         height: 16px;
         grip-c := TouchArea {
+            property <bool> resizing: false;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
                     root.grab-x = self.mouse-x;
                     root.grab-y = self.mouse-y;
                     root.focus-requested();
+                    self.resizing = true;
                 }
-                if event.kind == PointerEventKind.move {
+                if event.kind == PointerEventKind.up {
+                    self.resizing = false;
+                }
+                if event.kind == PointerEventKind.move && self.resizing {
                     root.win-w = max(root.min-w, root.win-w + (self.mouse-x - root.grab-x));
                     root.win-h = max(root.min-h, root.win-h + (self.mouse-y - root.grab-y));
                 }
@@ -723,6 +738,17 @@ export component MainWindow inherits Window {
     background: #00000000;
     default-font-family: "Inter";
     default-font-size: 13px;
+
+    // Desktop click surface (bottom of paint order): dismisses
+    // Start when clicking empty desktop; windows/dock hit-test
+    // above this and never reach it.
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => { root.start-open = false; root.qs-open = false; }
+    }
 
     // Desktop icons, top-left column.
     VerticalLayout {
