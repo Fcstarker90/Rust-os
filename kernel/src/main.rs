@@ -7886,6 +7886,15 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                         let fb_mem_ptr = fb_mem.as_mut_ptr();
                         *core::ptr::addr_of_mut!(FB_INFO_STATIC) = Some(fb_info);
                         *core::ptr::addr_of_mut!(FB_MEM_PTR_STATIC) = fb_mem_ptr;
+                        // Mouse clamp bounds for ps2_drain_mouse. These
+                        // MUST be unconditional: they previously lived
+                        // inside the M11_DEBUG block below, so normal
+                        // boots kept the 4095 fallback and GUI cursor
+                        // overshoot accumulated past the right/bottom
+                        // edges (x up to 2287 at 1920 wide, boot-proven
+                        // in the 2026-12-22 GUI session serial log).
+                        FB_DIM_W.store(fb_info.width, core::sync::atomic::Ordering::Relaxed);
+                        FB_DIM_H.store(fb_info.height, core::sync::atomic::Ordering::Relaxed);
                         match win32k::GopSink::new(fb_info, fb_mem) {
                             Ok(mut sink) => {
                                 if !M11_DEBUG {
@@ -7923,10 +7932,7 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                                 // two overlapping visible windows painted
                                 // bottom-to-top over the console, then a
                                 // WM_PAINT dispatch to the focused window.
-                                FB_DIM_W
-                                    .store(fb_info.width, core::sync::atomic::Ordering::Relaxed);
-                                FB_DIM_H
-                                    .store(fb_info.height, core::sync::atomic::Ordering::Relaxed);
+                                // (FB_DIM_W/H stores moved above, unconditional.)
                                 {
                                     let wm = &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER);
                                     let _ = wm.register_class("NTOSWindow");
@@ -14480,7 +14486,7 @@ fn init_desktop_slint() -> ! {
     let mut first_frame = false;
     let mut last_clock_tick: u64 = u64::MAX;
     // Cursor present-cost diagnostics: max frame cycles while moving,
-    // logged every 30 moved frames and once on arrival
+    // logged every 300 moved frames and once on arrival
     // (`SLINT: cursor x=.. y=.. frame_cycles=..`) so center/edge/
     // taskbar costs are comparable over serial without flooding it.
     // (Tick-gating was tried first: guest ticks crawl under TCG.)
@@ -14625,7 +14631,7 @@ fn init_desktop_slint() -> ! {
                 pending_pos = cur;
             }
         }
-        if pending_cycles > 0 && (moved_since_log >= 30 || (!cursor_moved && moved_since_log > 0)) {
+        if pending_cycles > 0 && (moved_since_log >= 300 || (!cursor_moved && moved_since_log > 0)) {
             moved_since_log = 0;
             serial::write_str("SLINT: cursor x=");
             serial::write_u64_dec(pending_pos.0.max(0) as u64);
