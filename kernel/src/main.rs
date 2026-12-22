@@ -14553,7 +14553,7 @@ fn init_desktop_slint() -> ! {
     shell.set_display_text("NTOS · Slint shell · 1920x1080");
     let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
     if ip != 0 {
-        let mut sbuf = [0u8; 16];
+        let mut sbuf = [0u8; 32];
         let mut p = 0usize;
         for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
             if i > 0 {
