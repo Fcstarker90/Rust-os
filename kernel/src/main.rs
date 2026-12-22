@@ -14553,17 +14553,14 @@ fn init_desktop_slint() -> ! {
     shell.set_display_text("NTOS · Slint shell · 1920x1080");
     let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
     if ip != 0 {
-        let mut sbuf = [0u8; 64];
-        let mut p = 0usize;
-        for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
-            if i > 0 {
-                sbuf[p] = b'.';
-                p += 1;
-            }
-            p += fmt_dec_into(&mut sbuf[p..], ((ip >> shift) & 0xFF) as u64);
+        let mut sbuf = [0u8; 32];
+        let n = fmt_ip_into(&mut sbuf, ip.to_be_bytes());
+        if n + 11 <= sbuf.len() {
+            sbuf[n..n + 11].copy_from_slice(b" DHCP lease");
+            shell.set_net_text(core::str::from_utf8(&sbuf[..n + 11]).unwrap_or(""));
+        } else {
+            shell.set_net_text(core::str::from_utf8(&sbuf[..n]).unwrap_or(""));
         }
-        sbuf[p..p + 12].copy_from_slice(b" DHCP lease");
-        shell.set_net_text(core::str::from_utf8(&sbuf[..p + 12]).unwrap_or(""));
     } else {
         shell.set_net_text("network: no DHCP lease");
     }
@@ -14674,7 +14671,7 @@ fn init_desktop_slint() -> ! {
                             running += 1;
                         }
                     }
-                    let mut sbuf = [0u8; 48];
+                    let mut sbuf = [0u8; 64];
                     let mut pos = fmt_dec_into(&mut sbuf, n as u64);
                     sbuf[pos..pos + 10].copy_from_slice(b" threads, ");
                     pos += 10;
@@ -14690,7 +14687,7 @@ fn init_desktop_slint() -> ! {
                         0
                     };
                     shell.set_mon_frames_pct(fpct as i32);
-                    let mut sbuf2 = [0u8; 48];
+                    let mut sbuf2 = [0u8; 64];
                     let mut p = fmt_dec_into(&mut sbuf2, used as u64);
                     sbuf2[p..p + 9].copy_from_slice(b" / frames");
                     p += 9;
@@ -14704,7 +14701,7 @@ fn init_desktop_slint() -> ! {
                         0
                     };
                     shell.set_mon_heap_pct(hpct as i32);
-                    let mut sbuf3 = [0u8; 48];
+                    let mut sbuf3 = [0u8; 64];
                     let mut p = fmt_dec_into(&mut sbuf3, hs.used_bytes as u64);
                     sbuf3[p..p + 3].copy_from_slice(b" / ");
                     p += 3;
@@ -14712,23 +14709,20 @@ fn init_desktop_slint() -> ! {
                     sbuf3[p + p2..p + p2 + 6].copy_from_slice(b" bytes");
                     shell.set_mon_heap_text(core::str::from_utf8(&sbuf3[..p + p2 + 6]).unwrap_or(""));
                     let sec = tick / 100;
-                    let mut sbuf4 = [0u8; 16];
+                    let mut sbuf4 = [0u8; 24];
                     let p = fmt_dec_into(&mut sbuf4, sec);
                     sbuf4[p..p + 1].copy_from_slice(b"s");
                     shell.set_mon_uptime(core::str::from_utf8(&sbuf4[..p + 1]).unwrap_or("0s"));
                     let ip = LEASE_IP.load(core::sync::atomic::Ordering::Relaxed);
                     if ip != 0 {
-                        let mut sbuf5 = [0u8; 16];
-                        let mut p = 0usize;
-                        for (i, shift) in [24u32, 16, 8, 0].iter().enumerate() {
-                            if i > 0 {
-                                sbuf5[p] = b'.';
-                                p += 1;
-                            }
-                            p += fmt_dec_into(&mut sbuf5[p..], ((ip >> shift) & 0xFF) as u64);
+                        let mut sbuf5 = [0u8; 32];
+                        let n = fmt_ip_into(&mut sbuf5, ip.to_be_bytes());
+                        if n + 11 <= sbuf5.len() {
+                            sbuf5[n..n + 11].copy_from_slice(b" DHCP lease");
+                            shell.set_net_text(core::str::from_utf8(&sbuf5[..n + 11]).unwrap_or(""));
+                        } else {
+                            shell.set_net_text(core::str::from_utf8(&sbuf5[..n]).unwrap_or(""));
                         }
-                        sbuf5[p..p + 10].copy_from_slice(b" DHCP lease");
-                        shell.set_net_text(core::str::from_utf8(&sbuf5[..p + 10]).unwrap_or(""));
                     } else {
                         shell.set_net_text("network: no DHCP lease");
                     }
@@ -14969,9 +14963,9 @@ fn init_desktop_slint() -> ! {
                     if saved.is_ok() {
                         let mut sbuf = [0u8; 64];
                         let n = fmt_dec_into(&mut sbuf, text.len() as u64);
-                        sbuf[n..n + 13].copy_from_slice(b" bytes saved");
+                        sbuf[n..n + 12].copy_from_slice(b" bytes saved");
                         shell.set_notepad_status(core::str::from_utf8(
-                            &sbuf[..n + 13],
+                            &sbuf[..n + 12],
                         )
                         .unwrap_or("saved"));
                     } else {
