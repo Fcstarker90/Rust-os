@@ -15313,6 +15313,10 @@ fn init_desktop_slint() -> ! {
                     pitch,
                     &[*r],
                     Some((mica, MICA_W as u32, MICA_H as u32)),
+                    // Step 0: Mica sampling is confined to the
+                    // dirty rect (frame interiors only now that
+                    // PNG shadows are deleted).
+                    Some(*r),
                 );
             }
             for r in &out.rects[..out.count] {
@@ -15389,6 +15393,7 @@ fn init_desktop_slint() -> ! {
                 pitch,
                 &[(0, 0, fb_w as u32, fb_h as u32)],
                 Some((mica, MICA_W as u32, MICA_H as u32)),
+                Some((0, 0, fb_w as u32, fb_h as u32)),
             );
             win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, full);
         }

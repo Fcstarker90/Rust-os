@@ -398,6 +398,13 @@ impl Shell {
 /// their alpha while opaque pixels still overwrite. Dirty-rect
 /// only -- no per-frame blur ever runs.
 ///
+/// `mica_clip` (when `Some`) restricts Mica sampling strictly
+/// inside the given rect (the inner rounded frame of a window /
+/// Start / dock pill): translucent pixels outside the clip blend
+/// over `dst` (the sharp wallpaper) instead. With the PNG shadow
+/// slices deleted (Step 0), no translucent pixels exist outside
+/// frame bounds, so the kernel passes the dirty rect itself.
+///
 /// Audit (2026-12-22 text-noise bug): `src` channels are ALREADY
 /// premultiplied (`PremultipliedRgbaColor` fields), so the blend is
 /// `out = src + dst*(255-a)/255` with NO second multiply by alpha;
@@ -413,6 +420,7 @@ pub fn composite_dirty(
     pitch_bytes: usize,
     rects: &[PxRect],
     mica: Option<(&[u32], u32, u32)>,
+    mica_clip: Option<PxRect>,
 ) -> u32 {
     let mut written: u32 = 0;
     let pitch_px = pitch_bytes / 4;
@@ -449,7 +457,17 @@ pub fn composite_dirty(
                     dst[off + 3] = 0;
                 } else {
                     let inv = 255 - a;
-                    if let Some((mica_buf, mw, mh)) = mica {
+                    let in_mica_clip = match mica_clip {
+                        Some((cx, cy, cw, ch)) => {
+                            xx >= cx as i64
+                                && xx < cx as i64 + cw as i64
+                                && yy >= cy as i64
+                                && yy < cy as i64 + ch as i64
+                        }
+                        None => true,
+                    };
+                    if in_mica_clip {
+                        if let Some((mica_buf, mw, mh)) = mica {
                         let mx = (xx as u64 * mw as u64 / src_w as u64) as usize;
                         let my = (yy as u64 * mh as u64 / src_h as u64) as usize;
                         if let Some(&mp) = mica_buf.get(my * mw as usize + mx) {
@@ -461,6 +479,7 @@ pub fn composite_dirty(
                             dst[off + 3] = 0;
                             written += 1;
                             continue;
+                        }
                         }
                     }
                     let blend = |s: u8, d: u8| -> u8 { (s as u32 + d as u32 * inv / 255) as u8 };
@@ -507,7 +526,7 @@ mod tests {
                 alpha: 128,
             },
         ];
-        let n = composite_dirty(&src, 3, 3, 1, &mut dst, 16, &[(0, 0, 3, 1)], None);
+        let n = composite_dirty(&src, 3, 3, 1, &mut dst, 16, &[(0, 0, 3, 1)], None, None);
         assert_eq!(n, 2, "transparent pixel must not count/write");
         assert_eq!(dst[0..4], [0x30, 0x20, 0x10, 0]);
         assert_eq!(dst[4..8], [0, 0, 255, 0]);
@@ -528,16 +547,16 @@ mod tests {
             blue: 44,
             alpha: 217,
         };
-        composite_dirty(&hover, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None);
+        composite_dirty(&hover, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None, None);
         assert_ne!(dst2[4..8], orig[4..8], "hover must paint");
         dst2[4..8].copy_from_slice(&orig[4..8]); // wallpaper restore
         let cleared = [PremultipliedRgbaColor::default(); 4];
-        composite_dirty(&cleared, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None);
+        composite_dirty(&cleared, 4, 4, 4, &mut dst2, 16, &[(1, 0, 1, 1)], None, None);
         assert_eq!(dst2, orig, "unhover must restore exact wallpaper");
         // dst holding only the transparent first pixel: nothing written
         let mut tiny = vec![0u8; 4];
         assert_eq!(
-            composite_dirty(&src, 3, 3, 1, &mut tiny, 16, &[(0, 0, 3, 1)], None),
+            composite_dirty(&src, 3, 3, 1, &mut tiny, 16, &[(0, 0, 3, 1)], None, None),
             0
         );
         let _ = dst;
@@ -568,6 +587,7 @@ mod tests {
             16,
             &[(0, 0, 4, 1)],
             Some((&mica, 2, 1)),
+            Some((0, 0, 4, 1)),
         );
         assert_eq!(n, 4);
         // x=0,1 sample mica[0] (B=0x30,G=0x20,R=0x10): blend = 0 + m*127/255
@@ -576,6 +596,49 @@ mod tests {
         // x=2,3 sample mica[1] (B=0xD0,G=0xC8,R=0xC0)
         assert_eq!(dst[8], (0xD0u32 * 127 / 255) as u8);
         assert_eq!(dst[10], (0xC0u32 * 127 / 255) as u8);
+    }
+
+    #[test]
+    fn mica_clip_keeps_outside_pixels_on_wallpaper() {
+        // Step 0 regression: with a pure black WALLPAPER_SHARP and a
+        // #202020 MICA_TINTED_SLINT, a translucent pixel strictly
+        // outside the mica clip (the inner rounded frame) must stay
+        // RGB (0,0,0); a pixel inside the clip blends over Mica.
+        let mut dst = vec![0u8; 4 * 4 * 4]; // 4x4, all black
+        let mica: [u32; 1] = [0x0020_2020]; // #202020
+        // Translucent black glass (alpha 128) over all 4x4 pixels.
+        let src = [PremultipliedRgbaColor {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 128,
+        }; 16];
+        let n = composite_dirty(
+            &src,
+            4,
+            4,
+            4,
+            &mut dst,
+            16,
+            &[(0, 0, 4, 4)],
+            Some((&mica, 1, 1)),
+            Some((1, 1, 2, 2)), // inner frame only
+        );
+        assert_eq!(n, 16);
+        // Outside the clip: blend over black wallpaper -> stays black.
+        for (x, y) in [(0usize, 0usize), (3, 0), (0, 3), (3, 3), (1, 0)] {
+            let off = (y * 4 + x) * 4;
+            assert_eq!(
+                &dst[off..off + 3],
+                &[0, 0, 0],
+                "pixel ({x},{y}) outside mica clip must stay black"
+            );
+        }
+        // Inside the clip: blend over #202020 -> (32*127/255) = 15.
+        let off = (1 * 4 + 1) * 4;
+        assert_eq!(dst[off], 15, "inside pixel must blend over Mica");
+        assert_eq!(dst[off + 1], 15);
+        assert_eq!(dst[off + 2], 15);
     }
 
     #[test]
@@ -590,10 +653,10 @@ mod tests {
         let out = shell.render();
         assert!(out.count >= 1, "first frame must be dirty");
         let buf = shell.buffer();
-        // Left dock island background (270, 418): frosted glass,
-        // mostly opaque (inside the island, above the Search capsule).
+        // Left dock island background (270, 418): rustyfiles
+        // glass fill #1C1C1E @ 0.72 -> premultiplied alpha 184.
         let c = buf[418 * 640 + 270];
-        assert!(c.alpha > 200, "taskbar alpha {}", c.alpha);
+        assert_eq!(c.alpha, 184, "dock island alpha {}", c.alpha);
         assert!(
             c.red < 60 && c.green < 60 && c.blue < 70,
             "taskbar dark glass: {c:?}"

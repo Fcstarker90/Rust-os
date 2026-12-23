@@ -264,42 +264,11 @@ component AppWindow inherits Rectangle {
     z: active ? 500 + z-base : 100 + z-base;
     border-radius: maximized ? 0px : 8px;
 
-    // True feathered shadow: 9-slice Gaussian-blurred PNG frame
-    // (tools/gen_shadows.py) -- corners fixed 24px, edges stretch
-    // along the frame, alpha decays smoothly ~45% -> 0 over
-    // 18-22px. Suppressed when maximized.
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-tl.png");
-        x: -14px; y: -14px; width: 14px; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-tr.png");
-        x: root.win-w; y: -14px; width: 14px; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-bl.png");
-        x: -14px; y: root.win-h; width: 14px; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-br.png");
-        x: root.win-w; y: root.win-h; width: 14px; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-top.png");
-        x: 0px; y: -14px; width: root.win-w; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-bottom.png");
-        x: 0px; y: root.win-h; width: root.win-w; height: 14px;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-left.png");
-        x: -14px; y: 0px; width: 14px; height: root.win-h;
-    }
-    if !maximized: Image {
-        source: @image-url("../assets/shadows/shadow-right.png");
-        x: root.win-w; y: 0px; width: 14px; height: root.win-h;
-    }
+    // Step 0: no PNG drop shadows (deleted -- detached grey
+    // corner/parenthesis artifacts). Elevation reads via the
+    // Fluent double border on the window body (dark outer rim
+    // + 1px inner highlight), never translucent pixels outside
+    // the rounded frame.
     // Window body (bg + border + clip; children paint over it).
     Rectangle {
         x: 0px; y: 0px;
@@ -310,11 +279,28 @@ component AppWindow inherits Rectangle {
         border-width: 1px;
         border-color: border-col;
         clip: true;
-        // 1px top specular highlight (frosted Obsidian Glass).
+        // Fluent double border: 1px dark outer rim (border-col
+        // above) + 1px inner highlight (top 0.12, sides/bottom
+        // 0.07) strictly inside the rounded frame.
         Rectangle {
-            x: 0px; y: 0px;
-            width: root.win-w; height: 1px;
+            x: 1px; y: 1px;
+            width: root.win-w - 2px; height: 1px;
             background: #ffffff1f;
+        }
+        Rectangle {
+            x: 1px; y: root.win-h - 2px;
+            width: root.win-w - 2px; height: 1px;
+            background: #ffffff12;
+        }
+        Rectangle {
+            x: 1px; y: 1px;
+            width: 1px; height: root.win-h - 2px;
+            background: #ffffff12;
+        }
+        Rectangle {
+            x: root.win-w - 2px; y: 1px;
+            width: 1px; height: root.win-h - 2px;
+            background: #ffffff12;
         }
     }
 
@@ -2313,54 +2299,6 @@ export component MainWindow inherits Window {
     // Floating Start panel: 600x640 Mica, 12px above the dock
     // islands (dock top edge at root.height - 64px), feathered
     // 9-slice shadow like the windows.
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-tl.png");
-        x: (root.width - 600px) / 2 - 14px;
-        y: root.height - 64px - 12px - 640px - 14px;
-        width: 14px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-tr.png");
-        x: (root.width - 600px) / 2 + 600px;
-        y: root.height - 64px - 12px - 640px - 14px;
-        width: 14px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-bl.png");
-        x: (root.width - 600px) / 2 - 14px;
-        y: root.height - 64px - 12px - 14px;
-        width: 14px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-br.png");
-        x: (root.width - 600px) / 2 + 600px;
-        y: root.height - 64px - 12px - 14px;
-        width: 14px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-top.png");
-        x: (root.width - 600px) / 2;
-        y: root.height - 64px - 12px - 640px - 14px;
-        width: 600px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-bottom.png");
-        x: (root.width - 600px) / 2;
-        y: root.height - 64px - 12px - 14px;
-        width: 600px; height: 14px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-left.png");
-        x: (root.width - 600px) / 2 - 14px;
-        y: root.height - 64px - 12px - 640px;
-        width: 14px; height: 640px;
-    }
-    if start-open: Image {
-        source: @image-url("../assets/shadows/shadow-right.png");
-        x: (root.width - 600px) / 2 + 600px;
-        y: root.height - 64px - 12px - 640px;
-        width: 14px; height: 640px;
-    }
     if start-open: Rectangle {
         z: 900;
         x: (root.width - 600px) / 2;
@@ -2633,28 +2571,14 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Floating 3-island pill dock: 54px capsules floating 10px
-    // above the bottom edge, frosted Mica over the blurred
-    // wallpaper with a 1px rgba(255,255,255,0.12) rim and a
-    // feathered pill shadow. Left: Start + Search. Center: app
-    // dock (36px icons, glow, white indicators). Right: tray +
-    // 2-line clock.
+    // Floating 3-island pill dock (rustyfiles geometry: 72px
+    // center / 48px sides, radius 24), frosted Mica over the
+    // blurred wallpaper with a Fluent double border (dark rim +
+    // inner highlight). No PNG shadows (Step 0).
     property <color> c-dock-bg: light-theme ? #f6f6f8e6 : #202024e6;
     property <color> c-dock-rim: #ffffff1f;
 
     // -- Left island: Start + Search (48px, radius 24) --
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-left.png");
-        x: 12px - 28px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-center.png");
-        x: 12px; y: root.height - 10px - 48px - 14px; width: root.show-search ? 268px : 64px; height: 76px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-right.png");
-        x: 12px + (root.show-search ? 268px : 64px); y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
-    }
     if root.dock-style == 0: Rectangle {
         x: 12px;
         y: root.height - 10px - 48px;
@@ -2710,18 +2634,6 @@ export component MainWindow inherits Window {
     }
 
     // -- Center island: app dock (dock-h, radius 24) --
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-left.png");
-        x: (root.width - root.center-w) / 2 - 28px; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-center.png");
-        x: (root.width - root.center-w) / 2; y: root.height - 10px - root.dock-h - 14px; width: root.center-w; height: root.dock-h + 28px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-right.png");
-        x: (root.width - root.center-w) / 2 + root.center-w; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
-    }
     if root.dock-style == 0: Rectangle {
         x: (root.width - root.center-w) / 2;
         y: root.height - 10px - root.dock-h;
@@ -2791,18 +2703,6 @@ export component MainWindow inherits Window {
     }
 
     // -- Right island: system tray + clock (48px, radius 24) --
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-left.png");
-        x: root.width - 12px - 356px - 28px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-center.png");
-        x: root.width - 12px - 356px; y: root.height - 10px - 48px - 14px; width: 356px; height: 76px;
-    }
-    if root.dock-style == 0: Image {
-        source: @image-url("../assets/shadows/shadow-pill-right.png");
-        x: root.width - 12px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
-    }
     if root.dock-style == 0: Rectangle {
         x: root.width - 12px - 356px;
         y: root.height - 10px - 48px;
@@ -2876,18 +2776,6 @@ export component MainWindow inherits Window {
 
     // -- Combined single island (dock-style 1): Start + Search
     // + apps in one centered island, tray island on the right --
-    if root.dock-style == 1: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-left.png");
-        x: (root.width - root.combined-w) / 2 - 28px; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
-    }
-    if root.dock-style == 1: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-center.png");
-        x: (root.width - root.combined-w) / 2; y: root.height - 10px - root.dock-h - 14px; width: root.combined-w; height: root.dock-h + 28px;
-    }
-    if root.dock-style == 1: Image {
-        source: @image-url("../assets/shadows/shadow-pill-72-right.png");
-        x: (root.width - root.combined-w) / 2 + root.combined-w; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
-    }
     if root.dock-style == 1: Rectangle {
         x: (root.width - root.combined-w) / 2;
         y: root.height - 10px - root.dock-h;
