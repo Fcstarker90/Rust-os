@@ -404,7 +404,7 @@ pub fn draw_device_manager<S: PixelSink>(
         Some(dev) => {
             let mut line = [0u8; 96];
             let mut n = 0usize;
-            let mut put = |s: &[u8], line: &mut [u8], n: &mut usize| {
+            let put = |s: &[u8], line: &mut [u8], n: &mut usize| {
                 for &b in s {
                     if *n < line.len() {
                         line[*n] = b;

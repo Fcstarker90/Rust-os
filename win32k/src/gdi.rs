@@ -828,7 +828,6 @@ mod tests {
         }
     }
     use ntabi::KernelResult;
-    use ntabi::NtStatus;
 
     #[test]
     fn clip_intersection() {

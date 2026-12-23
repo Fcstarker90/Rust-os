@@ -609,7 +609,6 @@ pub fn draw_task_manager<S: PixelSink>(
         return;
     }
     let face12 = ntfont::FontFace::new(ntfont::Weight::Regular, 12);
-    let face12s = ntfont::FontFace::new(ntfont::Weight::Semibold, 12);
     let face13 = ntfont::FontFace::new(ntfont::Weight::Regular, 13);
     let face13s = ntfont::FontFace::new(ntfont::Weight::Semibold, 13);
     let face20s = ntfont::FontFace::new(ntfont::Weight::Semibold, 20);
@@ -1086,7 +1085,6 @@ mod tests {
         for px in mem.chunks_exact_mut(4) {
             px.copy_from_slice(&0x000C0C0Du32.to_le_bytes());
         }
-        let blur = std::vec![0x000C0C0Du32; 320 * 200];
         let pal = RfPalette::obsidian(0, 2);
         let win = ClipRect {
             x: 0,

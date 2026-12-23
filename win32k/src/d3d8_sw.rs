@@ -2333,7 +2333,7 @@ mod tests {
         // guest CreateTexture stub fail without writing *ppTex; RenderWare
         // then dereferenced a NULL raster (#PF NULL+0xd at 0x5abd80).
         let mut st = D3d8State::new();
-        let mut tex_pool = vec![0u32; 4096];
+        let tex_pool = vec![0u32; 4096];
         for i in 0..600 {
             let t = st.create_texture(tex_pool.len(), 64, 64, D3DFMT_A8R8G8B8);
             assert_ne!(t, 0, "create {i} must succeed via eviction/shrink");

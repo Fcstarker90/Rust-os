@@ -1570,6 +1570,23 @@ mod tests {
             loop {}
         }
         fn compat_yield(&mut self) {}
+        fn m1_done(&mut self, _id: u32, _code: u32) -> NtStatus {
+            NtStatus::NOT_IMPLEMENTED
+        }
+        fn m1_create_event(
+            &mut self,
+            _manual_reset: bool,
+            _initial_state: bool,
+            _out_handle: &mut u32,
+        ) -> NtStatus {
+            NtStatus::NOT_IMPLEMENTED
+        }
+        fn m1_set_event(&mut self, _handle: u64) -> NtStatus {
+            NtStatus::NOT_IMPLEMENTED
+        }
+        fn m1_wait_event(&mut self, _handle: u64, _timeout_ms: u32) -> NtStatus {
+            NtStatus::NOT_IMPLEMENTED
+        }
         fn resume_compat_thread(&mut self, _h: u64) -> u32 {
             0
         }

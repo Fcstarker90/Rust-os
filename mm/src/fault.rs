@@ -101,8 +101,12 @@ mod tests {
 
     #[test]
     fn decision_demand_zero_for_user_nonpresent() {
-        // User non-present (error 0) is a demand-paging candidate.
-        let f = decode(0x1000, 0).unwrap();
+        // User non-present (error 0b100: U=1, P=0) is a
+        // demand-paging candidate.
+        let f = decode(0x1000, 0b0100).unwrap();
+        assert_eq!(decide(&f), FaultAction::DemandZero);
+        // User write non-present (0b110) is also a candidate.
+        let f = decode(0x1000, 0b0110).unwrap();
         assert_eq!(decide(&f), FaultAction::DemandZero);
         // Kernel fault (U=0) still BugChecks.
         let f = decode(0xFFFF_8000_0000_0000, 0).unwrap();

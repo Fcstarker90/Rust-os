@@ -31,7 +31,7 @@ def finish_mono(img, out_sz=16):
     return small.tobytes()
 
 
-def seg(draw, x0, y0, x1, y1, w=10, fill=255):
+def seg(draw, x0, y0, x1, y1, w=10, fill: int | tuple[int, ...] = 255):
     """Smooth line segment with round end-caps."""
     draw.line([(x0, y0), (x1, y1)], fill=fill, width=w)
     r = w / 2.0
@@ -39,7 +39,7 @@ def seg(draw, x0, y0, x1, y1, w=10, fill=255):
     draw.ellipse([x1 - r, y1 - r, x1 + r, y1 + r], fill=fill)
 
 
-def poly(draw, pts, w=10, fill=255, closed=False):
+def poly(draw, pts, w=10, fill: int | tuple[int, ...] = 255, closed=False):
     for i in range(len(pts) - 1):
         seg(draw, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w=w, fill=fill)
     if closed and len(pts) > 2:
@@ -50,7 +50,7 @@ def rrect(draw, box, r, w=10, fill=None, outline=255):
     draw.rounded_rectangle(box, radius=r, fill=fill, outline=outline, width=w if outline is not None else 0)
 
 
-def arc_smooth(draw, cx, cy, rad, a0_deg, a1_deg, w=10, fill=255, steps=48):
+def arc_smooth(draw, cx, cy, rad, a0_deg, a1_deg, w=10, fill: int | tuple[int, ...] = 255, steps=48):
     pts = []
     for i in range(steps + 1):
         t = a0_deg + (a1_deg - a0_deg) * (i / steps)
@@ -466,6 +466,7 @@ def build_mono_icons():
 def vgrad_rgba(sz, c_top, c_bot, mask_img):
     grad = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
     px = grad.load()
+    assert px is not None
     for y in range(sz):
         t = y / max(1, sz - 1)
         r = int(c_top[0] + (c_bot[0] - c_top[0]) * t)
