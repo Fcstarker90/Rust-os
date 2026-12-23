@@ -688,10 +688,19 @@ BOOLEAN RtlTimeToSecondsSince1970(const int64_t *time, uint32_t *secs) {
     return TRUE;
 }
 
+/* Static CRITICAL_SECTION_DEBUG pool so Wine's DebugInfo->Spare writes succeed. */
+static uint8_t g_cs_debug_pool[128][64];
+static volatile int32_t g_cs_debug_idx = 0;
+
 NTSTATUS RtlInitializeCriticalSectionEx(RTL_CRITICAL_SECTION *cs, uint32_t spin, uint32_t flags) {
     (void)flags;
     if (!cs) return STATUS_INVALID_PARAMETER;
-    cs->DebugInfo = NULL;
+    int32_t i = __sync_fetch_and_add(&g_cs_debug_idx, 1);
+    if (i >= 0 && i < 128) {
+        cs->DebugInfo = (void *)g_cs_debug_pool[i];
+    } else {
+        cs->DebugInfo = RtlAllocateHeap(NULL, 0x08, 64);
+    }
     cs->LockCount = -1;
     cs->RecursionCount = 0;
     cs->OwningThread = 0;
@@ -1089,6 +1098,286 @@ NTSTATUS wine_nt_to_unix_file_name(void *attr, char **unix_name, uint32_t disp) 
 NTSTATUS wine_unix_to_nt_file_name(const char *name, WCHAR **nt_name) {
     (void)name; (void)nt_name;
     return STATUS_NOT_IMPLEMENTED;
+}
+
+/* Real forwarder targets used by Wine 10.0 kernelbase.dll / kernel32.dll / ucrtbase.dll */
+BOOLEAN RtlQueryPerformanceCounter(int64_t *counter) {
+    int64_t freq = 0;
+    return NtQueryPerformanceCounter(counter, &freq) == STATUS_SUCCESS;
+}
+
+BOOLEAN RtlQueryPerformanceFrequency(int64_t *freq) {
+    int64_t counter = 0;
+    return NtQueryPerformanceCounter(&counter, freq) == STATUS_SUCCESS;
+}
+
+typedef struct _SLIST_ENTRY {
+    struct _SLIST_ENTRY *Next;
+} SLIST_ENTRY;
+
+typedef union _SLIST_HEADER {
+    uint64_t Raw[2];
+    struct {
+        SLIST_ENTRY *Next;
+        uint16_t Depth;
+        uint16_t CpuId;
+        uint32_t Sequence;
+    } S;
+} SLIST_HEADER;
+
+SLIST_ENTRY *RtlInterlockedFlushSList(SLIST_HEADER *head) {
+    if (!head) return NULL;
+    SLIST_ENTRY *old = __sync_lock_test_and_set(&head->S.Next, NULL);
+    head->S.Depth = 0;
+    return old;
+}
+
+SLIST_ENTRY *RtlInterlockedPushEntrySList(SLIST_HEADER *head, SLIST_ENTRY *entry) {
+    if (!head || !entry) return NULL;
+    for (;;) {
+        SLIST_ENTRY *old = head->S.Next;
+        entry->Next = old;
+        if (__sync_bool_compare_and_swap(&head->S.Next, old, entry)) {
+            head->S.Depth++;
+            return old;
+        }
+    }
+}
+
+uint32_t __C_specific_handler(void *rec, void *frame, void *ctx, void *disp) {
+    (void)rec; (void)frame; (void)ctx; (void)disp;
+    return 1; /* ExceptionContinueSearch */
+}
+
+/* Genuine Wine 10.0 locale.nls / c_1252.nls (linked from target/stage3a/wine_nls.c). */
+extern const uint8_t wine_locale_nls[];
+extern const uint32_t wine_locale_nls_size;
+extern const uint8_t wine_c1252_nls[];
+extern const uint32_t wine_c1252_nls_size;
+
+NTSTATUS RtlGetLocaleFileMappingAddress(void **base_out, uint32_t *lcid_out, uint64_t *size_out) {
+    if (base_out) *base_out = (void *)wine_locale_nls;
+    if (lcid_out) *lcid_out = 0x0409; /* en-US */
+    if (size_out) *size_out = (uint64_t)wine_locale_nls_size;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtGetNlsSectionPtr(uint32_t type, uint32_t id, void *ctx, void **ptr_out, SIZE_T *size_out) {
+    (void)type; (void)id; (void)ctx;
+    if (ptr_out) *ptr_out = (void *)wine_c1252_nls;
+    if (size_out) *size_out = (SIZE_T)wine_c1252_nls_size;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtQueryDefaultLocale(BOOLEAN user_profile, uint32_t *lcid) {
+    (void)user_profile;
+    if (!lcid) return STATUS_INVALID_PARAMETER;
+    *lcid = 0x0409; /* en-US */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlQueryEnvironmentVariable_U(void *env, const UNICODE_STRING *name, UNICODE_STRING *value) {
+    (void)env; (void)name;
+    if (value) value->Length = 0;
+    return (NTSTATUS)0xC0000100; /* STATUS_VARIABLE_NOT_FOUND */
+}
+
+/* Additional Wine 10.0 kernelbase.dll startup exports */
+uint32_t RtlFindClearBitsAndSet(RTL_BITMAP *bm, uint32_t count, uint32_t hint) {
+    if (!bm || !bm->Buffer || count == 0 || count > bm->SizeOfBitMap) return 0xFFFFFFFFu;
+    uint32_t limit = bm->SizeOfBitMap - count;
+    for (uint32_t offset = 0; offset <= limit; offset++) {
+        uint32_t start = (hint + offset) % (limit + 1);
+        if (RtlAreBitsClear(bm, start, count)) {
+            RtlSetBits(bm, start, count);
+            return start;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+void RtlClearBits(RTL_BITMAP *bm, uint32_t start, uint32_t count) {
+    if (!bm || !bm->Buffer) return;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t b = start + i;
+        if (b >= bm->SizeOfBitMap) break;
+        bm->Buffer[b >> 5] &= ~(1u << (b & 31));
+    }
+}
+
+void RtlSetUnhandledExceptionFilter(void *filter) {
+    (void)filter;
+}
+
+BOOLEAN RtlIsProcessorFeaturePresent(uint32_t feature) {
+    if (feature >= 64) return FALSE;
+    return *(uint8_t *)(0x7FFE0000ull + 0x274 + feature) != 0;
+}
+
+static uint16_t g_cp_mb2wc[256];
+static uint8_t  g_cp_wc2mb[65536];
+static int      g_cp_tables_inited = 0;
+
+void RtlInitCodePageTable(uint16_t *table_base, void *cp_info) {
+    (void)table_base;
+    if (!cp_info) return;
+    if (!g_cp_tables_inited) {
+        for (uint32_t i = 0; i < 256; i++) {
+            g_cp_mb2wc[i] = (uint16_t)i;
+            g_cp_wc2mb[i] = (uint8_t)i;
+        }
+        g_cp_tables_inited = 1;
+    }
+    mem_zero(cp_info, 128);
+    uint8_t *p = (uint8_t *)cp_info;
+    *(uint16_t *)(p + 0x00) = 1252; /* CodePage */
+    *(uint16_t *)(p + 0x02) = 1;    /* MaximumCharacterSize */
+    *(uint16_t *)(p + 0x04) = '?';  /* DefaultChar */
+    *(uint16_t *)(p + 0x06) = '?';  /* UniDefaultChar */
+    *(uint16_t **)(p + 0x20) = g_cp_mb2wc; /* WideCharTable */
+    *(uint8_t  **)(p + 0x28) = g_cp_wc2mb; /* MultiByteTable */
+    *(uint16_t **)(p + 0x30) = g_cp_mb2wc; /* DBCSOffsets/fallback */
+}
+
+NTSTATUS NtCreateKey(HANDLE *out, uint32_t access, void *oa, uint32_t ti, void *cls, uint32_t opts, uint32_t *disp) {
+    (void)access; (void)oa; (void)ti; (void)cls; (void)opts; (void)disp;
+    if (out) *out = 0;
+    return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED (skip registry writes safely) */
+}
+
+NTSTATUS RtlOpenCurrentUser(uint32_t access, HANDLE *out) {
+    (void)access;
+    if (out) *out = 0;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS RtlQueryDynamicTimeZoneInformation(void *dtzi) {
+    if (!dtzi) return STATUS_INVALID_PARAMETER;
+    mem_zero(dtzi, 432);
+    return STATUS_SUCCESS;
+}
+
+int _vsnwprintf(WCHAR *buf, SIZE_T count, const WCHAR *fmt, void *va) {
+    (void)va;
+    if (!buf || count == 0 || !fmt) return 0;
+    SIZE_T n = 0;
+    while (fmt[n] && n + 1 < count) {
+        buf[n] = fmt[n];
+        n++;
+    }
+    buf[n] = 0;
+    return (int)n;
+}
+
+/* Core C memory/string & PEB exports required by Wine 10.0 ntdll callers */
+void *RtlGetCurrentPeb(void) {
+    return (void *)get_peb();
+}
+
+void RtlAcquirePebLock(void) {}
+void RtlReleasePebLock(void) {}
+
+void *memcpy(void *dst, const void *src, SIZE_T n) {
+    mem_copy(dst, src, n);
+    return dst;
+}
+void *memmove(void *dst, const void *src, SIZE_T n) {
+    mem_copy(dst, src, n);
+    return dst;
+}
+void *memset(void *dst, int c, SIZE_T n) {
+    uint8_t *p = (uint8_t *)dst;
+    for (SIZE_T i = 0; i < n; i++) p[i] = (uint8_t)c;
+    return dst;
+}
+int memcmp(const void *a, const void *b, SIZE_T n) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (SIZE_T i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+    }
+    return 0;
+}
+SIZE_T strlen(const char *s) { return cstr_len(s); }
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(uint8_t)*a - (int)(uint8_t)*b;
+}
+int strncmp(const char *a, const char *b, SIZE_T n) {
+    for (SIZE_T i = 0; i < n; i++) {
+        if (a[i] != b[i] || !a[i]) return (int)(uint8_t)a[i] - (int)(uint8_t)b[i];
+    }
+    return 0;
+}
+int _stricmp(const char *a, const char *b) { return cstr_icmp(a, b); }
+char *strcpy(char *dst, const char *src) {
+    char *r = dst;
+    while ((*dst++ = *src++)) {}
+    return r;
+}
+char *strncpy(char *dst, const char *src, SIZE_T n) {
+    SIZE_T i = 0;
+    for (; i < n && src[i]; i++) dst[i] = src[i];
+    for (; i < n; i++) dst[i] = 0;
+    return dst;
+}
+char *strchr(const char *s, int c) {
+    while (*s) { if (*s == (char)c) return (char *)s; s++; }
+    return (c == 0) ? (char *)s : NULL;
+}
+char *strrchr(const char *s, int c) {
+    const char *last = NULL;
+    while (*s) { if (*s == (char)c) last = s; s++; }
+    return (c == 0) ? (char *)s : (char *)last;
+}
+SIZE_T wcslen(const WCHAR *s) {
+    SIZE_T n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+int wcscmp(const WCHAR *a, const WCHAR *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)*a - (int)*b;
+}
+int wcsncmp(const WCHAR *a, const WCHAR *b, SIZE_T n) {
+    for (SIZE_T i = 0; i < n; i++) {
+        if (a[i] != b[i] || !a[i]) return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+int _wcsicmp(const WCHAR *a, const WCHAR *b) {
+    while (*a && *b) {
+        WCHAR ca = RtlUpcaseUnicodeChar(*a++);
+        WCHAR cb = RtlUpcaseUnicodeChar(*b++);
+        if (ca != cb) return (int)ca - (int)cb;
+    }
+    return (int)RtlUpcaseUnicodeChar(*a) - (int)RtlUpcaseUnicodeChar(*b);
+}
+WCHAR *wcscpy(WCHAR *dst, const WCHAR *src) {
+    WCHAR *r = dst;
+    while ((*dst++ = *src++)) {}
+    return r;
+}
+WCHAR *wcsncpy(WCHAR *dst, const WCHAR *src, SIZE_T n) {
+    SIZE_T i = 0;
+    for (; i < n && src[i]; i++) dst[i] = src[i];
+    for (; i < n; i++) dst[i] = 0;
+    return dst;
+}
+WCHAR *wcscat(WCHAR *dst, const WCHAR *src) {
+    WCHAR *p = dst;
+    while (*p) p++;
+    while ((*p++ = *src++)) {}
+    return dst;
+}
+WCHAR *wcschr(const WCHAR *s, WCHAR c) {
+    while (*s) { if (*s == c) return (WCHAR *)s; s++; }
+    return (c == 0) ? (WCHAR *)s : NULL;
+}
+WCHAR *wcsrchr(const WCHAR *s, WCHAR c) {
+    const WCHAR *last = NULL;
+    while (*s) { if (*s == c) last = s; s++; }
+    return (c == 0) ? (WCHAR *)s : (WCHAR *)last;
 }
 
 /* Minimal CRT helpers referenced by ucrtbase.dll */

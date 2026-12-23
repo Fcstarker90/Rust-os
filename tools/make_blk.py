@@ -453,6 +453,12 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         ent = dir_entry(name83("STAGE3A", "EXE"), fc, os.path.getsize(s3a_exe))
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
         dir_slot += 1
+    s3b_exe = os.path.join(s3a_dir, "stage3b_wine_test.exe")
+    if os.path.isfile(s3b_exe):
+        fc = alloc_file(s3b_exe)
+        ent = dir_entry(name83("STAGE3B", "EXE"), fc, os.path.getsize(s3b_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
     sys32_entries = []
     s3a_sys32 = os.path.join(s3a_dir, "system32")
     if os.path.isdir(s3a_sys32):

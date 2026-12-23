@@ -476,6 +476,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m3_gpui_smoke();
                 init_stage3a_dll_test();
+                init_stage3b_wine_test();
                 init_m5_taskmon();
                 init_m4_apps();
                 init_m12(info.kernel_load_base);
@@ -8612,15 +8613,27 @@ fn find_dll_83(name: &str) -> Option<alloc::vec::Vec<u8>> {
 /// forwarded exports, executes `DllMain(DLL_PROCESS_ATTACH)` in topological
 /// order, and enters `mainCRTStartup`.
 fn init_stage3a_dll_test() {
+    run_real_pe_dll_process("STAGE3A", "STAGE3A.EXE", "stage3a.exe");
+}
+
+fn init_stage3b_wine_test() {
+    run_real_pe_dll_process("STAGE3B", "STAGE3B.EXE", "stage3b.exe");
+}
+
+fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
     use alloc::string::String;
     use alloc::vec::Vec;
     use ldr::VaMem as _;
 
-    let Some(exe_bytes) = read_fat32_path_vec("STAGE3A.EXE") else {
-        serial::write_str("STAGE3A: skipping (no C:\\STAGE3A.EXE)\n");
+    let Some(exe_bytes) = read_fat32_path_vec(fat_path) else {
+        serial::write_str(tag);
+        serial::write_str(": skipping (no ");
+        serial::write_str(fat_path);
+        serial::write_str(")\n");
         return;
     };
-    serial::write_str("STAGE3A: recursive PE32+ DLL loader start\n");
+    serial::write_str(tag);
+    serial::write_str(": recursive PE32+ DLL loader start\n");
 
     unsafe {
         reset_tls_registry();
@@ -8694,8 +8707,12 @@ fn init_stage3a_dll_test() {
         };
         drop(exe_bytes);
         mods.push(LoadedMod {
-            norm_name: String::from("stage3a.exe"),
-            full_name: String::from("C:\\STAGE3A.EXE"),
+            norm_name: String::from(proc_norm),
+            full_name: {
+                let mut s = String::from("C:\\");
+                s.push_str(fat_path);
+                s
+            },
             base: exe_img.base,
             entry_va: exe_img.entry_va,
             info: exe_img.info,
@@ -8738,7 +8755,8 @@ fn init_stage3a_dll_test() {
                     let mut full = String::from("C:\\Windows\\System32\\");
                     full.push_str(&target_norm);
                     let idx = mods.len();
-                    serial::write_str("STAGE3A: loaded ");
+                    serial::write_str(tag);
+                    serial::write_str(": loaded ");
                     serial::write_str(&target_norm);
                     serial::write_str(" base=");
                     serial::write_u64_hex(loaded.base);
@@ -8851,6 +8869,12 @@ fn init_stage3a_dll_test() {
         let _ = va_mem.write(peb_va + 0x18, &ldr_va.to_le_bytes());
         let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
         let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+        // PEB.TlsBitmap (@0x78) -> RTL_BITMAP { SizeOfBitMap=64, Buffer=peb+0x80 }
+        // (exact Wine 10.0 / Win64 PEB offset used by kernelbase!TlsAlloc).
+        let tls_bm_va = peb_va + 0x3000;
+        let _ = va_mem.write(peb_va + 0x78, &tls_bm_va.to_le_bytes());
+        let _ = va_mem.write(tls_bm_va + 0x00, &64u32.to_le_bytes());
+        let _ = va_mem.write(tls_bm_va + 0x08, &(peb_va + 0x80).to_le_bytes());
         let _ = va_mem.write(params_va + 0x20, &(std_handle as u64).to_le_bytes());
         let _ = va_mem.write(params_va + 0x28, &(std_handle as u64).to_le_bytes());
         let _ = va_mem.write(params_va + 0x30, &(std_handle as u64).to_le_bytes());
@@ -8955,12 +8979,14 @@ fn init_stage3a_dll_test() {
             let slot = hal::cpu::delivery_stack_value(top);
             hal::cpu::set_tss_stacks(slot, slot, slot, [slot; 7]);
         }
-        serial::write_str("STAGE3A: entering ring 3 (real PE DLLs)\n");
+        serial::write_str(tag);
+        serial::write_str(": entering ring 3 (real PE DLLs)\n");
         ke::context::context_switch(
             core::ptr::addr_of_mut!(MAIN_CONTEXT),
             &mut ut.context as *mut ke::context::KernelContext,
         );
-        serial::write_str("STAGE3A: returned to kernel\n");
+        serial::write_str(tag);
+        serial::write_str(": returned to kernel\n");
 
         // Teardown cleanly.
         let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
@@ -8986,7 +9012,8 @@ fn init_stage3a_dll_test() {
             }
         }
         ACTIVE_CR3.store(0, core::sync::atomic::Ordering::Release);
-        serial::write_str("STAGE3A: teardown frames_freed=");
+        serial::write_str(tag);
+        serial::write_str(": teardown frames_freed=");
         serial::write_u64_dec(freed);
         serial::write_str(" overflow=0\n");
     }
