@@ -58,6 +58,7 @@ pub struct NtosWindowState {
     pub modifiers: RefCell<Modifiers>,
     pub pressed_button: RefCell<Option<MouseButton>>,
     pub dirty: RefCell<bool>,
+    pub last_frame: RefCell<std::time::Instant>,
     pub closed: RefCell<bool>,
     pub active: RefCell<bool>,
     pub background: RefCell<WindowBackgroundAppearance>,
@@ -97,6 +98,11 @@ impl NtosWindowState {
             modifiers: RefCell::default(),
             pressed_button: RefCell::new(None),
             dirty: RefCell::new(true),
+            last_frame: RefCell::new(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now),
+            ),
             closed: RefCell::new(false),
             active: RefCell::new(true),
             background: RefCell::new(WindowBackgroundAppearance::Opaque),
@@ -245,18 +251,25 @@ impl NtosWindowState {
         if *self.closed.borrow() {
             return;
         }
-        if self.callbacks.borrow().request_frame.is_none() {
+        let force = *self.dirty.borrow();
+        let due = self.last_frame.borrow().elapsed() >= std::time::Duration::from_millis(250);
+        if !force && !due {
             return;
         }
-        let force = self.dirty.take();
-        let mut cb = self.callbacks.borrow_mut();
-        if let Some(f) = cb.request_frame.as_mut() {
+        let mut cb_opt = self.callbacks.borrow_mut().request_frame.take();
+        if let Some(f) = cb_opt.as_mut() {
+            *self.dirty.borrow_mut() = false;
+            *self.last_frame.borrow_mut() = std::time::Instant::now();
             f(RequestFrameOptions {
                 force_render: force,
                 require_presentation: false,
                 signal_at: None,
                 signal_source: gpui::FrameRequestSource::NativeCallback,
             });
+        }
+        let mut cbs = self.callbacks.borrow_mut();
+        if cbs.request_frame.is_none() {
+            cbs.request_frame = cb_opt;
         }
     }
 }
@@ -388,6 +401,7 @@ impl PlatformWindow for WindowBox {
             size.width.as_f32() as u32,
             size.height.as_f32() as u32,
         );
+        *self.state.dirty.borrow_mut() = true;
         if let Some(cb) = self.state.callbacks.borrow_mut().resize.as_mut() {
             cb(size, 1.0);
         }

@@ -41,6 +41,8 @@ pub enum ExportKind {
     True,
     /// `mov rax, -1; ret`
     RetMinusOne,
+    /// `mov eax, value; ret` (honest Win32/HRESULT/PDH error code)
+    RetVal(u32),
     /// Hand-assembled machine code (from `shim_bodies`).
     Body(&'static [u8]),
 }
@@ -124,6 +126,27 @@ fn write_headers(
 /// Build a shim DLL image from an export table. Returns the file
 /// size used. Caller buffer must be at least 0x8000 bytes.
 pub fn build_shim_dll(out: &mut [u8], base: u64, exports: &[ExportSpec]) -> KernelResult<usize> {
+    build_shim_dll_inner(out, base, None, exports)
+}
+
+/// Build a shim DLL image where `ExportKind::Null` stubs invoke
+/// SSDT 73 (`NtDebugTraceStub`) once with `"<dll_tag>!<export>"`
+/// before returning 0. Caller buffer should be at least 0x10000 bytes.
+pub fn build_shim_dll_traced(
+    out: &mut [u8],
+    base: u64,
+    dll_tag: &str,
+    exports: &[ExportSpec],
+) -> KernelResult<usize> {
+    build_shim_dll_inner(out, base, Some(dll_tag), exports)
+}
+
+fn build_shim_dll_inner(
+    out: &mut [u8],
+    base: u64,
+    trace_dll: Option<&str>,
+    exports: &[ExportSpec],
+) -> KernelResult<usize> {
     if out.len() < 0x8000 {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
@@ -141,20 +164,34 @@ pub fn build_shim_dll(out: &mut [u8], base: u64, exports: &[ExportSpec]) -> Kern
         let len = match spec.kind {
             ExportKind::Syscall(_) => 11,
             ExportKind::SyscallBool(_) => 21,
-            ExportKind::Null | ExportKind::True => 6,
+            ExportKind::Null => {
+                if trace_dll.is_some() { 37 } else { 6 }
+            }
+            ExportKind::RetVal(_) => {
+                if trace_dll.is_some() { 40 } else { 6 }
+            }
+            ExportKind::True => 6,
             ExportKind::RetMinusOne => 8,
             ExportKind::Body(bytes) => bytes.len(),
         };
         cursor += align_up(len, 16);
     }
     let text_raw_size = align_up(cursor, 0x200).max(0x200);
-    // .rdata: export dir (40) + arrays at +0x100 + name strings.
+    // .rdata: export dir (40) + arrays at +0x100 + name strings (+ optional trace tags).
     let arrays = exports.len() * 4 * 2 + exports.len() * 2;
     let mut strings_len = 0usize;
     for s in exports {
         strings_len += s.name.len() + 1;
     }
-    let rdata_raw_size = align_up(0x100 + arrays + strings_len, 0x200).max(0x200);
+    let mut trace_len = 0usize;
+    if let Some(tag) = trace_dll {
+        for s in exports {
+            if matches!(s.kind, ExportKind::Null | ExportKind::RetVal(_)) {
+                trace_len += tag.len() + 1 + s.name.len() + 1;
+            }
+        }
+    }
+    let rdata_raw_size = align_up(0x100 + arrays + strings_len + trace_len, 0x200).max(0x200);
     let rdata_rva = TEXT_RVA + align_up(text_raw_size, 0x1000) as u32;
     let data_rva = rdata_rva + align_up(rdata_raw_size, 0x1000) as u32;
     let size_of_image = data_rva + 0x1000;
@@ -170,6 +207,9 @@ pub fn build_shim_dll(out: &mut [u8], base: u64, exports: &[ExportSpec]) -> Kern
         data_rva,
         size_of_image,
     );
+    // Export directory at .rdata file offset (TEXT_RAW + text_raw_size).
+    let rd = TEXT_RAW + text_raw_size;
+    let mut trace_cursor = rd + 0x100 + exports.len() * 8 + exports.len() * 2 + strings_len;
     // Emit stub bodies.
     for (slot, spec) in exports.iter().enumerate() {
         let off = TEXT_RAW + (text_rvas[slot] - TEXT_RVA) as usize;
@@ -196,7 +236,75 @@ pub fn build_shim_dll(out: &mut [u8], base: u64, exports: &[ExportSpec]) -> Kern
                     .copy_from_slice(&[0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
                 out[off + 20] = 0xC3;
             }
-            ExportKind::Null => out[off..off + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]),
+            ExportKind::Null => {
+                if let Some(tag) = trace_dll {
+                    let msg_off = trace_cursor;
+                    let tb = tag.as_bytes();
+                    let nb = spec.name.as_bytes();
+                    let msg_len = tb.len() + 1 + nb.len();
+                    out[msg_off..msg_off + tb.len()].copy_from_slice(tb);
+                    out[msg_off + tb.len()] = b'!';
+                    out[msg_off + tb.len() + 1..msg_off + msg_len].copy_from_slice(nb);
+                    out[msg_off + msg_len] = 0;
+                    trace_cursor += msg_len + 1;
+                    let msg_va = base + rdata_rva as u64 + (msg_off - rd) as u64;
+                    let mut p = off;
+                    // push rcx; push rdx; push r8; push r9
+                    out[p..p + 6].copy_from_slice(&[0x51, 0x52, 0x41, 0x50, 0x41, 0x51]);
+                    p += 6;
+                    // movabs r10, msg_va
+                    out[p..p + 2].copy_from_slice(&[0x49, 0xBA]);
+                    out[p + 2..p + 10].copy_from_slice(&msg_va.to_le_bytes());
+                    p += 10;
+                    // mov edx, msg_len
+                    out[p] = 0xBA;
+                    out[p + 1..p + 5].copy_from_slice(&(msg_len as u32).to_le_bytes());
+                    p += 5;
+                    // mov eax, 73 (DEBUG_TRACE_STUB)
+                    out[p..p + 5].copy_from_slice(&[0xB8, 73, 0x00, 0x00, 0x00]);
+                    p += 5;
+                    // syscall; pop r9; pop r8; pop rdx; pop rcx; xor eax, eax; ret
+                    out[p..p + 11].copy_from_slice(&[
+                        0x0F, 0x05, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x31, 0xC0, 0xC3,
+                    ]);
+                } else {
+                    out[off..off + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+                }
+            }
+            ExportKind::RetVal(val) => {
+                if let Some(tag) = trace_dll {
+                    let msg_off = trace_cursor;
+                    let tb = tag.as_bytes();
+                    let nb = spec.name.as_bytes();
+                    let msg_len = tb.len() + 1 + nb.len();
+                    out[msg_off..msg_off + tb.len()].copy_from_slice(tb);
+                    out[msg_off + tb.len()] = b'!';
+                    out[msg_off + tb.len() + 1..msg_off + msg_len].copy_from_slice(nb);
+                    out[msg_off + msg_len] = 0;
+                    trace_cursor += msg_len + 1;
+                    let msg_va = base + rdata_rva as u64 + (msg_off - rd) as u64;
+                    let mut p = off;
+                    out[p..p + 6].copy_from_slice(&[0x51, 0x52, 0x41, 0x50, 0x41, 0x51]);
+                    p += 6;
+                    out[p..p + 2].copy_from_slice(&[0x49, 0xBA]);
+                    out[p + 2..p + 10].copy_from_slice(&msg_va.to_le_bytes());
+                    p += 10;
+                    out[p] = 0xBA;
+                    out[p + 1..p + 5].copy_from_slice(&(msg_len as u32).to_le_bytes());
+                    p += 5;
+                    out[p..p + 5].copy_from_slice(&[0xB8, 73, 0x00, 0x00, 0x00]);
+                    p += 5;
+                    out[p..p + 8].copy_from_slice(&[0x0F, 0x05, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59]);
+                    p += 8;
+                    out[p] = 0xB8;
+                    out[p + 1..p + 5].copy_from_slice(&val.to_le_bytes());
+                    out[p + 5] = 0xC3;
+                } else {
+                    out[off] = 0xB8;
+                    out[off + 1..off + 5].copy_from_slice(&val.to_le_bytes());
+                    out[off + 5] = 0xC3;
+                }
+            }
             ExportKind::True => {
                 out[off..off + 6].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3])
             }
@@ -207,8 +315,6 @@ pub fn build_shim_dll(out: &mut [u8], base: u64, exports: &[ExportSpec]) -> Kern
             ExportKind::Body(bytes) => out[off..off + bytes.len()].copy_from_slice(bytes),
         }
     }
-    // Export directory at .rdata file offset (TEXT_RAW + text_raw_size).
-    let rd = TEXT_RAW + text_raw_size;
     put32(out, rd + 20, exports.len() as u32); // NumberOfFunctions
     put32(out, rd + 24, exports.len() as u32); // NumberOfNames
     put32(out, rd + 28, rdata_rva + 0x100); // AddressOfFunctions
@@ -532,16 +638,43 @@ pub fn synch_exports() -> Vec<ExportSpec> {
 pub const ADVAPI32_BASE: u64 = 0x7FF670000000;
 pub fn advapi32_exports() -> Vec<ExportSpec> {
     vec![
+    e("ChangeServiceConfigW", Null),
+    e("CloseServiceHandle", Null),
+    e("CloseTrace", Null),
+    e("ControlService", Null),
+    e("ControlTraceW", Null),
+    e("ConvertSidToStringSidW", Null),
+    e("ConvertStringSecurityDescriptorToSecurityDescriptorW", Null),
+    e("EnableTraceEx2", Null),
+    e("EnumServicesStatusExW", Null),
     e("GetTokenInformation", Null),
     e("LookupAccountSidW", Null),
     e("OpenProcessToken", Null),
+    e("OpenSCManagerW", Null),
+    e("OpenServiceW", Null),
+    e("OpenTraceW", Null),
+    e("ProcessTrace", Null),
+    e("QueryServiceConfigW", Null),
+    e("QueryServiceStatusEx", Null),
+    e("RegCloseKey", Null),
+    e("RegCreateKeyExW", RetVal(2)),
+    e("RegDeleteKeyExW", RetVal(2)),
+    e("RegDeleteValueW", RetVal(2)),
+    e("RegEnumValueW", RetVal(2)),
+    e("RegGetValueW", RetVal(2)),
+    e("RegOpenKeyExW", RetVal(2)),
+    e("RegQueryInfoKeyW", RetVal(2)),
+    e("RegQueryValueExW", RetVal(2)),
+    e("RegSetValueExW", RetVal(2)),
+    e("StartServiceW", Null),
+    e("StartTraceW", Null),
     ]
 }
 
 pub const API_MS_WIN_CORE_WINRT_L1_1_0_BASE: u64 = 0x7FF680000000;
 pub fn api_ms_win_core_winrt_l1_1_0_exports() -> Vec<ExportSpec> {
     vec![
-    e("RoGetActivationFactory", Null),
+    e("RoGetActivationFactory", RetVal(0x8000_4001)),
     e("RoInitialize", Null),
     e("RoUninitialize", Null),
     ]
@@ -567,8 +700,8 @@ pub fn combase_exports() -> Vec<ExportSpec> {
 pub const D3D11_BASE: u64 = 0x7FF6B0000000;
 pub fn d3d11_exports() -> Vec<ExportSpec> {
     vec![
-    e("CreateDirect3D11DeviceFromDXGIDevice", Null),
-    e("D3D11CreateDevice", Null),
+    e("CreateDirect3D11DeviceFromDXGIDevice", RetVal(0x8000_4001)),
+    e("D3D11CreateDevice", RetVal(0x8000_4001)),
     ]
 }
 
@@ -582,7 +715,7 @@ pub fn d3dcompiler_47_exports() -> Vec<ExportSpec> {
 pub const DCOMP_BASE: u64 = 0x7FF6D0000000;
 pub fn dcomp_exports() -> Vec<ExportSpec> {
     vec![
-    e("DCompositionCreateDevice", Null),
+    e("DCompositionCreateDevice", RetVal(0x8000_4001)),
     ]
 }
 
@@ -590,14 +723,14 @@ pub const DWMAPI_BASE: u64 = 0x7FF6E0000000;
 pub fn dwmapi_exports() -> Vec<ExportSpec> {
     vec![
     e("DwmFlush", Null),
-    e("DwmGetWindowAttribute", Null),
+    e("DwmGetWindowAttribute", RetVal(0x8000_4001)),
     ]
 }
 
 pub const DXGI_BASE: u64 = 0x7FF6F0000000;
 pub fn dxgi_exports() -> Vec<ExportSpec> {
     vec![
-    e("CreateDXGIFactory1", Null),
+    e("CreateDXGIFactory1", RetVal(0x8000_4001)),
     ]
 }
 
@@ -629,25 +762,27 @@ pub fn gdiplus_exports() -> Vec<ExportSpec> {
 pub const IPHLPAPI_BASE: u64 = 0x7FF720000000;
 pub fn iphlpapi_exports() -> Vec<ExportSpec> {
     vec![
-    e("GetAdaptersAddresses", Null),
-    e("GetExtendedTcpTable", Null),
-    e("GetExtendedUdpTable", Null),
+    e("GetAdaptersAddresses", RetVal(50)),
+    e("GetExtendedTcpTable", RetVal(50)),
+    e("GetExtendedUdpTable", RetVal(50)),
     ]
 }
 
 pub const OLE32_BASE: u64 = 0x7FF730000000;
 pub fn ole32_exports() -> Vec<ExportSpec> {
     vec![
-    e("CoCreateInstance", Null),
+    e("CoCreateInstance", RetVal(0x8000_4001)),
     e("CoInitializeEx", Null),
     e("CoUninitialize", Null),
-    e("CreateStreamOnHGlobal", Null),
+    e("CreateStreamOnHGlobal", RetVal(0x8000_4001)),
     ]
 }
 
 pub const OLEAUT32_BASE: u64 = 0x7FF740000000;
 pub fn oleaut32_exports() -> Vec<ExportSpec> {
     vec![
+    e("GetErrorInfo", Null),
+    e("SetErrorInfo", Null),
     e("SysFreeString", Null),
     e("SysStringLen", Null),
     ]
@@ -656,12 +791,12 @@ pub fn oleaut32_exports() -> Vec<ExportSpec> {
 pub const PDH_BASE: u64 = 0x7FF750000000;
 pub fn pdh_exports() -> Vec<ExportSpec> {
     vec![
-    e("PdhAddEnglishCounterW", Null),
+    e("PdhAddEnglishCounterW", RetVal(0x8000_07D5)),
     e("PdhCloseQuery", Null),
-    e("PdhCollectQueryData", Null),
-    e("PdhGetFormattedCounterArrayW", Null),
-    e("PdhGetFormattedCounterValue", Null),
-    e("PdhOpenQueryW", Null),
+    e("PdhCollectQueryData", RetVal(0x8000_07D5)),
+    e("PdhGetFormattedCounterArrayW", RetVal(0x8000_07D5)),
+    e("PdhGetFormattedCounterValue", RetVal(0x8000_07D5)),
+    e("PdhOpenQueryW", RetVal(0x8000_07D5)),
     ]
 }
 
@@ -676,9 +811,9 @@ pub const RSTRTMGR_BASE: u64 = 0x7FF770000000;
 pub fn rstrtmgr_exports() -> Vec<ExportSpec> {
     vec![
     e("RmEndSession", Null),
-    e("RmGetList", Null),
-    e("RmRegisterResources", Null),
-    e("RmStartSession", Null),
+    e("RmGetList", RetVal(5)),
+    e("RmRegisterResources", RetVal(5)),
+    e("RmStartSession", RetVal(5)),
     ]
 }
 
@@ -697,7 +832,7 @@ pub fn shell32_exports() -> Vec<ExportSpec> {
     vec![
     e("SHChangeNotify", Null),
     e("SHGetFileInfoW", Null),
-    e("SHGetKnownFolderPath", Null),
+    e("SHGetKnownFolderPath", RetVal(0x8000_4001)),
     e("SHObjectProperties", Null),
     e("ShellExecuteExW", Null),
     e("ShellExecuteW", Null),
@@ -778,16 +913,37 @@ pub fn version_exports() -> Vec<ExportSpec> {
 /// Extra kernel32 exports required by the upstream hypertask IAT.
 pub fn kernel32_extra_exports() -> Vec<ExportSpec> {
     vec![
+    e("ConnectNamedPipe", Null),
+    e("CreateFileMappingW", Null),
+    e("CreateNamedPipeW", Null),
+    e("DebugActiveProcessStop", Null),
+    e("DisconnectNamedPipe", Null),
+    e("ExpandEnvironmentStringsW", Null),
     e("GetActiveProcessorCount", Null),
     e("GetConsoleMode", Null),
     e("GetConsoleScreenBufferInfo", Null),
     e("GetDriveTypeW", Null),
+    e("GetDynamicTimeZoneInformation", Null),
+    e("GetLogicalProcessorInformationEx", Null),
     e("GetLongPathNameW", Null),
+    e("GetNamedPipeServerProcessId", Null),
+    e("GetPhysicallyInstalledSystemMemory", Null),
     e("GetProcessInformation", Null),
+    e("GetSystemCpuSetInformation", Null),
+    e("GetSystemFirmwareTable", Null),
+    e("GetSystemPowerStatus", Null),
+    e("GetSystemTimeAsFileTime", Body(bodies::get_system_time_precise_as_file_time)),
     e("GetSystemTimes", Null),
+    e("GetUserDefaultUILanguage", Null),
+    e("GetUserPreferredUILanguages", Null),
+    e("GlobalAlloc", Null),
     e("GlobalFree", Null),
+    e("GlobalLock", Null),
+    e("GlobalMemoryStatusEx", Null),
+    e("GlobalUnlock", Null),
     e("IsProcessCritical", Null),
     e("IsProcessorFeaturePresent", Null),
+    e("LCIDToLocaleName", Null),
     e("LocalFree", Null),
     e("QueryThreadCycleTime", Null),
     e("ResetEvent", Null),
@@ -836,6 +992,21 @@ pub fn taskmon_extra_shims() -> Vec<(&'static str, u64, fn() -> Vec<ExportSpec>)
         ("user32.dll", USER32_BASE, user32_exports),
         ("version.dll", VERSION_BASE, version_exports),
     ]
+}
+
+/// All 28 synthetic PE32+ shim DLLs (M2 7 + taskmon 21).
+pub fn all_shim_specs() -> Vec<(&'static str, u64, fn() -> Vec<ExportSpec>)> {
+    let mut v = vec![
+        ("ntdll.dll", NTDLL_BASE, ntdll_exports as fn() -> Vec<ExportSpec>),
+        ("kernel32.dll", KERNEL32_BASE, kernel32_exports),
+        ("ucrtbase.dll", UCRT_BASE, ucrtbase_exports),
+        ("bcryptprimitives.dll", BCRYPT_BASE, bcryptprimitives_exports),
+        ("userenv.dll", USERENV_BASE, userenv_exports),
+        ("ws2_32.dll", WS2_BASE, ws2_32_exports),
+        ("api-ms-win-core-synch-l1-2-0.dll", SYNCH_BASE, synch_exports),
+    ];
+    v.extend(taskmon_extra_shims());
+    v
 }
 
 #[cfg(test)]

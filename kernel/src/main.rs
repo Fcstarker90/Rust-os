@@ -92,8 +92,8 @@ static mut PDPT_HIGHER: PageTable = PageTable([0; 512]);
 static mut PDPT_DIRECT: PageTable = PageTable([0; 512]);
 static mut PD_DIRECT_ALL: [PageTable; 4] = [PageTable([0; 512]); 4];
 static mut PD_HIGHER: PageTable = PageTable([0; 512]);
-/// 32 PD slots × 512 × 4 KiB = 64 MiB early higher-half mapping capacity.
-static mut PT_HIGHER: [PageTable; 32] = [PageTable([0; 512]); 32];
+/// 48 PD slots × 512 × 4 KiB = 96 MiB early higher-half mapping capacity.
+static mut PT_HIGHER: [PageTable; 48] = [PageTable([0; 512]); 48];
 
 /// Write one byte to the QEMU/Bochs debug console (I/O port 0xE9).
 ///
@@ -219,8 +219,8 @@ pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> ! {
         halt_early(b'3'); // '3' = kernel not loaded by delta plan
     }
     let needed_pages = (image_size + 4095) / 4096;
-    if needed_pages > 32 * 512 {
-        halt_early(b'4'); // '4' = image exceeds early-table capacity (64 MiB)
+    if needed_pages > 48 * 512 {
+        halt_early(b'4'); // '4' = image exceeds early-table capacity (96 MiB)
     }
 
     // Static table addresses as integers (no dereference of VA).
@@ -475,6 +475,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m3_gpui_smoke();
+                init_m5_taskmon();
                 init_m4_apps();
                 init_m12(info.kernel_load_base);
                 run_gta3_compat(false);
@@ -1081,7 +1082,7 @@ unsafe fn scheduler_ctx(id: ke::ThreadId) -> *mut ke::context::KernelContext {
                 Some(t) => &mut t.context as *mut _,
                 None => core::ptr::null_mut(),
             },
-            512..=519 => {
+            512..=535 => {
                 let idx = (id.to_u32() - 512) as usize;
                 match &mut (*core::ptr::addr_of_mut!(M2_THREADS))[idx] {
                     Some(t) => &mut t.context as *mut _,
@@ -1105,7 +1106,7 @@ fn user_kernel_stack_top(id: u32) -> u64 {
                 + core::mem::size_of::<UserThreadStack>() as u64)
                 & !0xF
         }
-        512..=519 => {
+        512..=535 => {
             let idx = (id - 512) as usize;
             (core::ptr::addr_of!(M2_THREAD_STACKS) as u64
                 + idx as u64 * 16 * 1024
@@ -1149,7 +1150,10 @@ fn arm_user_resume(id: u32) {
     let target = {
         // SAFETY: scheduler static, single-CPU contexts.
         let sched = unsafe { &*core::ptr::addr_of!(SCHEDULER) };
-        [101u32, 102, 201, 202, 512, 513, 514, 515, 516, 517, 518, 519]
+        [
+            101u32, 102, 201, 202, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523,
+            524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535,
+        ]
             .iter()
             .find(|&&c| {
                 c != id
@@ -1216,7 +1220,7 @@ extern "C" fn kernel_tick_hook() {
     // IF=0 on the interrupt gate.
     unsafe {
         let scheduler = &mut *core::ptr::addr_of_mut!(SCHEDULER);
-        for slot in 0..32usize {
+        for slot in 0..64usize {
             if (*core::ptr::addr_of!(M3_SLEEP_PARKED))[slot]
                 && (*core::ptr::addr_of!(M3_SLEEP_UNTIL))[slot] <= now
             {
@@ -1270,7 +1274,7 @@ extern "C" fn kernel_tick_hook() {
                 hal::cpu::send_eoi();
                 // M14: ring-3 target needs its RSP0 + terminate-resume
                 // armed before the switch (delivery stack + peer exit).
-                if matches!(to.to_u32(), 101 | 102 | 201 | 202 | 512..=519) {
+                if matches!(to.to_u32(), 101 | 102 | 201 | 202 | 512..=535) {
                     arm_user_resume(to.to_u32());
                 }
                 ke::context::context_switch_from_irq(old, new);
@@ -1573,9 +1577,9 @@ fn init_ob_se() {
 
 /// 16-byte-aligned dedicated syscall kernel stack (M6 entry stub).
 #[repr(C, align(16))]
-struct SyscallStack([u8; 16 * 1024]);
+struct SyscallStack([u8; 64 * 1024]);
 
-static mut SYSCALL_STACK: SyscallStack = SyscallStack([0; 16 * 1024]);
+static mut SYSCALL_STACK: SyscallStack = SyscallStack([0; 64 * 1024]);
 static mut VM_REGIONS: nt::VmRegionTable = nt::VmRegionTable::production();
 static PROCESS_TERMINATED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -2393,7 +2397,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 if target_tid != 0 {
                     let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
                     let _ = sched.terminate(ke::ThreadId(target_tid));
-                    if (512..=519).contains(&target_tid) {
+                    if (512..=535).contains(&target_tid) {
                         let tidx = (target_tid - 512) as usize;
                         (*core::ptr::addr_of_mut!(M2_THREADS))[tidx] = None;
                         (*core::ptr::addr_of_mut!(M2_EXITED))[tidx] = true;
@@ -2448,12 +2452,15 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // terminate-resume target to the next runnable peer or main
         // — a stale resume pointer to a dead peer wedges at RIP=0.
         let cur = CURRENT_USER_ID.load(core::sync::atomic::Ordering::Relaxed);
-        if cur == 101 || cur == 102 || (512..=519).contains(&cur) {
+        if cur == 101 || cur == 102 || (512..=535).contains(&cur) {
             // SAFETY: scheduler static; single-CPU syscall context.
             unsafe {
                 let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
                 let _ = sched.terminate(ke::ThreadId(cur));
-                let next_id = [101u32, 102, 512, 513, 514, 515, 516, 517, 518, 519]
+                let next_id = [
+                    101u32, 102, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524,
+                    525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535,
+                ]
                     .iter()
                     .copied()
                     .find(|&c| {
@@ -3360,7 +3367,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // SAFETY: statics; syscall context (interrupts masked by FMASK).
         unsafe {
             let mut slot = None;
-            for i in 0..8usize {
+            for i in 0..M2_MAX_THREADS {
                 if M2_THREADS[i].is_none() {
                     slot = Some(i);
                     break;
@@ -3436,7 +3443,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             tref.context.kernel_gs_base = nt::entry::cpu_area_va();
             tref.context.syscall_stack_top =
                 core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(M2_SYSCALL_STACKS))[idx]) as u64
-                    + 16 * 1024;
+                    + 64 * 1024;
             (*core::ptr::addr_of_mut!(M2_SUSPEND_COUNT))[idx] = if suspended { 1 } else { 0 };
             (*core::ptr::addr_of_mut!(M2_EXITED))[idx] = false;
             (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
@@ -3468,11 +3475,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
         unsafe {
             let idx = if handle == 0 || handle == u64::MAX - 1 || handle == 0xFFFF_FFFE {
                 let cur = current_sched_id();
-                if !(512..=519).contains(&cur) {
+                if !(512..=535).contains(&cur) {
                     return ntabi::NtStatus::INVALID_HANDLE;
                 }
                 (cur - 512) as usize
-            } else if (0x6000..0x6080).contains(&handle) && handle % 16 == 0 {
+            } else if (0x6000..0x6180).contains(&handle) && handle % 16 == 0 {
                 ((handle - 0x6000) / 16) as usize
             } else {
                 return ntabi::NtStatus::INVALID_HANDLE;
@@ -3487,7 +3494,10 @@ impl nt::ssdt::SysServices for KernelSysServices {
             (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
             let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
             let _ = sched.terminate(ke::ThreadId(tid));
-            let next = [101u32, 512, 513, 514, 515, 516, 517, 518, 519]
+            let next = [
+                101u32, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525,
+                526, 527, 528, 529, 530, 531, 532, 533, 534, 535,
+            ]
                 .iter()
                 .copied()
                 .find(|&c| {
@@ -3520,7 +3530,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
 
     fn wait_for_single_object(&mut self, handle: u64, timeout_ms: u32) -> u32 {
         // Thread handles: park until the thread exits (join).
-        if (0x6000..0x6080).contains(&handle) && handle % 16 == 0 {
+        if (0x6000..0x6180).contains(&handle) && handle % 16 == 0 {
             let idx = ((handle - 0x6000) / 16) as usize;
             let deadline = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed)
                 + (timeout_ms as u64 / 10).max(1);
@@ -3623,7 +3633,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // SAFETY: statics; syscall context.
         unsafe {
             let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
-            for slot in 0..16usize {
+            for slot in 0..32usize {
                 let id = futex_id(slot);
                 if (*core::ptr::addr_of!(M2_FUTEX_PARKED))[slot]
                     && (*core::ptr::addr_of!(M2_FUTEX_ADDR))[slot] == address
@@ -3655,7 +3665,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn resume_thread(&mut self, handle: u64) -> u32 {
-        if !(0x6000..0x6080).contains(&handle) || handle % 16 != 0 {
+        if !(0x6000..0x6180).contains(&handle) || handle % 16 != 0 {
             return u32::MAX;
         }
         let idx = ((handle - 0x6000) / 16) as usize;
@@ -3677,7 +3687,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn suspend_thread(&mut self, handle: u64) -> u32 {
-        if !(0x6000..0x6080).contains(&handle) || handle % 16 != 0 {
+        if !(0x6000..0x6180).contains(&handle) || handle % 16 != 0 {
             return u32::MAX;
         }
         let idx = ((handle - 0x6000) / 16) as usize;
@@ -3940,7 +3950,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             loop {
                 let mut signaled_count = 0usize;
                 for (idx, &h) in handles.iter().enumerate() {
-                    let is_sig = if (0x6000..0x6080).contains(&h) && h % 16 == 0 {
+                    let is_sig = if (0x6000..0x6180).contains(&h) && h % 16 == 0 {
                         let slot = ((h - 0x6000) / 16) as usize;
                         (*core::ptr::addr_of!(M2_THREADS))[slot].is_none()
                             || (*core::ptr::addr_of!(M2_EXITED))[slot]
@@ -4009,7 +4019,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // per-process VmRegionTable + FrameLog, and M2_THREADS slot.
         unsafe {
             let mut tidx_opt = None;
-            for i in 0..8usize {
+            for i in 0..M2_MAX_THREADS {
                 if (*core::ptr::addr_of!(M2_THREADS))[i].is_none() {
                     tidx_opt = Some(i);
                     break;
@@ -4036,18 +4046,10 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
                 Err(ntabi::NtStatus::NOT_IMPLEMENTED)
             };
-            let mut images: [(u64, ldr::PeInfo); 7] = [(0, core::mem::zeroed()); 7];
-            let specs: [(&str, u64, fn() -> Vec<ldr::shim::ExportSpec>); 7] = [
-                ("ntdll", ldr::shim::NTDLL_BASE, ldr::shim::ntdll_exports),
-                ("kernel32", ldr::shim::KERNEL32_BASE, ldr::shim::kernel32_exports),
-                ("ucrtbase", ldr::shim::UCRT_BASE, ldr::shim::ucrtbase_exports),
-                ("bcryptprimitives", ldr::shim::BCRYPT_BASE, ldr::shim::bcryptprimitives_exports),
-                ("userenv", ldr::shim::USERENV_BASE, ldr::shim::userenv_exports),
-                ("ws2_32", ldr::shim::WS2_BASE, ldr::shim::ws2_32_exports),
-                ("synch", ldr::shim::SYNCH_BASE, ldr::shim::synch_exports),
-            ];
-            for (slot_i, (_name, base, build)) in specs.iter().enumerate() {
-                let n = ldr::shim::build_shim_dll(shim_mem, *base, &build())?;
+            let specs = ldr::shim::all_shim_specs();
+            let mut images: Vec<(&'static str, u64, ldr::PeInfo)> = Vec::with_capacity(specs.len());
+            for (dll_name, base, build) in specs.iter() {
+                let n = ldr::shim::build_shim_dll_traced(shim_mem, *base, dll_name, &build())?;
                 let img = load_image_into_with_regions(
                     root,
                     &shim_mem[..n],
@@ -4056,7 +4058,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     &mut regions,
                     false,
                 )?;
-                images[slot_i] = (img.base, img.info);
+                images.push((*dll_name, img.base, img.info));
             }
             let mut resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
                 let name = match imp {
@@ -4065,34 +4067,40 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     ldr::ImportRef::Ordinal(_) => return Err(ntabi::NtStatus::NOT_IMPLEMENTED),
                 };
                 let lower = dll.to_ascii_lowercase();
-                let slot = if lower == "ntdll.dll" {
-                    0
-                } else if lower == "kernel32.dll" {
-                    1
-                } else if lower == "ucrtbase.dll" || lower.starts_with("api-ms-win-crt-") {
-                    2
-                } else if lower == "bcryptprimitives.dll" {
-                    3
-                } else if lower == "userenv.dll" {
-                    4
-                } else if lower == "ws2_32.dll" {
-                    5
+                let target_dll = if lower.starts_with("api-ms-win-crt-") {
+                    "ucrtbase.dll"
                 } else if lower.starts_with("api-ms-win-core-synch") {
-                    6
+                    "api-ms-win-core-synch-l1-2-0.dll"
                 } else {
+                    lower.as_str()
+                };
+                let Some((_, base, info)) = images.iter().find(|(d, _, _)| *d == target_dll) else {
+                    serial::write_str("M5: unresolved dll ");
+                    serial::write_str(dll);
+                    serial::write_str("!");
+                    serial::write_str(name);
+                    serial::write_str("\n");
                     return Err(ntabi::NtStatus::NOT_IMPLEMENTED);
                 };
-                let (base, info) = images[slot];
                 let mut mem = KernelVaMem {
                     mapper: mm::Mapper::new(root),
                 };
-                ldr::find_export(
+                match ldr::find_export(
                     &mut mem,
-                    base,
+                    *base,
                     info.directories[ldr::pe::img::DIRECTORY_EXPORT],
                     name,
-                )?
-                .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+                )? {
+                    Some(addr) => Ok(addr),
+                    None => {
+                        serial::write_str("M5: unresolved sym ");
+                        serial::write_str(dll);
+                        serial::write_str("!");
+                        serial::write_str(name);
+                        serial::write_str("\n");
+                        Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+                    }
+                }
             };
             let exe_img = load_image_into_with_regions(
                 root,
@@ -4103,15 +4111,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 false,
             )?;
 
-            // Stack + PEB + TEB + params + strings + argv
+            // 2 MiB reserved user stack (top 64 KiB pre-mapped, rest demand-paged via S6).
+            const CHILD_STACK_SZ: u64 = 0x20_0000;
             let (stack_base, _) = regions.alloc(
                 None,
-                0x10000,
+                CHILD_STACK_SZ,
                 nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT,
                 nt::vm::protect::PAGE_READWRITE,
             )?;
+            let stack_top = stack_base + CHILD_STACK_SZ;
             for p in 0..16u64 {
-                map_new_rw_page(root, stack_base + p * 4096, &mut flog);
+                map_new_rw_page(root, stack_top - 0x10000 + p * 4096, &mut flog);
             }
             let (peb_va, _) = regions.alloc(
                 None,
@@ -4204,7 +4214,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 }
             }
             // TEB (real Windows x64 offsets)
-            let _ = va_mem.write(teb_va + 0x08, &(stack_base + 0x10000).to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x08, &(stack_base + 0x20_0000).to_le_bytes());
             let _ = va_mem.write(teb_va + 0x10, &stack_base.to_le_bytes());
             let _ = va_mem.write(teb_va + 0x30, &teb_va.to_le_bytes());
             let _ = va_mem.write(teb_va + 0x40, &(pid as u64).to_le_bytes());
@@ -4215,7 +4225,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let start_slot = &mut (*core::ptr::addr_of_mut!(M2_THREAD_STARTS))[tidx];
             *start_slot = UserStartInfo {
                 entry_va: exe_img.entry_va,
-                stack_top_va: (stack_base + 0x10000 - 0x40) & !0xF,
+                stack_top_va: (stack_base + 0x20_0000 - 0x40) & !0xF,
                 cr3: root,
                 teb_va,
                 arg: 0,
@@ -4245,7 +4255,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             tref.context.kernel_gs_base = nt::entry::cpu_area_va();
             tref.context.syscall_stack_top =
                 core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(M2_SYSCALL_STACKS))[tidx]) as u64
-                    + 16 * 1024;
+                    + 64 * 1024;
             (*core::ptr::addr_of_mut!(M2_SUSPEND_COUNT))[tidx] = 0;
             (*core::ptr::addr_of_mut!(M2_EXITED))[tidx] = false;
             (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
@@ -4612,6 +4622,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 flags,
             };
             let bytes_out: [u8; 32] = core::mem::transmute(info);
+            serial::write_str("GDI: create_surface h=0x");
+            serial::write_u64_hex(info.handle);
+            serial::write_str(" ");
+            serial::write_u64_dec(width as u64);
+            serial::write_str("x");
+            serial::write_u64_dec(height as u64);
+            serial::write_str(" at (");
+            serial::write_u64_dec(x as u64);
+            serial::write_str(",");
+            serial::write_u64_dec(y as u64);
+            serial::write_str(")\n");
             match nt::probe::copy_to_user(self.user_mem(), out_info_ptr, &bytes_out) {
                 Ok(()) => ntabi::NtStatus::SUCCESS,
                 Err(st) => st,
@@ -4672,6 +4693,16 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
             let rw = if dw == 0 { s.width } else { dw.min(s.width) };
             let rh = if dh == 0 { s.height } else { dh.min(s.height) };
+            static PRESENT_LOG_COUNT: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let pn = PRESENT_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if pn < 3 || pn % 60 == 0 {
+                serial::write_str("GDI: present_surface h=0x");
+                serial::write_u64_hex(handle);
+                serial::write_str(" n=");
+                serial::write_u64_dec(pn);
+                serial::write_str("\n");
+            }
             m3::composite_and_present_dirty(phys_to_va, s.x + dx, s.y + dy, rw, rh);
             ntabi::NtStatus::SUCCESS
         }
@@ -4774,6 +4805,9 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // SAFETY: statics; single-CPU syscall context.
         unsafe {
             loop {
+                if DESKTOP_SURFACE_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+                    ps2_drain_to_surfaces();
+                }
                 let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
                 if !comp.slots[slot].active {
                     return ntabi::NtStatus::INVALID_HANDLE;
@@ -4842,6 +4876,38 @@ impl nt::ssdt::SysServices for KernelSysServices {
             comp.slots[slot].queue.push(ev);
             ntabi::NtStatus::SUCCESS
         }
+    }
+
+    fn debug_trace_stub(&mut self, msg: &[u8]) -> ntabi::NtStatus {
+        // Once-per-symbol FNV-1a dedup so unimplemented stubs log
+        // cleanly without flooding serial.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in msg {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        // SAFETY: single-CPU syscall context; static dedup table.
+        unsafe {
+            static mut SEEN: [u64; 128] = [0; 128];
+            static mut SEEN_N: usize = 0;
+            let seen = &mut *core::ptr::addr_of_mut!(SEEN);
+            let n = &mut *core::ptr::addr_of_mut!(SEEN_N);
+            for i in 0..*n {
+                if seen[i] == h {
+                    return ntabi::NtStatus::SUCCESS;
+                }
+            }
+            if *n < seen.len() {
+                seen[*n] = h;
+                *n += 1;
+            }
+        }
+        if let Ok(s) = core::str::from_utf8(msg) {
+            serial::write_str("STUB-HIT: ");
+            serial::write_str(s);
+            serial::write_str("\n");
+        }
+        ntabi::NtStatus::SUCCESS
     }
 
     fn local_time_parts(&mut self) -> (u16, u16, u16, u16, u16, u16) {
@@ -5463,7 +5529,7 @@ fn init_syscalls(kernel_load_base: u64, kernel_image_size: u64) {
         // Install the hardware entry last (STAR/LSTAR/FMASK/GS).
         let services_static: &'static mut dyn nt::ssdt::SysServices =
             &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES);
-        let stack_top = core::ptr::addr_of_mut!(SYSCALL_STACK) as u64 + 16 * 1024;
+        let stack_top = core::ptr::addr_of_mut!(SYSCALL_STACK) as u64 + 64 * 1024;
         (*core::ptr::addr_of_mut!(MAIN_CONTEXT)).syscall_stack_top = stack_top;
         nt::entry::init_syscall_entry(stack_top, services_static);
         serial::write_str(
@@ -5584,12 +5650,15 @@ static M1_EXIT_B: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// M1 threads; m1_done switches back here when both are done.
 static mut M1_HARNESS_CONTEXT: ke::context::KernelContext = ke::context::KernelContext::empty();
 /// M2 user-space threads (handles 0x6000 + idx*16, ids 512+idx).
-static mut M2_THREADS: [Option<ps::Thread>; 8] = [const { None }; 8];
-static mut M2_THREAD_STACKS: [UserThreadStack; 8] = [const { UserThreadStack([0; 16 * 1024]) }; 8];
+const M2_MAX_THREADS: usize = 24;
+static mut M2_THREADS: [Option<ps::Thread>; M2_MAX_THREADS] = [const { None }; M2_MAX_THREADS];
+static mut M2_THREAD_STACKS: [UserThreadStack; M2_MAX_THREADS] =
+    [const { UserThreadStack([0; 16 * 1024]) }; M2_MAX_THREADS];
 /// Per-M2-thread dedicated syscall stacks (gs:[0] per thread).
-static mut M2_SYSCALL_STACKS: [SyscallStack; 8] = [const { SyscallStack([0; 16 * 1024]) }; 8];
+static mut M2_SYSCALL_STACKS: [SyscallStack; M2_MAX_THREADS] =
+    [const { SyscallStack([0; 64 * 1024]) }; M2_MAX_THREADS];
 /// Main-thread (101) dedicated syscall stack for M2 launches.
-static mut M2_MAIN_SYSCALL_STACK: SyscallStack = SyscallStack([0; 16 * 1024]);
+static mut M2_MAIN_SYSCALL_STACK: SyscallStack = SyscallStack([0; 64 * 1024]);
 /// PEB VA of the M2 process (0 when no M2 process is live).
 static M2_PEB_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static M2_STD_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(4);
@@ -5597,7 +5666,7 @@ static M2_STD_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 /// address for CreateThread workers so returning from start(param)
 /// terminates the thread cleanly).
 static M2_EXIT_THREAD_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static mut M2_THREAD_STARTS: [UserStartInfo; 8] = [const {
+static mut M2_THREAD_STARTS: [UserStartInfo; M2_MAX_THREADS] = [const {
     UserStartInfo {
         entry_va: 0,
         stack_top_va: 0,
@@ -5605,38 +5674,38 @@ static mut M2_THREAD_STARTS: [UserStartInfo; 8] = [const {
         teb_va: 0,
         arg: 0,
     }
-}; 8];
-static mut M2_SUSPEND_COUNT: [u32; 8] = [0; 8];
-static mut M2_EXITED: [bool; 8] = [false; 8];
-/// Futex parking state: slot 0 = main (101), slots 1..=8 = M2
-/// threads 512..519 (indexed by futex_slot/futex_id).
-static mut M2_FUTEX_PARKED: [bool; 16] = [false; 16];
-static mut M2_FUTEX_ADDR: [u64; 16] = [0; 16];
+}; M2_MAX_THREADS];
+static mut M2_SUSPEND_COUNT: [u32; M2_MAX_THREADS] = [0; M2_MAX_THREADS];
+static mut M2_EXITED: [bool; M2_MAX_THREADS] = [false; M2_MAX_THREADS];
+/// Futex parking state: slot 0 = main (101), slots 1..=24 = M2
+/// threads 512..535 (indexed by futex_slot/futex_id).
+static mut M2_FUTEX_PARKED: [bool; 32] = [false; 32];
+static mut M2_FUTEX_ADDR: [u64; 32] = [0; 32];
 /// `NtDelayExecution` parking state (slot map below; the tick hook
 /// wakes expired sleepers). Parking instead of spinning keeps a
 /// sleeping thread's tick accounting at zero — the old RDTSC spin
 /// loop charged every sleep tick to the sleeper (~49% phantom CPU).
-static mut M3_SLEEP_PARKED: [bool; 32] = [false; 32];
-static mut M3_SLEEP_UNTIL: [u64; 32] = [0; 32];
+static mut M3_SLEEP_PARKED: [bool; 64] = [false; 64];
+static mut M3_SLEEP_UNTIL: [u64; 64] = [0; 64];
 
 fn sleep_slot(tid: u32) -> usize {
     if tid == 101 {
         0
-    } else if (512..=519).contains(&tid) {
+    } else if (512..=535).contains(&tid) {
         (tid - 511) as usize
     } else if (1000..=1015).contains(&tid) {
-        (tid - 991) as usize
+        (tid - 975) as usize
     } else {
-        31
+        63
     }
 }
 fn sleep_id(slot: usize) -> u32 {
     if slot == 0 {
         101
-    } else if (1..=8).contains(&slot) {
+    } else if (1..=24).contains(&slot) {
         511 + slot as u32
-    } else if (9..=24).contains(&slot) {
-        991 + slot as u32
+    } else if (25..=40).contains(&slot) {
+        975 + slot as u32
     } else {
         0
     }
@@ -5645,16 +5714,16 @@ fn sleep_id(slot: usize) -> u32 {
 fn futex_slot(tid: u32) -> usize {
     if tid == 101 {
         0
-    } else if (512..=519).contains(&tid) {
+    } else if (512..=535).contains(&tid) {
         (tid - 511) as usize
     } else {
-        15
+        31
     }
 }
 fn futex_id(slot: usize) -> u32 {
     if slot == 0 {
         101
-    } else if (1..=8).contains(&slot) {
+    } else if (1..=24).contains(&slot) {
         511 + slot as u32
     } else {
         0
@@ -5689,14 +5758,15 @@ fn read_user_word(va: u64, width: u64) -> Option<u64> {
     }
 }
 /// Cooperatively switch from the current thread to any Ready peer
-/// (101 or 512..519). Returns false when no peer is Ready.
+/// (101 or 512..535 or 1000..1007). Returns false when no peer is Ready.
 fn switch_to_ready_peer() -> bool {
     // SAFETY: statics; caller is in syscall context.
     unsafe {
         let cur = current_sched_id();
         let peer = [
-            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 1000, 1001, 1002, 1003, 1004, 1005,
-            1006, 1007,
+            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
+            527, 528, 529, 530, 531, 532, 533, 534, 535, 1000, 1001, 1002, 1003, 1004, 1005, 1006,
+            1007,
         ]
             .iter()
             .copied()
@@ -5730,8 +5800,9 @@ fn switch_to_ready_peer_locked(cur: u32) -> bool {
     // SAFETY: statics; caller holds cli (wait_on_address).
     unsafe {
         let peer = [
-            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 1000, 1001, 1002, 1003, 1004, 1005,
-            1006, 1007,
+            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
+            527, 528, 529, 530, 531, 532, 533, 534, 535, 1000, 1001, 1002, 1003, 1004, 1005, 1006,
+            1007,
         ]
             .iter()
             .copied()
@@ -6101,10 +6172,10 @@ struct DllBuffer([u8; 8192]);
 
 static mut NTDLL_BUF: DllBuffer = DllBuffer([0; 8192]);
 static mut K32_BUF: DllBuffer = DllBuffer([0; 8192]);
-/// M2 shim-DLL staging buffer (32 KiB: kernel32 shim ≈ 0x2200).
+/// M2/M5 shim-DLL staging buffer (64 KiB: fits traced exports for large DLLs).
 #[repr(C, align(16))]
-struct ShimBuffer([u8; 0x8000]);
-static mut SHIM_BUF: ShimBuffer = ShimBuffer([0; 0x8000]);
+struct ShimBuffer([u8; 0x10000]);
+static mut SHIM_BUF: ShimBuffer = ShimBuffer([0; 0x10000]);
 
 struct LoadedImage {
     base: u64,
@@ -8334,7 +8405,36 @@ fn init_m3_gpui_smoke() {
     run_std_pe32plus_image("M3", "user_gpui_smoke.exe", EXE);
 }
 
+static DESKTOP_SURFACE_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static SURF_PREV_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+static SURF_PREV_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+static SURF_PREV_BTNS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn ps2_drain_to_surfaces() {
+    ps2_poll_drain_cli();
+    while let Some(edge) = BUTTON_EDGES.pop() {
+        let prev = SURF_PREV_BTNS.swap(edge.buttons, core::sync::atomic::Ordering::Relaxed);
+        let _ = m3::route_ps2_mouse(edge.x, edge.y, edge.buttons, prev);
+        SURF_PREV_X.store(edge.x, core::sync::atomic::Ordering::Relaxed);
+        SURF_PREV_Y.store(edge.y, core::sync::atomic::Ordering::Relaxed);
+    }
+    let cx = MOUSE_X.load(core::sync::atomic::Ordering::Relaxed);
+    let cy = MOUSE_Y.load(core::sync::atomic::Ordering::Relaxed);
+    let px = SURF_PREV_X.swap(cx, core::sync::atomic::Ordering::Relaxed);
+    let py = SURF_PREV_Y.swap(cy, core::sync::atomic::Ordering::Relaxed);
+    if cx != px || cy != py {
+        let btns = SURF_PREV_BTNS.load(core::sync::atomic::Ordering::Relaxed);
+        let _ = m3::route_ps2_mouse(cx, cy, btns, btns);
+    }
+}
+
 fn init_m4_apps() {
+    let go = with_file_volume(&mut |vol, dev| Ok(vol.stat(dev, "M4GO.TXT").is_ok()));
+    if !matches!(go, Ok(true)) {
+        serial::write_str("M4: skipping auto-run (no C:\\M4GO.TXT)\n");
+        return;
+    }
     let exe_bytes = with_file_volume(&mut |vol, dev| {
         let st = vol.stat(dev, "HYPRTASK.EXE")?;
         let mut buf = alloc::vec![0u8; st.size as usize];
@@ -8350,6 +8450,33 @@ fn init_m4_apps() {
             serial::write_str("M4: HYPRTASK.EXE not staged on C:; skipping M4 apps\n");
         }
     }
+}
+
+fn launch_taskmon_exe() {
+    let exe_bytes = with_file_volume(&mut |vol, dev| {
+        let st = vol.stat(dev, "SYSTEM/TASKMON.EXE")?;
+        let mut buf = alloc::vec![0u8; st.size as usize];
+        let n = vol.read_file(dev, "SYSTEM/TASKMON.EXE", &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    });
+    match exe_bytes {
+        Ok(bytes) if bytes.len() >= 0x100 && &bytes[..2] == b"MZ" => {
+            run_std_pe32plus_image("M5-TASKMON", "TASKMON.EXE", &bytes);
+        }
+        _ => {
+            serial::write_str("M5-TASKMON: SYSTEM/TASKMON.EXE not staged on C:; skipping\n");
+        }
+    }
+}
+
+fn init_m5_taskmon() {
+    let go = with_file_volume(&mut |vol, dev| Ok(vol.stat(dev, "TASKMONG.TXT").is_ok()));
+    if !matches!(go, Ok(true)) {
+        serial::write_str("M5-TASKMON: skipping auto-run (click Monitor on desktop to launch)\n");
+        return;
+    }
+    launch_taskmon_exe();
 }
 
 fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
@@ -8384,7 +8511,7 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         }
         ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
 
-        // One 32 KiB staging buffer reused sequentially (load_image_into
+        // One 64 KiB staging buffer reused sequentially (load_image_into
         // copies bytes into frames before returning).
         let shim_mem = core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(SHIM_BUF) as *mut u8,
@@ -8393,51 +8520,51 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             Err(ntabi::NtStatus::NOT_IMPLEMENTED)
         };
-        let mut images: [(u64, ldr::PeInfo); 7] = [(0, unsafe { core::mem::zeroed() }); 7];
+        let specs = ldr::shim::all_shim_specs();
+        let mut images: Vec<(&'static str, u64, ldr::PeInfo)> = Vec::with_capacity(specs.len());
+        let mut images_raw: Vec<(u64, ldr::PeInfo)> = Vec::with_capacity(specs.len());
         let mut n_loaded = 0usize;
-        let specs: [(&str, u64, fn() -> Vec<ldr::shim::ExportSpec>); 7] = [
-            ("ntdll", ldr::shim::NTDLL_BASE, ldr::shim::ntdll_exports),
-            ("kernel32", ldr::shim::KERNEL32_BASE, ldr::shim::kernel32_exports),
-            ("ucrtbase", ldr::shim::UCRT_BASE, ldr::shim::ucrtbase_exports),
-            ("bcryptprimitives", ldr::shim::BCRYPT_BASE, ldr::shim::bcryptprimitives_exports),
-            ("userenv", ldr::shim::USERENV_BASE, ldr::shim::userenv_exports),
-            ("ws2_32", ldr::shim::WS2_BASE, ldr::shim::ws2_32_exports),
-            ("synch", ldr::shim::SYNCH_BASE, ldr::shim::synch_exports),
-        ];
-        for (name, _base, build) in specs {
-            let n = match ldr::shim::build_shim_dll(shim_mem, _base, &build()) {
+        for (name, _base, build) in specs.iter() {
+            let n = if tag == "M5-TASKMON" {
+                ldr::shim::build_shim_dll_traced(shim_mem, *_base, name, &build())
+            } else {
+                ldr::shim::build_shim_dll(shim_mem, *_base, &build())
+            };
+            let n = match n {
                 Ok(n) => n,
                 Err(s) => {
-                    serial::write_str("M2: build shim ");
+                    serial::write_str(tag);
+                    serial::write_str(": build shim ");
                     serial::write_str(name);
                     serial::write_str(" failed status=");
                     serial::write_u64_hex(s.to_u32() as u64);
                     serial::write_str("\n");
-                    m2_cleanup_early(&mut flog, &images[..n_loaded], std_handle as u32);
+                    m2_cleanup_early(&mut flog, &images_raw[..n_loaded], std_handle as u32);
                     return;
                 }
             };
             match load_image_into(root, &shim_mem[..n], &mut no_imports, &mut flog, false) {
                 Ok(img) => {
-                    serial::write_str("M2: ");
-                    serial::write_str(name);
-                    serial::write_str(" mapped at ");
-                    serial::write_u64_hex(img.base);
-                    serial::write_str("\n");
-                    images[n_loaded] = (img.base, img.info);
+                    images.push((*name, img.base, img.info));
+                    images_raw.push((img.base, img.info));
                     n_loaded += 1;
                 }
                 Err(s) => {
-                    serial::write_str("M2: load shim ");
+                    serial::write_str(tag);
+                    serial::write_str(": load shim ");
                     serial::write_str(name);
                     serial::write_str(" failed status=");
                     serial::write_u64_hex(s.to_u32() as u64);
                     serial::write_str("\n");
-                    m2_cleanup_early(&mut flog, &images[..n_loaded], std_handle as u32);
+                    m2_cleanup_early(&mut flog, &images_raw[..n_loaded], std_handle as u32);
                     return;
                 }
             }
         }
+        serial::write_str(tag);
+        serial::write_str(": mapped ");
+        serial::write_u64_dec(n_loaded as u64);
+        serial::write_str(" traced shim DLLs\n");
         // Import resolver: route by DLL name into mapped shim images.
         let mut resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
             let name = match imp {
@@ -8446,7 +8573,8 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
                         .map_err(|_| ntabi::NtStatus::INVALID_IMAGE_FORMAT)?
                 }
                 ldr::ImportRef::Ordinal(o) => {
-                    serial::write_str("M2: unresolved ordinal import ");
+                    serial::write_str(tag);
+                    serial::write_str(": unresolved ordinal import ");
                     serial::write_str(dll);
                     serial::write_str("!#");
                     serial::write_u64_dec(o as u64);
@@ -8455,41 +8583,35 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
                 }
             };
             let lower = dll.to_ascii_lowercase();
-            let slot = if lower == "ntdll.dll" {
-                0
-            } else if lower == "kernel32.dll" {
-                1
-            } else if lower == "ucrtbase.dll" || lower.starts_with("api-ms-win-crt-") {
-                2
-            } else if lower == "bcryptprimitives.dll" {
-                3
-            } else if lower == "userenv.dll" {
-                4
-            } else if lower == "ws2_32.dll" {
-                5
+            let target_dll = if lower.starts_with("api-ms-win-crt-") {
+                "ucrtbase.dll"
             } else if lower.starts_with("api-ms-win-core-synch") {
-                6
+                "api-ms-win-core-synch-l1-2-0.dll"
             } else {
-                serial::write_str("M2: unresolved import ");
+                lower.as_str()
+            };
+            let Some((_, base, info)) = images.iter().find(|(d, _, _)| *d == target_dll) else {
+                serial::write_str(tag);
+                serial::write_str(": unresolved dll ");
                 serial::write_str(dll);
                 serial::write_str("!");
                 serial::write_str(name);
                 serial::write_str("\n");
                 return Err(ntabi::NtStatus::NOT_IMPLEMENTED);
             };
-            let (base, info) = images[slot];
             let mut mem = KernelVaMem {
                 mapper: mm::Mapper::new(root),
             };
             match ldr::find_export(
                 &mut mem,
-                base,
+                *base,
                 info.directories[ldr::pe::img::DIRECTORY_EXPORT],
                 name,
             ) {
                 Ok(Some(addr)) => Ok(addr),
                 Ok(None) => {
-                    serial::write_str("M2: unresolved import ");
+                    serial::write_str(tag);
+                    serial::write_str(": unresolved import ");
                     serial::write_str(dll);
                     serial::write_str("!");
                     serial::write_str(name);
@@ -8502,10 +8624,11 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         let exe_img = match load_image_into(root, exe_bytes, &mut resolver, &mut flog, false) {
             Ok(img) => img,
             Err(s) => {
-                serial::write_str("M2: load exe failed status=");
+                serial::write_str(tag);
+                serial::write_str(": load exe failed status=");
                 serial::write_u64_hex(s.to_u32() as u64);
                 serial::write_str("\n");
-                m2_cleanup_early(&mut flog, &images[..n_loaded], std_handle as u32);
+                m2_cleanup_early(&mut flog, &images_raw[..n_loaded], std_handle as u32);
                 return;
             }
         };
@@ -8534,9 +8657,9 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
             }
             Ok(base)
         };
-        let stack_base = own(regions, 0x10000).expect("M2 stack reservation");
+        let stack_base = own(regions, 0x20_0000).expect("M2 stack reservation");
         for page in 0..16u64 {
-            map_new_rw_page(root, stack_base + page * 4096, &mut flog);
+            map_new_rw_page(root, stack_base + 0x20_0000 - 0x10000 + page * 4096, &mut flog);
         }
         let peb_va = own(regions, 0x1000).expect("M2 PEB reservation");
         map_new_rw_page(root, peb_va, &mut flog);
@@ -8591,7 +8714,7 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         // Publish kernel32!ExitThread VA so worker threads returning
         // from LPTHREAD_START_ROUTINE exit cleanly via NtTerminateThread.
         {
-            let (k32_base, k32_info) = images[1];
+            let (k32_base, k32_info) = images_raw[1];
             let mut mem = KernelVaMem {
                 mapper: mm::Mapper::new(root),
             };
@@ -8637,12 +8760,12 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
         let teb_va = own(regions, 0x1000).expect("M2 TEB reservation");
         map_new_rw_page(root, teb_va, &mut flog);
-        init_m2_teb(root, teb_va, stack_base, 0x10000, 101);
+        init_m2_teb(root, teb_va, stack_base, 0x20_0000, 101);
 
         // --- Main user thread (101) + ring-3 entry ---
         let start = &mut *core::ptr::addr_of_mut!(USER_START);
         start.entry_va = exe_img.entry_va;
-        start.stack_top_va = (stack_base + 0x10000 - 0x40) & !0xF;
+        start.stack_top_va = (stack_base + 0x20_0000 - 0x40) & !0xF;
         start.cr3 = root;
         start.teb_va = teb_va;
         start.arg = 0;
@@ -8668,7 +8791,7 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         user_thread.context.gs_base = teb_va;
         user_thread.context.kernel_gs_base = nt::entry::cpu_area_va();
         user_thread.context.syscall_stack_top =
-            core::ptr::addr_of_mut!(M2_MAIN_SYSCALL_STACK) as u64 + 16 * 1024;
+            core::ptr::addr_of_mut!(M2_MAIN_SYSCALL_STACK) as u64 + 64 * 1024;
         let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         let _ = sched.add_thread(ke::ThreadId(101), 16, true);
         let _ = sched.switch_to(ke::ThreadId(101));
@@ -8712,7 +8835,7 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
             for base in owned_bases[..owned_n].iter().copied() {
                 let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
             }
-            for (base, _info) in images[..n_loaded].iter().copied() {
+            for (base, _info) in images_raw[..n_loaded].iter().copied() {
                 if base != 0 {
                     let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
                 }
@@ -8734,9 +8857,9 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
             M2_PEB_VA.store(0, core::sync::atomic::Ordering::Release);
             M2_EXIT_THREAD_VA.store(0, core::sync::atomic::Ordering::Release);
             ACTIVE_CR3.store(0, core::sync::atomic::Ordering::Release);
-            *core::ptr::addr_of_mut!(M2_THREADS) = [const { None }; 8];
-            *core::ptr::addr_of_mut!(M2_EXITED) = [false; 8];
-            *core::ptr::addr_of_mut!(M2_SUSPEND_COUNT) = [0; 8];
+            *core::ptr::addr_of_mut!(M2_THREADS) = [const { None }; M2_MAX_THREADS];
+            *core::ptr::addr_of_mut!(M2_EXITED) = [false; M2_MAX_THREADS];
+            *core::ptr::addr_of_mut!(M2_SUSPEND_COUNT) = [0; M2_MAX_THREADS];
             reset_tls_registry();
             serial::write_str("M2: teardown frames_freed=");
             serial::write_u64_dec(freed);
@@ -18631,17 +18754,16 @@ fn init_desktop_slint() -> ! {
                     }
                     shell.set_term_status("C:\\ · exit 0");
                 }
-                "monitor" => {
+                "monitor" | "taskmgr" | "network" => {
                     shell.set_active_win(3);
                     shell.set_monitor_open(true);
                     shell.set_monitor_min(false);
-                    shell.set_mon_tab(1);
-                }
-                "taskmgr" => {
-                    shell.set_active_win(3);
-                    shell.set_monitor_open(true);
-                    shell.set_monitor_min(false);
-                    shell.set_mon_tab(0);
+                    DESKTOP_SURFACE_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+                    launch_taskmon_exe();
+                    DESKTOP_SURFACE_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+                    shell.set_monitor_open(false);
+                    shell.set_active_win(0);
+                    shell.request_redraw();
                 }
                 "notepad" => {
                     shell.set_active_win(4);
@@ -18724,12 +18846,6 @@ fn init_desktop_slint() -> ! {
                     shell.set_active_win(5);
                     shell.set_about_open(true);
                     shell.set_about_min(false);
-                }
-                "network" => {
-                    shell.set_active_win(3);
-                    shell.set_monitor_open(true);
-                    shell.set_monitor_min(false);
-                    shell.set_mon_tab(1);
                 }
                 _ => {}
             }

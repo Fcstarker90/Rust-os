@@ -59,6 +59,7 @@ core::arch::global_asm!(
     "push r15",
     "mov rdi, rsp",
     "mov rsi, [rsp + 120]",
+    "cld",
     "call nt_exception_dispatch_rust",
     // Demand-paging (M1): a handled #PF returns 1 in rax; restore
     // the 15 GPRs, skip the vector qword (and the error-code qword
@@ -282,6 +283,7 @@ core::arch::global_asm!(
     "push r15",
     "mov rdi, rsp",
     "mov rsi, [rsp + 120]",
+    "cld",
     "call nt_irq_dispatch_rust",
     "pop r15",
     "pop r14",
@@ -703,10 +705,12 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
             serial::write_str("HAL user stack @");
             serial::write_u64_hex(usp);
             serial::write_str(":");
-            for i in 0..32u64 {
-                let v = unsafe { *((usp + i * 4) as *const u32) };
-                serial::write_str(" ");
-                serial::write_u64_hex(v as u64);
+            if usp >= 0x1000 && usp < 0x0000_8000_0000_0000 {
+                for i in 0..32u64 {
+                    let v = unsafe { *((usp + i * 4) as *const u32) };
+                    serial::write_str(" ");
+                    serial::write_u64_hex(v as u64);
+                }
             }
             serial::write_str("\n");
         }

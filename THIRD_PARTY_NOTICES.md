@@ -17,7 +17,7 @@ license-clean snippets with attribution recorded here.
 | Repository | License | Copyright | Use in Rust-os |
 |---|---|---|---|
 | `gelenmedya/rustyfiles` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: HyperGlass / Fluent tokens, dock/Start/Explorer geometry, Quick Look + dual-pane UX. |
-| `gelenmedya/hypertask` | MIT | Copyright (c) 2026 denfry | **Built (M4)**: `apps/hypertask` compiles the real upstream `src/format.rs` + `src/procs/heat.rs` directly and runs in ring-3 via `gpui_ntos` + `NtQuerySystemInformation`. Design reference: snapshot-collector telemetry, heat-tinted busy cells, status-bar pass-time indicator. |
+| `gelenmedya/hypertask` | MIT | Copyright (c) 2026 denfry | **Built (M4 + M5-Part 1)**: `apps/taskmon` compiles the full upstream `hypertask` crate against the `rf-gpui` rev `554c317` bridge (`crates/rf_bridge/`) with generic **Task Monitor** branding and stages to `C:\SYSTEM\TASKMON.EXE`; `apps/hypertask` (M4) compiles `src/format.rs` + `src/procs/heat.rs` directly via `gpui_ntos`. |
 | `gelenmedya/inalterm` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: terminal chrome, ConPTY status strip, agent-friendly layout. |
 | `gelenmedya/hypersnip` | MIT | Copyright (c) 2026 gelenmedya | **Built (M4)**: `apps/hypersnip` compiles real upstream capture/encode modules against `gpui_ntos` + `NtGdiCaptureScreen`, writing real PNGs to `C:\SNIP_M4.PNG`. Design reference: snip selection overlay + toolbar modes (Region/Window/Screen). |
 | `gelenmedya/hyperdownload` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: download queue tabs, range-based segmented engine model. |

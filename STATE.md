@@ -802,24 +802,13 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
 - **Pre-M5 bridge audit**: upstream HyperTask/HyperSnip/rustyfiles target **rf-gpui** (`gpui` + `gpui_platform` + `gpui_platform_windows` + `gpui_renderer_d3d11`, git patches) behind `gpui-kit`, not the older `gpui-pre-windows` 0.3.11 snapshot. Minimal genuine path: fork `gpui_platform_windows` as a Rust-os platform crate (same lib name) implementing `gpui::Platform`/`PlatformWindow`/`PlatformTextSystem`/`PlatformDispatcher` over SSDT 56–72 surfaces + `swash` text + the `gpui_ntos` CPU rasterizer as the `draw` backend, patched via `[patch.crates-io]`; drop the `windows`/D3D11/DirectWrite/COM/accesskit surface entirely. Blockers: trait surface is large (Platform 83 methods, PlatformWindow 111), `raw-window-handle` must return a plausible HWND for HyperGlass, and rf-gpui must compile for `x86_64-pc-windows-gnu` against our synthetic DLL shims (esp. `rand` os_rng/`BCryptGenRandom`, `image`, `futures` — expected OK; `windows` crate must be avoided in the patched graph).
 - **Next task:** **M5** — boot real `rustyfiles` to replace the frozen Slint bring-up shell.
 
-## M5 bridge (2026-12-23) — real upstream hypertask compiles on rf-gpui bridge
+## M5-Part 1 (2026-12-23) — real upstream `TASKMON.EXE` live on `rf-gpui` bridge + Slint Monitor replaced
 
-- `crates/rf_bridge/gpui_platform_windows`: same-crate-name Rust-os platform
-  backend (SSDT 65–72 surfaces, `swash` + OFL Inter/JetBrains Mono text,
-  CPU `Scene` rasterizer, synthetic HWND for `raw-window-handle`) fixed
-  against the exact rf-gpui `554c317` trait signatures; `gpui_renderer_d3d11`
-  is a CPU stub (no D3D11/WARP/DirectWrite/COM/accesskit). Patching uses a
-  `[patch."https://github.com/gelenmedya/rf-gpui"]` table because
-  `[patch.crates-io]` does not reach path deps inside a git workspace.
-- `apps/taskmon`: verbatim upstream `.ref/hypertask` with branding-only
-  patches (`Task Monitor`, `taskmon`); builds as real PE32+ (35 MB,
-  `x86_64-pc-windows-gnu`, crt-static) — 272 audited imports. `ldr` shim
-  now covers the full IAT (25 DLLs) with honest NULL/0 stubs for
-  unexercised Win32/COM/D3D11 services.
-- CI parity: 612 host tests; kernel release + UEFI bootloader exit 0.
-  Headless boot: M1→M2→M3→M4-PASS, desktop online.
-- **Runtime blockers (honest, not faked):** (1) kernel launch harness
-  mapping 25 shim DLLs into a PEB/TEB process; (2) windows-crate Win32
-  services in the shim (registry, PDH, COM, D3D11/dcomp — honest errors
-  only); (3) gpui surface input end-to-end in QEMU; (4) rustyfiles build
-  not yet attempted. `shell_ui` remains frozen.
+- `apps/taskmon` (real upstream `.ref/hypertask` on `rf-gpui` rev `554c317` bridge, generic **Task Monitor** / `taskmon` branding, zero third-party UI strings) compiles as PE32+ (`x86_64-pc-windows-gnu`, `crt-static`, stripped ~35.9 MB) and stages to `C:\SYSTEM\TASKMON.EXE` on FAT32.
+- All 28 synthetic shim DLLs mapped (`build_shim_dll_traced` + SSDT 73 `DEBUG_TRACE_STUB` + honest `ExportKind::RetVal(u32)` error codes); fixed `tools/audit_pe_imports.py` duplicate-descriptor overwrite and added all 50 missing imports.
+- Fixed kernel/runtime blockers: `hal/src/cpu.rs` `cld` before Rust exception/IRQ dispatch (user reverse-`memmove` `DF=1` demand-page crash), `PT_HIGHER=48` (96 MiB span), `HEAP_SIZE=96 MiB`, `SyscallStack=64 KiB`, `M2_MAX_THREADS=24` (`tid 512..=535`, handles `0x6000..0x6180`, futex 32, sleep 64), and sorted `VmRegionTable` (`O(log N)` lookups, single-pass `first_fit`, `MAX_REGIONS=32768`).
+- `crates/rf_bridge/gpui_platform_windows/src/window.rs`: throttled idle `request_frame_if_dirty` to `250ms` and released `RefCell` across callback invocation.
+- `shell_ui/ui/main.slint`: removed the legacy built-in Slint `System Monitor` window (no new Slint features) and wired Desktop **Monitor**, Dock **Monitor** (running dot bound to `root.monitor-open`), and Start **Task Monitor** to `launch_taskmon_exe()` with PS/2 surface input routing (`ps2_drain_to_surfaces`).
+- Auto-run gated behind `C:\TASKMONG.TXT` (`make_blk.py --taskmon-go`) and M4 demo harness behind `C:\M4GO.TXT`, so normal `--gui` boot goes straight to the interactive 1080p desktop.
+- **CI parity:** all 3 commands pass locally (`test=0 kernel=0 uefi=0`). Headless QEMU booted `M1-PASS` → `M2` → `M3` → live `1100×720` `TASKMON.EXE` window rendered (`target/m5_review/taskmon_boot.png`, real `NtQuerySystemInformation` rows: `TASKMON.EXE` PID 108, `System` PID 4, `System Idle Process` PID 0, zero OOM/exceptions).
+- **Next task:** stop here for review before **M5-Part 2** (real upstream `rustyfiles` → `EXPLORER.EXE`).

@@ -108,6 +108,8 @@ pub mod number {
     pub const GDI_POLL_INPUT_EVENT: u64 = 70;
     pub const GDI_CAPTURE_SCREEN: u64 = 71;
     pub const GDI_INJECT_INPUT_EVENT: u64 = 72;
+    /// M5: once-per-symbol ring-3 stub trace (`STUB-HIT: <dll>!<fn>`).
+    pub const DEBUG_TRACE_STUB: u64 = 73;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -479,6 +481,10 @@ pub trait SysServices {
     fn query_file_attributes(&mut self, _path: &[u8]) -> KernelResult<(u32, u64)> {
         Err(NtStatus::NOT_IMPLEMENTED)
     }
+    /// Log a ring-3 unimplemented-stub hit once per symbol (SSDT 73).
+    fn debug_trace_stub(&mut self, _msg: &[u8]) -> NtStatus {
+        NtStatus::SUCCESS
+    }
     /// Create shared-memory compositor surface (SSDT 65).
     fn gdi_create_surface(
         &mut self,
@@ -670,6 +676,7 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::GDI_POLL_INPUT_EVENT, handle_gdi_poll_input_event);
     table.register(number::GDI_CAPTURE_SCREEN, handle_gdi_capture_screen);
     table.register(number::GDI_INJECT_INPUT_EVENT, handle_gdi_inject_input_event);
+    table.register(number::DEBUG_TRACE_STUB, handle_debug_trace_stub);
     table
 }
 
@@ -1526,6 +1533,19 @@ fn handle_gdi_inject_input_event(request: &SysRequest, services: &mut dyn SysSer
         return s;
     }
     services.gdi_inject_input_event(request.arg(0), &ev)
+}
+
+fn handle_debug_trace_stub(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let ptr = request.arg(0);
+    let len = (request.arg(1) as usize).min(96);
+    if ptr == 0 || len == 0 {
+        return NtStatus::SUCCESS;
+    }
+    let mut buf = [0u8; 96];
+    if let Err(s) = copy_from_user(services.user_mem(), ptr, &mut buf[..len]) {
+        return s;
+    }
+    services.debug_trace_stub(&buf[..len])
 }
 
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {

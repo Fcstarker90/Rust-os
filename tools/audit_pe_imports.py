@@ -69,7 +69,7 @@ def parse(path):
                 else:
                     hint_off = rva_to_off(val & 0x7FFFFFFF)
                     syms.append(data[hint_off + 2:].split(b"\0")[0].decode())
-            imports[dll] = syms
+            imports.setdefault(dll, []).extend(syms)
             off += 20
     tls = dirs[9] if len(dirs) > 9 else (0, 0)
     return {

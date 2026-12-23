@@ -66,7 +66,7 @@ pub mod protect {
 }
 
 const PAGE: u64 = 4096;
-const MAX_REGIONS: usize = 1024;
+const MAX_REGIONS: usize = 32768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VmRegion {
@@ -76,13 +76,23 @@ struct VmRegion {
     committed: bool,
 }
 
+impl VmRegion {
+    const EMPTY: Self = Self {
+        base: 0,
+        size: 0,
+        protect: 0,
+        committed: false,
+    };
+}
+
 /// User VA region allocator over `[window_base, window_top)`.
-/// (Single-process v1: instances are per-process from M7; the kernel
-/// service holds the system instance now.)
+/// Regions in `regions[..len]` are kept sorted by `base` and non-overlapping,
+/// so lookups/demand-faults are O(log N) and `first_fit` is a single O(N) pass.
 pub struct VmRegionTable {
     window_base: u64,
     window_top: u64,
-    regions: [Option<VmRegion>; MAX_REGIONS],
+    len: usize,
+    regions: [VmRegion; MAX_REGIONS],
 }
 
 impl VmRegionTable {
@@ -93,7 +103,8 @@ impl VmRegionTable {
         Self {
             window_base,
             window_top,
-            regions: [None; MAX_REGIONS],
+            len: 0,
+            regions: [VmRegion::EMPTY; MAX_REGIONS],
         }
     }
 
@@ -151,63 +162,55 @@ impl VmRegionTable {
             // is marked committed for the kernel mapper. Against a
             // fresh range there is nothing to commit -> honest refusal.
             if let Some(b) = base {
-                if let Some(r) = self
-                    .regions
-                    .iter_mut()
-                    .flatten()
-                    .find(|r| r.base == b && size <= r.size)
-                {
-                    r.committed = true;
-                    return Ok((b, size));
+                if let Ok(idx) = self.regions[..self.len].binary_search_by_key(&b, |r| r.base) {
+                    if size <= self.regions[idx].size {
+                        self.regions[idx].committed = true;
+                        return Ok((b, size));
+                    }
                 }
             }
             return Err(NtStatus::NOT_IMPLEMENTED);
         }
-        for r in self.regions.iter().flatten() {
-            if chosen < r.base + r.size && r.base < end {
-                return Err(NtStatus::CONFLICTING_ADDRESSES);
-            }
+        let ins = self.regions[..self.len].partition_point(|r| r.base < chosen);
+        if ins > 0 && self.regions[ins - 1].base + self.regions[ins - 1].size > chosen {
+            return Err(NtStatus::CONFLICTING_ADDRESSES);
         }
-        let slot = self
-            .regions
-            .iter_mut()
-            .find(|r| r.is_none())
-            .ok_or(NtStatus::NO_MEMORY)?;
-        *slot = Some(VmRegion {
+        if ins < self.len && self.regions[ins].base < end {
+            return Err(NtStatus::CONFLICTING_ADDRESSES);
+        }
+        if self.len >= MAX_REGIONS {
+            return Err(NtStatus::NO_MEMORY);
+        }
+        self.regions.copy_within(ins..self.len, ins + 1);
+        self.regions[ins] = VmRegion {
             base: chosen,
             size,
             protect: protection,
             // RESERVE|COMMIT lands committed; the kernel service maps
             // the pages for exactly this case (alloc_vm).
             committed: want_commit && want_reserve,
-        });
+        };
+        self.len += 1;
         Ok((chosen, size))
     }
 
     fn first_fit(&self, size: u64) -> KernelResult<u64> {
         let mut candidate = self.window_base;
-        // O(1) stack scan (safe on the 16 KiB syscall stack even with
-        // MAX_REGIONS = 1024): while any region overlaps [candidate,
-        // candidate + size), advance candidate past the furthest
-        // overlapping region's end. Any start in [candidate, r.end)
-        // still overlaps r, so no valid fit is skipped.
-        loop {
+        for r in &self.regions[..self.len] {
             let end = candidate.checked_add(size).ok_or(NtStatus::NO_MEMORY)?;
-            if end > self.window_top {
-                return Err(NtStatus::NO_MEMORY);
-            }
-            let mut next = candidate;
-            for r in self.regions.iter().flatten() {
-                let r_end = r.base + r.size;
-                if r.base < end && r_end > candidate && r_end > next {
-                    next = r_end;
-                }
-            }
-            if next == candidate {
+            if end <= r.base {
                 return Ok(candidate);
             }
-            candidate = next;
+            let r_end = r.base + r.size;
+            if r_end > candidate {
+                candidate = r_end;
+            }
         }
+        let end = candidate.checked_add(size).ok_or(NtStatus::NO_MEMORY)?;
+        if end > self.window_top {
+            return Err(NtStatus::NO_MEMORY);
+        }
+        Ok(candidate)
     }
 
     /// Release a whole reservation (`MEM_RELEASE` semantics: `size`
@@ -217,12 +220,11 @@ impl VmRegionTable {
             if size != 0 {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            let pos = self
-                .regions
-                .iter()
-                .position(|r| r.map(|x| x.base) == Some(base))
-                .ok_or(NtStatus::INVALID_PARAMETER)?;
-            self.regions[pos] = None;
+            let pos = self.regions[..self.len]
+                .binary_search_by_key(&base, |r| r.base)
+                .map_err(|_| NtStatus::INVALID_PARAMETER)?;
+            self.regions.copy_within(pos + 1..self.len, pos);
+            self.len -= 1;
             return Ok(());
         }
         // MEM_DECOMMIT partial semantics need mapped pages (S9).
@@ -234,36 +236,41 @@ impl VmRegionTable {
     /// commit ledger the fault path consults).
     pub fn commit_range(&mut self, base: u64, size: u64) -> KernelResult<()> {
         let size = Self::align_up(size);
-        let region = self
-            .regions
-            .iter_mut()
-            .flatten()
-            .find(|r| r.base == base && r.size == size)
-            .ok_or(NtStatus::INVALID_PARAMETER)?;
-        region.committed = true;
+        let pos = self.regions[..self.len]
+            .binary_search_by_key(&base, |r| r.base)
+            .map_err(|_| NtStatus::INVALID_PARAMETER)?;
+        if self.regions[pos].size != size {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        self.regions[pos].committed = true;
         Ok(())
     }
 
     /// Find a reservation by exact base (commit/free paths).
     pub fn find_reservation(&self, base: u64) -> Option<(u64, u32, bool)> {
-        self.regions
-            .iter()
-            .flatten()
-            .find(|r| r.base == base)
-            .map(|r| (r.size, r.protect, r.committed))
+        let pos = self.regions[..self.len]
+            .binary_search_by_key(&base, |r| r.base)
+            .ok()?;
+        let r = self.regions[pos];
+        Some((r.size, r.protect, r.committed))
     }
 
     pub fn region_count(&self) -> usize {
-        self.regions.iter().flatten().count()
+        self.len
     }
 
     /// Lookup reserved region containing `addr` (for future fault path).
     pub fn find_containing(&self, addr: u64) -> Option<(u64, u64, u32, bool)> {
-        self.regions
-            .iter()
-            .flatten()
-            .find(|r| addr >= r.base && addr < r.base + r.size)
-            .map(|r| (r.base, r.size, r.protect, r.committed))
+        let pos = self.regions[..self.len].partition_point(|r| r.base <= addr);
+        if pos == 0 {
+            return None;
+        }
+        let r = self.regions[pos - 1];
+        if addr < r.base + r.size {
+            Some((r.base, r.size, r.protect, r.committed))
+        } else {
+            None
+        }
     }
 }
 

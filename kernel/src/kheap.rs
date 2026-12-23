@@ -24,9 +24,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// map (`0xFFFF_A000_0000_0000..0xFFFF_A100_0000_0000`), below the image
 /// (`PML4[511]`) — PML4[324], unused by any other mapping.
 pub const HEAP_VA_BASE: u64 = 0xFFFF_A200_0000_0000;
-/// 48 MiB: fits 1920x1080 double buffers + wallpaper cache + Slint scene
-/// with headroom; ~9.4% of QEMU's 512 MiB RAM.
-pub const HEAP_SIZE: usize = 48 * 1024 * 1024;
+/// 96 MiB: fits 1920x1080 double buffers + wallpaper cache + Slint scene
+/// + staging reads for large ring-3 PE32+ apps (e.g. TASKMON.EXE).
+pub const HEAP_SIZE: usize = 96 * 1024 * 1024;
 /// 4 KiB pages backing the heap.
 pub const HEAP_PAGES: u64 = (HEAP_SIZE / 4096) as u64;
 

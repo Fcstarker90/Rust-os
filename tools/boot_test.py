@@ -226,7 +226,7 @@ def main(argv) -> int:
         QEMU,
         "-machine", "q35",
         "-cpu", "max",
-        "-m", "512M",
+        "-m", "1G",
         # Headless monitor socket for automated screendump (connect with
         # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
         "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
