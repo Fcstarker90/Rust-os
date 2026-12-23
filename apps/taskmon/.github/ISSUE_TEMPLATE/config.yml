@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: rustyfiles
+    url: https://github.com/gelenmedya/rustyfiles/issues
+    about: Problems with rustyfiles itself, or with installing add-ons from it.

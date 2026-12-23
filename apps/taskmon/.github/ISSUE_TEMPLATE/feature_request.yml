@@ -1,0 +1,22 @@
+name: Feature request
+description: Something Task Manager does that HyperTask doesn't, or an idea of your own
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like HyperTask to do?
+      description: The problem first, then the idea. If Task Manager or another tool already does it, say which and how.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: When would you use it?
+      description: What you were doing when you missed it.
+  - type: checkboxes
+    id: work
+    attributes:
+      label: Building it yourself?
+      options:
+        - label: I'd like to send a pull request for this (see CONTRIBUTING.md)

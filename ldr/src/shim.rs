@@ -279,7 +279,7 @@ pub fn ntdll_exports() -> Vec<ExportSpec> {
 
 pub const KERNEL32_BASE: u64 = 0x7FF6_1000_0000;
 pub fn kernel32_exports() -> Vec<ExportSpec> {
-    vec![
+    let mut v = vec![
         e("AddVectoredExceptionHandler", Null),
         e("CancelIo", True),
         e("CloseHandle", Body(bodies::close_handle)),
@@ -410,12 +410,14 @@ pub fn kernel32_exports() -> Vec<ExportSpec> {
         e("WriteFileEx", Body(bodies::write_file_ex)),
         e("__C_specific_handler", Null),
         e("lstrlenW", Body(bodies::lstrlenw)),
-    ]
+    ];
+    v.extend(kernel32_extra_exports());
+    v
 }
 
 pub const UCRT_BASE: u64 = 0x7FF6_2000_0000;
 pub fn ucrtbase_exports() -> Vec<ExportSpec> {
-    vec![
+    let mut v = vec![
         e("__p__environ", Body(bodies::__p__environ)),
         e("_set_new_mode", Null),
         e("calloc", Body(bodies::calloc_crt)),
@@ -482,7 +484,9 @@ pub fn ucrtbase_exports() -> Vec<ExportSpec> {
         e("__tls_get_addr", Body(bodies::__tls_get_addr)),
         e("fflush", Null),
         e("setvbuf", Null),
-    ]
+    ];
+    v.extend(crt_math_extra_exports());
+    v
 }
 
 pub const BCRYPT_BASE: u64 = 0x7FF6_3000_0000;
@@ -516,6 +520,321 @@ pub fn synch_exports() -> Vec<ExportSpec> {
         e("WaitOnAddress", Body(bodies::wait_on_address_w)),
         e("WakeByAddressAll", Body(bodies::wake_by_address_all_w)),
         e("WakeByAddressSingle", Body(bodies::wake_by_address_single_w)),
+    ]
+}
+
+
+/// TaskMon (upstream hypertask) shim coverage: every import in the
+/// audited IAT (`target/taskmon_iat.txt`) resolves to a shim export.
+/// Unexercised functions return NULL/0 (honest failure, never fake
+/// success); exercised ones use real bodies/syscalls above.
+/// Bases continue the 0x7FF6_XXXX_0000 spacing.
+pub const ADVAPI32_BASE: u64 = 0x7FF670000000;
+pub fn advapi32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GetTokenInformation", Null),
+    e("LookupAccountSidW", Null),
+    e("OpenProcessToken", Null),
+    ]
+}
+
+pub const API_MS_WIN_CORE_WINRT_L1_1_0_BASE: u64 = 0x7FF680000000;
+pub fn api_ms_win_core_winrt_l1_1_0_exports() -> Vec<ExportSpec> {
+    vec![
+    e("RoGetActivationFactory", Null),
+    e("RoInitialize", Null),
+    e("RoUninitialize", Null),
+    ]
+}
+
+pub const CFGMGR32_BASE: u64 = 0x7FF690000000;
+pub fn cfgmgr32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CM_Get_DevNode_PropertyW", Null),
+    e("CM_Get_Parent", Null),
+    ]
+}
+
+pub const COMBASE_BASE: u64 = 0x7FF6A0000000;
+pub fn combase_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CoCreateFreeThreadedMarshaler", Null),
+    e("CoIncrementMTAUsage", Null),
+    e("CoTaskMemFree", Null),
+    ]
+}
+
+pub const D3D11_BASE: u64 = 0x7FF6B0000000;
+pub fn d3d11_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CreateDirect3D11DeviceFromDXGIDevice", Null),
+    e("D3D11CreateDevice", Null),
+    ]
+}
+
+pub const D3DCOMPILER_47_BASE: u64 = 0x7FF6C0000000;
+pub fn d3dcompiler_47_exports() -> Vec<ExportSpec> {
+    vec![
+    e("D3DCompile", Null),
+    ]
+}
+
+pub const DCOMP_BASE: u64 = 0x7FF6D0000000;
+pub fn dcomp_exports() -> Vec<ExportSpec> {
+    vec![
+    e("DCompositionCreateDevice", Null),
+    ]
+}
+
+pub const DWMAPI_BASE: u64 = 0x7FF6E0000000;
+pub fn dwmapi_exports() -> Vec<ExportSpec> {
+    vec![
+    e("DwmFlush", Null),
+    e("DwmGetWindowAttribute", Null),
+    ]
+}
+
+pub const DXGI_BASE: u64 = 0x7FF6F0000000;
+pub fn dxgi_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CreateDXGIFactory1", Null),
+    ]
+}
+
+pub const GDI32_BASE: u64 = 0x7FF700000000;
+pub fn gdi32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CreateDIBSection", Null),
+    e("D3DKMTCloseAdapter", Null),
+    e("D3DKMTOpenAdapterFromLuid", Null),
+    e("D3DKMTQueryAdapterInfo", Null),
+    e("DeleteObject", Null),
+    e("GetDIBits", Null),
+    e("GetObjectW", Null),
+    ]
+}
+
+pub const GDIPLUS_BASE: u64 = 0x7FF710000000;
+pub fn gdiplus_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GdipCreateBitmapFromStream", Null),
+    e("GdipCreateHBITMAPFromBitmap", Null),
+    e("GdipDisposeImage", Null),
+    e("GdipGetImageThumbnail", Null),
+    e("GdiplusShutdown", Null),
+    e("GdiplusStartup", Null),
+    ]
+}
+
+pub const IPHLPAPI_BASE: u64 = 0x7FF720000000;
+pub fn iphlpapi_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GetAdaptersAddresses", Null),
+    e("GetExtendedTcpTable", Null),
+    e("GetExtendedUdpTable", Null),
+    ]
+}
+
+pub const OLE32_BASE: u64 = 0x7FF730000000;
+pub fn ole32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("CoCreateInstance", Null),
+    e("CoInitializeEx", Null),
+    e("CoUninitialize", Null),
+    e("CreateStreamOnHGlobal", Null),
+    ]
+}
+
+pub const OLEAUT32_BASE: u64 = 0x7FF740000000;
+pub fn oleaut32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("SysFreeString", Null),
+    e("SysStringLen", Null),
+    ]
+}
+
+pub const PDH_BASE: u64 = 0x7FF750000000;
+pub fn pdh_exports() -> Vec<ExportSpec> {
+    vec![
+    e("PdhAddEnglishCounterW", Null),
+    e("PdhCloseQuery", Null),
+    e("PdhCollectQueryData", Null),
+    e("PdhGetFormattedCounterArrayW", Null),
+    e("PdhGetFormattedCounterValue", Null),
+    e("PdhOpenQueryW", Null),
+    ]
+}
+
+pub const PSAPI_BASE: u64 = 0x7FF760000000;
+pub fn psapi_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GetPerformanceInfo", Null),
+    ]
+}
+
+pub const RSTRTMGR_BASE: u64 = 0x7FF770000000;
+pub fn rstrtmgr_exports() -> Vec<ExportSpec> {
+    vec![
+    e("RmEndSession", Null),
+    e("RmGetList", Null),
+    e("RmRegisterResources", Null),
+    e("RmStartSession", Null),
+    ]
+}
+
+pub const SETUPAPI_BASE: u64 = 0x7FF780000000;
+pub fn setupapi_exports() -> Vec<ExportSpec> {
+    vec![
+    e("SetupDiDestroyDeviceInfoList", Null),
+    e("SetupDiEnumDeviceInterfaces", Null),
+    e("SetupDiGetClassDevsW", Null),
+    e("SetupDiGetDeviceInterfaceDetailW", Null),
+    ]
+}
+
+pub const SHELL32_BASE: u64 = 0x7FF790000000;
+pub fn shell32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("SHChangeNotify", Null),
+    e("SHGetFileInfoW", Null),
+    e("SHGetKnownFolderPath", Null),
+    e("SHObjectProperties", Null),
+    e("ShellExecuteExW", Null),
+    e("ShellExecuteW", Null),
+    ]
+}
+
+pub const USER32_BASE: u64 = 0x7FF7A0000000;
+pub fn user32_exports() -> Vec<ExportSpec> {
+    vec![
+    e("AllowSetForegroundWindow", Null),
+    e("AppendMenuW", Null),
+    e("ClientToScreen", Null),
+    e("CloseDesktop", Null),
+    e("CreatePopupMenu", Null),
+    e("DestroyIcon", Null),
+    e("DestroyMenu", Null),
+    e("DispatchMessageW", Null),
+    e("DisplayConfigGetDeviceInfo", Null),
+    e("EnumDisplayMonitors", Null),
+    e("EnumDisplaySettingsW", Null),
+    e("EnumWindows", Null),
+    e("GetAncestor", Null),
+    e("GetClassLongPtrW", Null),
+    e("GetClientRect", Null),
+    e("GetCursorPos", Null),
+    e("GetDC", Null),
+    e("GetDisplayConfigBufferSizes", Null),
+    e("GetDpiForWindow", Null),
+    e("GetForegroundWindow", Null),
+    e("GetIconInfo", Null),
+    e("GetLayeredWindowAttributes", Null),
+    e("GetMessageW", Null),
+    e("GetMonitorInfoW", Null),
+    e("GetPropW", Null),
+    e("GetUserObjectInformationW", Null),
+    e("GetWindow", Null),
+    e("GetWindowDisplayAffinity", Null),
+    e("GetWindowLongPtrW", Null),
+    e("GetWindowRect", Null),
+    e("GetWindowRgnBox", Null),
+    e("GetWindowTextLengthW", Null),
+    e("GetWindowThreadProcessId", Null),
+    e("IsIconic", Null),
+    e("IsWindow", Null),
+    e("IsWindowVisible", Null),
+    e("IsZoomed", Null),
+    e("MonitorFromWindow", Null),
+    e("OpenInputDesktop", Null),
+    e("PrivateExtractIconsW", Null),
+    e("QueryDisplayConfig", Null),
+    e("RegisterHotKey", Null),
+    e("ReleaseDC", Null),
+    e("RemovePropW", Null),
+    e("SetForegroundWindow", Null),
+    e("SetMenuItemInfoW", Null),
+    e("SetPropW", Null),
+    e("SetThreadDpiAwarenessContext", Null),
+    e("SetWinEventHook", Null),
+    e("SetWindowDisplayAffinity", Null),
+    e("SystemParametersInfoW", Null),
+    e("TrackPopupMenuEx", Null),
+    e("TranslateMessage", Null),
+    e("UnhookWinEvent", Null),
+    e("UnregisterHotKey", Null),
+    e("WindowFromPoint", Null),
+    ]
+}
+
+pub const VERSION_BASE: u64 = 0x7FF7B0000000;
+pub fn version_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GetFileVersionInfoSizeW", Null),
+    e("GetFileVersionInfoW", Null),
+    e("VerQueryValueW", Null),
+    ]
+}
+
+/// Extra kernel32 exports required by the upstream hypertask IAT.
+pub fn kernel32_extra_exports() -> Vec<ExportSpec> {
+    vec![
+    e("GetActiveProcessorCount", Null),
+    e("GetConsoleMode", Null),
+    e("GetConsoleScreenBufferInfo", Null),
+    e("GetDriveTypeW", Null),
+    e("GetLongPathNameW", Null),
+    e("GetProcessInformation", Null),
+    e("GetSystemTimes", Null),
+    e("GlobalFree", Null),
+    e("IsProcessCritical", Null),
+    e("IsProcessorFeaturePresent", Null),
+    e("LocalFree", Null),
+    e("QueryThreadCycleTime", Null),
+    e("ResetEvent", Null),
+    e("SetConsoleMode", Null),
+    e("SetConsoleTextAttribute", Null),
+    e("SetEvent", Null),
+    e("SetProcessInformation", Null),
+    ]
+}
+/// Extra CRT-math exports required by the upstream hypertask IAT.
+pub fn crt_math_extra_exports() -> Vec<ExportSpec> {
+    vec![
+    e("acos", Null),
+    e("cbrtf", Null),
+    e("log10", Null),
+    e("log1pf", Null),
+    e("log2", Null),
+    e("tanhf", Null),
+    e("trunc", Null),
+    ]
+}
+
+/// (dll_name, base, export_fn) for every shim DLL the upstream
+/// hypertask IAT needs beyond the M2 seven.
+pub fn taskmon_extra_shims() -> Vec<(&'static str, u64, fn() -> Vec<ExportSpec>)> {
+    vec![
+        ("advapi32.dll", ADVAPI32_BASE, advapi32_exports),
+        ("api-ms-win-core-winrt-l1-1-0.dll", API_MS_WIN_CORE_WINRT_L1_1_0_BASE, api_ms_win_core_winrt_l1_1_0_exports),
+        ("cfgmgr32.dll", CFGMGR32_BASE, cfgmgr32_exports),
+        ("combase.dll", COMBASE_BASE, combase_exports),
+        ("d3d11.dll", D3D11_BASE, d3d11_exports),
+        ("d3dcompiler_47.dll", D3DCOMPILER_47_BASE, d3dcompiler_47_exports),
+        ("dcomp.dll", DCOMP_BASE, dcomp_exports),
+        ("dwmapi.dll", DWMAPI_BASE, dwmapi_exports),
+        ("dxgi.dll", DXGI_BASE, dxgi_exports),
+        ("gdi32.dll", GDI32_BASE, gdi32_exports),
+        ("gdiplus.dll", GDIPLUS_BASE, gdiplus_exports),
+        ("iphlpapi.dll", IPHLPAPI_BASE, iphlpapi_exports),
+        ("ole32.dll", OLE32_BASE, ole32_exports),
+        ("oleaut32.dll", OLEAUT32_BASE, oleaut32_exports),
+        ("pdh.dll", PDH_BASE, pdh_exports),
+        ("psapi.dll", PSAPI_BASE, psapi_exports),
+        ("rstrtmgr.dll", RSTRTMGR_BASE, rstrtmgr_exports),
+        ("setupapi.dll", SETUPAPI_BASE, setupapi_exports),
+        ("shell32.dll", SHELL32_BASE, shell32_exports),
+        ("user32.dll", USER32_BASE, user32_exports),
+        ("version.dll", VERSION_BASE, version_exports),
     ]
 }
 

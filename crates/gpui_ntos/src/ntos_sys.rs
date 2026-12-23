@@ -123,6 +123,26 @@ pub fn present_surface(handle: u64, dx: i32, dy: i32, dw: u32, dh: u32) -> u32 {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn move_resize_surface(handle: u64, x: i32, y: i32, w: u32, h: u32) -> u32 {
+    unsafe {
+        raw_syscall6(
+            68,
+            handle,
+            x as i64 as u64,
+            y as i64 as u64,
+            w as u64,
+            h as u64,
+            0,
+        )
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn set_window_zorder(handle: u64, zorder: u32) -> u32 {
+    unsafe { raw_syscall6(69, handle, zorder as u64, 0, 0, 0, 0) }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub fn poll_input_event(handle: u64, timeout_ms: u32) -> Result<Option<NtosInputEvent>, u32> {
     let mut ev = NtosInputEvent::default();
     let st = unsafe {

@@ -1,0 +1,20 @@
+[package]
+name = "gpui_renderer_d3d11"
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rust-OS CPU stub for rf-gpui's gpui_renderer_d3d11 (no D3D11/WARP; hybrid API surface only)"
+
+[lib]
+path = "src/gpui_renderer_d3d11.rs"
+
+[features]
+default = []
+headless-renderer = ["gpui/headless-renderer"]
+bench-support = ["gpui/bench-support"]
+test-support = ["gpui/test-support"]
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+anyhow = "1.0.86"
+log = "0.4"

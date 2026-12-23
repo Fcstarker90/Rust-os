@@ -1,0 +1,123 @@
+[package]
+name = "hypertask"
+autobins = false
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "A task manager for Windows whose window never hangs: a rustyfiles add-on"
+
+[workspace]
+
+[[bin]]
+name = "taskmon"
+path = "src/main.rs"
+
+[dependencies]
+# The GPUI kit rustyfiles uses, on the official GPUI: every gpui crate is rustyfiles' fork, rf-gpui (patched below).
+gpui-kit = "=1.0.0"
+# the window's own handle, for HyperGlass
+raw-window-handle = "0.6"
+# the same image crate GPUI uses: RenderImage frames for exe icons
+image = { version = "0.25", default-features = false }
+futures = "0.3"
+# the locale files (rustyfiles' format)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# reads rustyfiles' settings.toml and theme.toml (same major as rustyfiles)
+toml = "0.8"
+log = "0.4"
+# What Windows starts at sign-in: rustyfiles' own list code (no Windows API inside), the same rev as rf-glass below.
+rf-startup = { git = "https://github.com/gelenmedya/rustyfiles", rev = "c9cc4c8a2d257e91e01d15694f2770c3b33ed28c" }
+env_logger = "0.11"
+
+[build-dependencies]
+# the icon and version resource, as rustyfiles embeds its own
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+# HyperGlass: rustyfiles' live glass engine (no GPUI in it), from the rustyfiles main the release went out with
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "c9cc4c8a2d257e91e01d15694f2770c3b33ed28c" }
+windows = { version = "0.62", features = [
+    "Wdk_Graphics_Direct3D",
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Ioctl",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_RestartManager",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[patch.crates-io]
+# The same rev as rustyfiles (its Cargo.toml), so HyperTask draws and behaves as the file manager does.
+# rf-gpui: our fork of the official GPUI (github.com/gelenmedya/rf-gpui, branch `rf`; what it carries is in its FORK.md).
+# Every gpui crate comes from it, and gpui-component 1.0 with the one line the newer GPUI needs (its `compat` folder).
+gpui_bench_metrics = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_derive_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui-macros = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_apple = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_ios = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_linux = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_macos = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_web = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_platform_windows = { path = "../../crates/rf_bridge/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "../../crates/rf_bridge/gpui_renderer_d3d11" }
+gpui_renderer_metal = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_renderer_wgpu = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_scheduler = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_shared_string = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_util = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_http_client = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui_sum_tree = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+gpui-component = { git = "https://github.com/gelenmedya/rf-gpui", rev = "554c317187cb72b63b8fdba12fe4bfba923784da" }
+
+# Rust-OS: replace the git-workspace path deps inside rf-gpui with
+# our bridge crates (CPU surfaces, no D3D11/WARP). [patch.crates-io]
+# does not reach path deps of a git dependency, hence this table.
+[patch."https://github.com/gelenmedya/rf-gpui"]
+gpui_platform_windows = { path = "../../crates/rf_bridge/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "../../crates/rf_bridge/gpui_renderer_d3d11" }

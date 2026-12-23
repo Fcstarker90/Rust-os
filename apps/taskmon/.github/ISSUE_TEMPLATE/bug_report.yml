@@ -1,0 +1,47 @@
+name: Bug report
+description: Something doesn't work, looks wrong, or freezes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time! A screenshot and the steps to make it happen help the most. Blur process names you don't want to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did HyperTask do instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the Processes tab
+        2. Right-click …
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: HyperTask version
+      description: rustyfiles → Settings → Add-ons shows it, or the name of the zip you downloaded (for example 0.1.1).
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2, x64
+  - type: dropdown
+    id: admin
+    attributes:
+      label: Was HyperTask running as administrator?
+      options:
+        - "No"
+        - "Yes"
+        - I don't know
+  - type: textarea
+    id: log
+    attributes:
+      label: Screenshot or anything else
+      description: The status bar's "collected in … ms" helps for slowness or freezes.
