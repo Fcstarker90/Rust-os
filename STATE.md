@@ -801,3 +801,25 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
 - **Pre-M5 fix pass (2026-12-23)**: phantom PS/2 clicks fixed — Slint-loop drains are now cli-bracketed (`ps2_poll_drain_cli`, matching the legacy desktop; IRQ12 no longer steals bytes mid-poll), overflow packets are dropped whole in the decoder, `ButtonEdgeQueue` packing sign-extends i16 coords, mouse device ID is queried (`0xF2` → id 0x00, 3-byte) and pinned into the parser, `SLINT: cursor` trace is gated off by default, and `-device usb-tablet`/`qemu-xhci` were removed from `boot_test.py` (guest is PS/2-only). `NtDelayExecution` now parks sleepers on the scheduler (tick-hook wake) instead of RDTSC-spinning: measured HyperTask idle self-CPU **0.00%** (was 48.8%). Host tests 612 green (incl. 1500-packet zero-edge PS/2 stress). Headless verify: M1–M4 PASS, scripted sweeps 0 phantom edges, real click still registers exactly once.
 - **Pre-M5 bridge audit**: upstream HyperTask/HyperSnip/rustyfiles target **rf-gpui** (`gpui` + `gpui_platform` + `gpui_platform_windows` + `gpui_renderer_d3d11`, git patches) behind `gpui-kit`, not the older `gpui-pre-windows` 0.3.11 snapshot. Minimal genuine path: fork `gpui_platform_windows` as a Rust-os platform crate (same lib name) implementing `gpui::Platform`/`PlatformWindow`/`PlatformTextSystem`/`PlatformDispatcher` over SSDT 56–72 surfaces + `swash` text + the `gpui_ntos` CPU rasterizer as the `draw` backend, patched via `[patch.crates-io]`; drop the `windows`/D3D11/DirectWrite/COM/accesskit surface entirely. Blockers: trait surface is large (Platform 83 methods, PlatformWindow 111), `raw-window-handle` must return a plausible HWND for HyperGlass, and rf-gpui must compile for `x86_64-pc-windows-gnu` against our synthetic DLL shims (esp. `rand` os_rng/`BCryptGenRandom`, `image`, `futures` — expected OK; `windows` crate must be avoided in the patched graph).
 - **Next task:** **M5** — boot real `rustyfiles` to replace the frozen Slint bring-up shell.
+
+## M5 bridge (2026-12-23) — real upstream hypertask compiles on rf-gpui bridge
+
+- `crates/rf_bridge/gpui_platform_windows`: same-crate-name Rust-os platform
+  backend (SSDT 65–72 surfaces, `swash` + OFL Inter/JetBrains Mono text,
+  CPU `Scene` rasterizer, synthetic HWND for `raw-window-handle`) fixed
+  against the exact rf-gpui `554c317` trait signatures; `gpui_renderer_d3d11`
+  is a CPU stub (no D3D11/WARP/DirectWrite/COM/accesskit). Patching uses a
+  `[patch."https://github.com/gelenmedya/rf-gpui"]` table because
+  `[patch.crates-io]` does not reach path deps inside a git workspace.
+- `apps/taskmon`: verbatim upstream `.ref/hypertask` with branding-only
+  patches (`Task Monitor`, `taskmon`); builds as real PE32+ (35 MB,
+  `x86_64-pc-windows-gnu`, crt-static) — 272 audited imports. `ldr` shim
+  now covers the full IAT (25 DLLs) with honest NULL/0 stubs for
+  unexercised Win32/COM/D3D11 services.
+- CI parity: 612 host tests; kernel release + UEFI bootloader exit 0.
+  Headless boot: M1→M2→M3→M4-PASS, desktop online.
+- **Runtime blockers (honest, not faked):** (1) kernel launch harness
+  mapping 25 shim DLLs into a PEB/TEB process; (2) windows-crate Win32
+  services in the shim (registry, PDH, COM, D3D11/dcomp — honest errors
+  only); (3) gpui surface input end-to-end in QEMU; (4) rustyfiles build
+  not yet attempted. `shell_ui` remains frozen.
