@@ -210,51 +210,70 @@ pub struct MousePacket {
     pub middle: bool,
 }
 
-/// PS/2 mouse packet decoder (3-byte packets, bit3 sync).
-#[derive(Clone, Copy, Debug, Default)]
+/// PS/2 mouse packet decoder (bit3 sync). Packet length is 3 for a
+/// standard mouse (device ID 0x00) or 4 for IntelliMouse wheel mode
+/// (device ID 0x03); the kernel sets it from the `0xF2` ID query at
+/// enable time so the parser always matches the device.
+#[derive(Clone, Copy, Debug)]
 pub struct MouseState {
-    buf: [u8; 3],
+    buf: [u8; 4],
     pos: usize,
+    packet_len: usize,
+}
+
+impl Default for MouseState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MouseState {
     pub const fn new() -> Self {
         Self {
-            buf: [0; 3],
+            buf: [0; 4],
             pos: 0,
+            packet_len: 3,
         }
     }
 
-    /// Feed one byte; returns a packet on the third byte.
+    /// Set the expected packet length (3 or 4); resets sync state.
+    pub fn set_packet_len(&mut self, len: usize) {
+        if len == 3 || len == 4 {
+            self.packet_len = len;
+            self.pos = 0;
+        }
+    }
+
+    pub fn packet_len(&self) -> usize {
+        self.packet_len
+    }
+
+    /// Feed one byte; returns a packet on the last byte.
     /// Out-of-sync bytes (bit3 clear when expecting byte 0) are
-    /// dropped and resynced. Overflow bytes (byte0 bits 6/7) make the
-    /// displacement meaningless: the deltas are zeroed (button state is
-    /// still reported) so a fast flick can never wrap the cursor or
-    /// jump it across the screen.
+    /// discarded and the decoder stays at pos 0 until a valid sync
+    /// byte arrives. Overflow packets (byte0 bits 6/7 set) are
+    /// dropped whole: neither motion nor button state from an
+    /// overflowed packet is ever reported, so a fast flick can never
+    /// wrap the cursor or synthesize a phantom button edge. A real
+    /// button held through an overflow re-reports on the next packet.
     pub fn feed(&mut self, byte: u8) -> Option<MousePacket> {
         if self.pos == 0 && byte & 0x08 == 0 {
             return None; // resync: wait for a valid first byte
         }
         self.buf[self.pos] = byte;
         self.pos += 1;
-        if self.pos < 3 {
+        if self.pos < self.packet_len {
             return None;
         }
         self.pos = 0;
         let b0 = self.buf[0];
-        let overflow = b0 & 0xC0 != 0;
+        if b0 & 0xC0 != 0 {
+            return None; // overflow: drop packet, emit nothing
+        }
         let sign_x = if b0 & 0x10 != 0 { -256 } else { 0 };
         let sign_y = if b0 & 0x20 != 0 { -256 } else { 0 };
-        let dx = if overflow {
-            0
-        } else {
-            sign_x + self.buf[1] as i32
-        };
-        let dy = if overflow {
-            0
-        } else {
-            -(sign_y + self.buf[2] as i32) // screen Y is inverted
-        };
+        let dx = sign_x + self.buf[1] as i32;
+        let dy = -(sign_y + self.buf[2] as i32); // screen Y is inverted
         Some(MousePacket {
             dx,
             dy,
@@ -296,7 +315,8 @@ const BUTTON_EDGE_CAP: usize = 32;
 /// legitimate `(0, 0, buttons=0)` edge is distinguishable from an
 /// empty slot. When full, the oldest edges are dropped (the
 /// consumer drains every iteration; overflow only happens while no
-/// consumer runs, e.g. the legacy desktop).
+/// consumer runs, e.g. the legacy desktop). Packing:
+/// `valid<<63 | y:i16<<24 | x:i16<<8 | buttons`.
 pub struct ButtonEdgeQueue {
     cells: [core::sync::atomic::AtomicU64; BUTTON_EDGE_CAP],
     head: core::sync::atomic::AtomicU32,
@@ -314,11 +334,14 @@ impl ButtonEdgeQueue {
     }
 
     /// Record a button-state transition. Never blocks; overwrites
-    /// the oldest unconsumed edge when full.
+    /// the oldest unconsumed edge when full. Coordinates saturate to
+    /// i16 (screen space is 0..=65535; negatives clamp at the edges)
+    /// and sign-extend on pop, so no stale sign bits can alias into a
+    /// phantom position.
     pub fn push(&self, edge: ButtonEdge) {
-        let packed = (edge.buttons as u64)
-            | (((edge.x as u32) as u64) << 8)
-            | (((edge.y as u32) as u64) << 32)
+        let packed = (edge.buttons as u64 & 0xFF)
+            | (((edge.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as u64) << 8)
+            | (((edge.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as u64) << 24)
             | (1u64 << 63);
         let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
         self.cells[(head % BUTTON_EDGE_CAP as u32) as usize].store(
@@ -348,10 +371,10 @@ impl ButtonEdgeQueue {
         }
         Some(ButtonEdge {
             buttons: packed as u8,
-            x: ((packed >> 8) & 0x00FF_FFFF) as u32 as i32,
-            // x occupies bits 8..31 (24 bits); y bits 32..62 (31
-            // bits — bit 63 is the valid flag).
-            y: ((packed >> 32) & 0x7FFF_FFFF) as u32 as i32,
+            // x occupies bits 8..23, y bits 24..39 (i16 each,
+            // sign-extended); bit 63 is the valid flag.
+            x: ((packed >> 8) as u16) as i16 as i32,
+            y: ((packed >> 24) as u16) as i16 as i32,
         })
     }
 
@@ -567,22 +590,173 @@ mod tests {
     }
 
     #[test]
-    fn mouse_overflow_zeroes_deltas() {
-        // X overflow (byte0 bit6): deltas discarded, stream stays in sync.
+    fn mouse_overflow_packets_are_dropped_wholly() {
+        // X overflow (byte0 bit6): whole packet dropped, no packet emitted.
         let mut m = MouseState::new();
         assert_eq!(m.feed(0x48), None); // 0b0100_1000: X-overflow + sync
         assert_eq!(m.feed(0x7F), None);
-        let p = m.feed(0x7F).unwrap();
-        assert_eq!(p.dx, 0);
-        assert_eq!(p.dy, 0);
-        assert!(!p.left && !p.right && !p.middle);
-        // Y overflow (byte0 bit7): buttons still reported.
+        assert_eq!(m.feed(0x7F), None); // overflow packet: nothing emitted
+        // Y overflow with left-button bit set: also dropped whole —
+        // button transitions from overflowed packets never fire.
         let mut m = MouseState::new();
         assert_eq!(m.feed(0x89), None); // 0b1000_1001: Y-overflow + sync + left
         assert_eq!(m.feed(0x55), None);
-        let p = m.feed(0x55).unwrap();
-        assert_eq!(p.dx, 0);
-        assert_eq!(p.dy, 0);
+        assert_eq!(m.feed(0x55), None);
+        // Stream resyncs: next clean packet decodes normally.
+        assert_eq!(m.feed(0x08), None);
+        assert_eq!(m.feed(0x01), None);
+        let p = m.feed(0x02).unwrap();
+        assert_eq!((p.dx, p.dy), (1, -2));
+        assert!(!p.left && !p.right && !p.middle);
+    }
+
+    /// Kernel-drain simulation: feed bytes through the decoder and
+    /// record a button edge only on a validated transition (the same
+    /// rule `ps2_drain_mouse` applies). Returns the edge count.
+    fn drain_edges(m: &mut MouseState, q: &ButtonEdgeQueue, bytes: &[u8]) -> usize {
+        let mut prev: u8 = 0;
+        let mut n = 0;
+        for &b in bytes {
+            if let Some(p) = m.feed(b) {
+                let btns = (p.left as u8) | ((p.right as u8) << 1) | ((p.middle as u8) << 2);
+                if btns != prev {
+                    q.push(ButtonEdge { buttons: btns, x: 0, y: 0 });
+                    prev = btns;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn thousand_movement_packets_emit_zero_button_edges() {
+        // 1500 movement-only packets with varied signed deltas,
+        // injected dropped bytes mid-packet, garbage bytes, and
+        // overflow packets interleaved: ZERO button edges must fire.
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut seed: u32 = 0x1234_5678;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        // Movement bytes are drawn from values that cannot alias as a
+        // packet header with button bits set: a byte that could be
+        // misread as byte0 after a drop either fails the bit3 sync
+        // check or carries overflow bits (dropped whole). (The
+        // remaining alias class — dx ≡ 8..=15 mod 256 coinciding with
+        // a dropped byte — is a known PS/2 protocol residual; the
+        // cli-bracketed drains in the kernel exist to prevent drops.)
+        let safe = |v: u8| v & 0x08 == 0 || v & 0xC0 != 0;
+        let mut pick = |next: &mut dyn FnMut() -> u8, zero: i32| -> i32 {
+            loop {
+                let d = (next() as i32) - 128;
+                let wire = if zero == 0 { d } else { -d };
+                if safe(wire.rem_euclid(256) as u8) {
+                    return d;
+                }
+            }
+        };
+        for i in 0..1500u32 {
+            let dx = pick(&mut next, 0);
+            let dy = pick(&mut next, 1);
+            // byte0: sync bit3 set, sign bits from deltas, buttons 0.
+            let mut b0: u8 = 0x08;
+            if dx < 0 {
+                b0 |= 0x10;
+            }
+            if dy > 0 {
+                // wire Y is inverted: positive screen dy needs sign bit
+                b0 |= 0x20;
+            }
+            let bx = dx.rem_euclid(256) as u8;
+            let by = (-dy).rem_euclid(256) as u8;
+            match i % 10 {
+                3 => {
+                    // dropped byte mid-packet: byte2 never sent
+                    bytes.push(b0);
+                    bytes.push(bx);
+                }
+                7 => {
+                    // overflow packet (X-overflow bit) with junk deltas
+                    bytes.push(b0 | 0x40);
+                    bytes.push(0xFF);
+                    bytes.push(0xFF);
+                }
+                9 => {
+                    // garbage byte before the packet (sync must skip it)
+                    bytes.push(0x00);
+                    bytes.push(b0);
+                    bytes.push(bx);
+                    bytes.push(by);
+                }
+                _ => {
+                    bytes.push(b0);
+                    bytes.push(bx);
+                    bytes.push(by);
+                }
+            }
+        }
+        let mut m = MouseState::new();
+        let q = ButtonEdgeQueue::new();
+        assert_eq!(drain_edges(&mut m, &q, &bytes), 0);
+        assert_eq!(q.pop(), None);
+        // Sync recovered: a clean packet still decodes.
+        assert_eq!(m.feed(0x08), None);
+        assert_eq!(m.feed(0x05), None);
+        let p = m.feed(0x03).unwrap();
+        assert_eq!((p.dx, p.dy), (5, -3));
+    }
+
+    #[test]
+    fn intellimouse_four_byte_packets() {
+        let mut m = MouseState::new();
+        m.set_packet_len(4);
+        assert_eq!(m.packet_len(), 4);
+        assert_eq!(m.feed(0x09), None); // sync + left
+        assert_eq!(m.feed(0x0A), None);
+        assert_eq!(m.feed(0x0B), None);
+        let p = m.feed(0x7F).unwrap(); // wheel byte: ignored for motion/buttons
+        assert_eq!((p.dx, p.dy), (10, -11));
         assert!(p.left);
+        // Invalid lengths are rejected.
+        m.set_packet_len(5);
+        assert_eq!(m.packet_len(), 4);
+    }
+
+    #[test]
+    fn button_edge_negative_coords_roundtrip() {
+        let q = ButtonEdgeQueue::new();
+        q.push(ButtonEdge { buttons: 1, x: -5, y: -7 });
+        assert_eq!(
+            q.pop(),
+            Some(ButtonEdge { buttons: 1, x: -5, y: -7 })
+        );
+        q.push(ButtonEdge { buttons: 2, x: 1919, y: 1079 });
+        assert_eq!(
+            q.pop(),
+            Some(ButtonEdge { buttons: 2, x: 1919, y: 1079 })
+        );
+    }
+
+    #[test]
+    fn button_edge_wraparound_never_replays() {
+        // Interleaved push/pop across many wraparounds: strict FIFO,
+        // no stale edge ever replayed.
+        let q = ButtonEdgeQueue::new();
+        for i in 0..1000i32 {
+            q.push(ButtonEdge { buttons: 1, x: i, y: 0 });
+            assert_eq!(q.pop().unwrap().x, i);
+        }
+        assert_eq!(q.pop(), None);
+        // Burst past capacity, then drain: survivors are the newest
+        // CAP edges in order, each exactly once.
+        for i in 0..(BUTTON_EDGE_CAP as i32 + 10) {
+            q.push(ButtonEdge { buttons: 1, x: i, y: 0 });
+        }
+        for expect in 10..(BUTTON_EDGE_CAP as i32 + 10) {
+            assert_eq!(q.pop().unwrap().x, expect);
+        }
+        assert_eq!(q.pop(), None);
     }
 }

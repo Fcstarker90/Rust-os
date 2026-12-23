@@ -230,8 +230,8 @@ def main(argv) -> int:
         # Headless monitor socket for automated screendump (connect with
         # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
         "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
-        # QMP socket for absolute pointer injection (HMP mouse_move
-        # is relative-only): input-send-event with abs coordinates.
+        # QMP socket kept for scripted monitor/QMP control; pointer
+        # injection is relative-only via HMP mouse_move (PS/2 path).
         "-qmp", "tcp:127.0.0.1:4446,server,nowait",
         "-drive", "if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd",
         "-drive", f"format=raw,file={esp_img},if=ide,index=0",
@@ -239,9 +239,9 @@ def main(argv) -> int:
         "-device", "virtio-blk-pci,drive=blk0",
         "-netdev", f"socket,id=n0,listen=:{NET_PORT}",
         "-device", "virtio-net-pci,netdev=n0",
-        # Absolute pointer for QMP input-send-event (scripted clicks).
-        "-device", "qemu-xhci",
-        "-device", "usb-tablet",
+        # No usb-tablet/xHCI: the guest drives PS/2 only (IRQ12 +
+        # cli-bracketed poll drains). A tablet device only splits host
+        # pointer events between two stacks the guest half-consumes.
         "-object", "filter-dump,id=f1,netdev=n0,file=target/net.pcap",
         "-serial", f"tcp:127.0.0.1:{SERIAL_PORT},server,nowait",
         "-debugcon", "file:target/boot-debug.log",

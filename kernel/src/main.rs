@@ -1209,6 +1209,30 @@ extern "C" fn kernel_tick_hook() {
             }
         }
     }
+    // Wake `NtDelayExecution` sleepers whose deadline has expired
+    // (plain state updates at DISPATCH, same contract as the watcher
+    // wake above; the sleeper re-checks its deadline on resume).
+    // SAFETY: M3_SLEEP_* + SCHEDULER are kernel statics; single CPU;
+    // IF=0 on the interrupt gate.
+    unsafe {
+        let scheduler = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        for slot in 0..32usize {
+            if (*core::ptr::addr_of!(M3_SLEEP_PARKED))[slot]
+                && (*core::ptr::addr_of!(M3_SLEEP_UNTIL))[slot] <= now
+            {
+                let id = sleep_id(slot);
+                if id != 0
+                    && matches!(
+                        scheduler.state_of(ke::ThreadId(id)),
+                        Ok(ke::scheduler::ThreadState::Blocked)
+                    )
+                {
+                    (*core::ptr::addr_of_mut!(M3_SLEEP_PARKED))[slot] = false;
+                    let _ = scheduler.wake(ke::ThreadId(id));
+                }
+            }
+        }
+    }
     // SAFETY: SCHEDULER is a kernel-owned static, single CPU; the tick
     // path is pure accounting (no allocation, no blocking) so it is
     // IRQ-safe. Interrupts are masked on gate entry (interrupt gate).
@@ -3845,17 +3869,59 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn delay_execution(&mut self, _alertable: bool, delay_ms: u64) -> ntabi::NtStatus {
-        let start_us = m3::qpc_microseconds();
-        let target_us = start_us.saturating_add(delay_ms.saturating_mul(1000));
-        // SAFETY: syscall context; cooperative yield to peers or hlt with IF=1.
-        unsafe {
-            while m3::qpc_microseconds() < target_us {
-                if !switch_to_ready_peer() {
+        if delay_ms == 0 {
+            return ntabi::NtStatus::SUCCESS;
+        }
+        // Park on the scheduler until the deadline tick (10 ms/tick);
+        // the LAPIC tick hook wakes expired sleepers. The previous
+        // RDTSC spin loop ran with the sleeper as the current thread,
+        // so the tick accountant charged every sleep tick to it
+        // (~49% phantom CPU for idle ring-3 apps).
+        let deadline = TICK_COUNT
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .saturating_add(delay_ms.div_ceil(10).max(1));
+        let cur = current_sched_id();
+        if cur == 0 {
+            // Kernel context (no scheduler slot): hlt-wait fallback.
+            let target_us =
+                m3::qpc_microseconds().saturating_add(delay_ms.saturating_mul(1000));
+            // SAFETY: syscall context; hlt with IF=1 wakes on timer IRQ.
+            unsafe {
+                while m3::qpc_microseconds() < target_us {
                     m3::syscall_idle_hlt();
                 }
             }
+            return ntabi::NtStatus::SUCCESS;
         }
-        ntabi::NtStatus::SUCCESS
+        // SAFETY: statics; syscall context (mirrors wait_on_address).
+        unsafe {
+            loop {
+                if TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed) >= deadline {
+                    return ntabi::NtStatus::SUCCESS;
+                }
+                core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+                if TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed) >= deadline {
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    return ntabi::NtStatus::SUCCESS;
+                }
+                let slot = sleep_slot(cur);
+                let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                let _ = sched.block(ke::ThreadId(cur));
+                (*core::ptr::addr_of_mut!(M3_SLEEP_PARKED))[slot] = true;
+                (*core::ptr::addr_of_mut!(M3_SLEEP_UNTIL))[slot] = deadline;
+                if !switch_to_ready_peer_locked(cur) {
+                    // No peer runnable: unpark and hlt until the next
+                    // tick, then re-evaluate the deadline.
+                    let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                    let _ = sched.wake(ke::ThreadId(cur));
+                    (*core::ptr::addr_of_mut!(M3_SLEEP_PARKED))[slot] = false;
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    m3::syscall_idle_hlt();
+                }
+                // Resumed (tick-hook wake or peer switch-back): loop
+                // re-checks the deadline before parking again.
+            }
+        }
     }
 
     fn wait_for_multiple_objects(
@@ -5546,6 +5612,35 @@ static mut M2_EXITED: [bool; 8] = [false; 8];
 /// threads 512..519 (indexed by futex_slot/futex_id).
 static mut M2_FUTEX_PARKED: [bool; 16] = [false; 16];
 static mut M2_FUTEX_ADDR: [u64; 16] = [0; 16];
+/// `NtDelayExecution` parking state (slot map below; the tick hook
+/// wakes expired sleepers). Parking instead of spinning keeps a
+/// sleeping thread's tick accounting at zero — the old RDTSC spin
+/// loop charged every sleep tick to the sleeper (~49% phantom CPU).
+static mut M3_SLEEP_PARKED: [bool; 32] = [false; 32];
+static mut M3_SLEEP_UNTIL: [u64; 32] = [0; 32];
+
+fn sleep_slot(tid: u32) -> usize {
+    if tid == 101 {
+        0
+    } else if (512..=519).contains(&tid) {
+        (tid - 511) as usize
+    } else if (1000..=1015).contains(&tid) {
+        (tid - 991) as usize
+    } else {
+        31
+    }
+}
+fn sleep_id(slot: usize) -> u32 {
+    if slot == 0 {
+        101
+    } else if (1..=8).contains(&slot) {
+        511 + slot as u32
+    } else if (9..=24).contains(&slot) {
+        991 + slot as u32
+    } else {
+        0
+    }
+}
 
 fn futex_slot(tid: u32) -> usize {
     if tid == 101 {
@@ -5599,7 +5694,10 @@ fn switch_to_ready_peer() -> bool {
     // SAFETY: statics; caller is in syscall context.
     unsafe {
         let cur = current_sched_id();
-        let peer = [101u32, 512, 513, 514, 515, 516, 517, 518, 519]
+        let peer = [
+            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 1000, 1001, 1002, 1003, 1004, 1005,
+            1006, 1007,
+        ]
             .iter()
             .copied()
             .find(|&c| {
@@ -5631,7 +5729,10 @@ fn switch_to_ready_peer() -> bool {
 fn switch_to_ready_peer_locked(cur: u32) -> bool {
     // SAFETY: statics; caller holds cli (wait_on_address).
     unsafe {
-        let peer = [101u32, 512, 513, 514, 515, 516, 517, 518, 519]
+        let peer = [
+            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 1000, 1001, 1002, 1003, 1004, 1005,
+            1006, 1007,
+        ]
             .iter()
             .copied()
             .find(|&c| {
@@ -9494,6 +9595,46 @@ fn ps2_mouse_enable() -> bool {
             PS2_CONFIGURING.store(false, core::sync::atomic::Ordering::Relaxed);
             return false;
         }
+        // Query the mouse device ID (port-2 0xD4 + 0xF2) BEFORE stream
+        // enable so the reply (ACK 0xFA + ID byte) cannot interleave
+        // with motion packets: ID 0x00 = standard 3-byte packets,
+        // 0x03 = IntelliMouse 4-byte (wheel) packets. The decoder's
+        // packet length is pinned to the reported ID. Response reads
+        // are bounded; on timeout we keep the 3-byte default and log it.
+        {
+            let mut mouse_id: u8 = 0;
+            let mut got_id = false;
+            if cmd(0xD4) && data(0xF2) {
+                let mut phase = 0u32; // 0 = await ACK, 1 = await ID
+                for _ in 0..200_000 {
+                    if read_ready() {
+                        let b = inb(0x60);
+                        if phase == 0 {
+                            if b == 0xFA {
+                                phase = 1;
+                            }
+                        } else {
+                            mouse_id = b;
+                            got_id = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let packet_len = if mouse_id >= 3 { 4 } else { 3 };
+            // SAFETY: MOUSE_STATE is a kernel static; PS2_CONFIGURING
+            // is set, so IRQ handlers are not draining concurrently.
+            unsafe {
+                (*core::ptr::addr_of_mut!(MOUSE_STATE)).set_packet_len(packet_len);
+            }
+            serial::write_str("PS2: mouse id query got=");
+            serial::write_u64_dec(got_id as u64);
+            serial::write_str(" id=");
+            serial::write_u64_hex(mouse_id as u64);
+            serial::write_str(" packet_len=");
+            serial::write_u64_dec(packet_len as u64);
+            serial::write_str("\n");
+        }
         // Stream-enable the mouse via port-2 command 0xD4 + data 0xF4
         // and verify the 0xFA ACK (pin 12 is still masked in the
         // IOAPIC here, so the IRQ handler cannot consume it). One
@@ -9703,6 +9844,28 @@ unsafe fn feed_compat_dik(byte: u8) {
         } else {
             (*core::ptr::addr_of_mut!(DI_KEYS))[dik as usize] = 0x80;
             (*core::ptr::addr_of_mut!(DI_KEYS_LATCHED))[dik as usize] = 0x80;
+        }
+    }
+}
+
+/// Poll-drain both PS/2 devices under a cli window (single-CPU
+/// mutual exclusion with the IRQ1/IRQ12 handlers, which share
+/// `MOUSE_STATE`/`KEYBOARD_STATE` and the 8042 data port). Without
+/// this, an IRQ12 handler firing mid-drain steals bytes between the
+/// status check and the data read in `poll_tagged`, desyncing packet
+/// framing and synthesizing phantom button edges during motion.
+fn ps2_poll_drain_cli() {
+    let flags: u64;
+    // SAFETY: save IF, mask during shared PS/2 decoder access, restore.
+    unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem));
+    }
+    ps2_drain_mouse(48);
+    ps2_drain_keyboard(16);
+    if flags & 0x200 != 0 {
+        // SAFETY: restoring caller's IF=1.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
         }
     }
 }
@@ -17749,12 +17912,19 @@ fn init_desktop_slint() -> ! {
     let mut pending_cycles: u64 = 0;
     let mut pending_dirty_px: u64 = 0;
     let mut pending_pos = (0i32, 0i32);
+    // Cursor present-cost trace is OFF by default: per-move serial
+    // writes poll the 16550 THR and stall the loop, starving PS/2
+    // drains during fast motion (8042 overruns desync packets).
+    // Flip to true only for deliberate present-cost profiling runs.
+    const SLINT_CURSOR_TRACE: bool = false;
 
     loop {
         let tick = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
         shell_ui::set_time_ms(tick.wrapping_mul(10));
-        ps2_drain_mouse(48);
-        ps2_drain_keyboard(16);
+        // cli-bracketed: IRQ12/IRQ1 handlers share the decoders and
+        // the 8042 port; unbracketed polls raced them byte-wise and
+        // produced phantom click bursts during motion.
+        ps2_poll_drain_cli();
 
         let cur = (
             MOUSE_X.load(core::sync::atomic::Ordering::Relaxed),
@@ -18198,7 +18368,9 @@ fn init_desktop_slint() -> ! {
                 pending_pos = cur;
             }
         }
-        if pending_cycles > 0 && (moved_since_log >= 300 || (!cursor_moved && moved_since_log > 0))
+        if SLINT_CURSOR_TRACE
+            && pending_cycles > 0
+            && (moved_since_log >= 300 || (!cursor_moved && moved_since_log > 0))
         {
             moved_since_log = 0;
             serial::write_str("SLINT: cursor x=");

@@ -388,13 +388,36 @@ fn main() {
             .expect("spawn HYPERSNIP.EXE");
     println!("HYPERTASK: launched concurrent HYPERSNIP.EXE pid={}", snip_pid);
 
-    // Keep HyperTask presented while HyperSnip captures it and writes C:\SNIP_M4.PNG
+    // Keep HyperTask presented while HyperSnip captures it and writes C:\SNIP_M4.PNG.
+    // Self-CPU instrumentation: sample our own kernel+user time before
+    // and after this idle wait; with scheduler parking in
+    // NtDelayExecution the measured % must be low single digits.
+    let own_pid = std::process::id();
+    let self_before = query_live_processes()
+        .iter()
+        .find(|p| p.pid == own_pid)
+        .map(|p| p.cpu_time)
+        .unwrap_or(0);
+    let t_before = Instant::now();
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(80));
         if std::fs::metadata("C:\\SNIP_M4.PNG").is_ok() {
             break;
         }
     }
+    let self_after = query_live_processes()
+        .iter()
+        .find(|p| p.pid == own_pid)
+        .map(|p| p.cpu_time)
+        .unwrap_or(0);
+    let elapsed_100ns = (t_before.elapsed().as_nanos() / 100).max(1) as u64;
+    let self_cpu_pct =
+        ((self_after.saturating_sub(self_before) as f64 / elapsed_100ns as f64) * 100.0).max(0.0);
+    println!(
+        "HYPERTASK-SELF: cpu_pct={:.2} elapsed_ms={} (idle snip-wait, BUSYWORK running)",
+        self_cpu_pct,
+        t_before.elapsed().as_millis()
+    );
 
     // 4. Terminate BUSYWORK.EXE using HyperTask's real PID-reuse CreateTime guard
     let h_kill = ntos_sys::open_process(0x0001 | 0x1000, wp.pid).expect("OpenProcess BUSYWORK");
