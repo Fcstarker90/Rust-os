@@ -31,6 +31,16 @@ cutscene/gameplay rendered by the `win32k::d3d8_sw` software D3D8 rasterizer
 `regions.alloc fail` (backface culling, frame-bound texture-eviction protection, and vertex
 lighting landed 2026-12-21 â€” see `STATE.md`; perspective-correct Z remains).
 
+## Stage 2 — Native User-Space Runtime (`ROADMAP_USERSPACE_APPS.md`)
+
+Running real Rust `std` and GPUI user-space applications natively on Rust-OS:
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M1** | User-mode SSE (`FXSAVE`/`OSFXSR`), lazy `MEM_COMMIT` demand paging (`S6`), preemptive dual ring-3 threads + blocking event sync (SSDT 43–46) | 🟢 **VERIFIED (`M1-PASS`, 2026-12-22)** |
+| **M2** | Real PE32+ loader + 7 synthetic Win64 shim DLLs (`ldr/src/shim.rs`, NASM `shim_bodies.asm`), real Win64 `PEB`/`TEB`/`RTL_USER_PROCESS_PARAMETERS`/TLS, SSDT 47–55 (`NtCreateThreadEx`, `NtTerminateThread`, `NtWaitForSingleObject`, `NtWaitOnAddress`/`NtWakeByAddress*` futex, `NtGetSystemTimeAsFileTime`, `NtResumeThread`/`NtSuspendThread`), and genuine Rust `std` PE32+ binary (`user_std_test.exe`: 1 MiB demand-paged `Vec`, `HashMap` + `ProcessPrng`, `println!`, dual `std::thread` + `Mutex`/`Condvar` + `thread_local!` + SSE, monotonic `Instant`, `std::fs::read_to_string(C:\HELLO.TXT)`, clean `ExitProcess(0)`) | 🟢 **VERIFIED (`M2-PASS`, 2026-12-23)** |
+| **M3** | `gpui-pre-windows` `gpui-ntos` CPU-mode backend + shared-memory compositor surfaces (`NtCreateSurface`/`NtPresentSurface`) + `NtQuerySystemInformation` | 📋 **Next** |
+
 ## Official Phase Plan (long-term direction)
 
 The project is organized into four official phases, executed top-down. Phase 2

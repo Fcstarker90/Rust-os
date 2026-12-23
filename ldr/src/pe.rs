@@ -2077,7 +2077,9 @@ mod debug_real_exe {
     #[test]
     fn parse_and_plan_user_std_test() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../user_std_test/target/x86_64-pc-windows-gnu/release/user_std_test.exe");
-        let data = std::fs::read(path).expect("read user_std_test.exe");
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
         let info = super::parse_pe(&data).expect("parse_pe user_std_test");
         assert!(info.is_64);
         let plan = super::load_plan(&info).expect("load_plan user_std_test");

@@ -87,22 +87,27 @@ and is **not** the Phase C/D target; Path 1 is.
 
 | Need | Repos | Rust-os status |
 |---|---|---|
-| Demand paging (S6) | all | In progress (VMM/VADs exist; paging not yet demand-driven) |
-| Preemptive threads + sync (S7) | all | Scheduler + primitives exist; user-mode threads pending |
-| FPU/SSE/AVX ctx (`FXSAVE`/`XSAVE`) + SSE user target | gpui, inalterm | **Gap** — kernel target is soft-float; user-space SSE triple needed |
+| Demand paging (S6) | all | ✅ **Done (M1, 2026-12-22)** — lazy `MEM_COMMIT` + silent `#PF` demand pager |
+| Preemptive threads + sync (S7) | all | ✅ **Done (M1/M2, 2026-12-23)** — `NtCreateThreadEx`/`NtTerminateThread`/`NtWaitForSingleObject` + `NtWaitOnAddress`/`NtWakeByAddress*` futex |
+| FPU/SSE/AVX ctx (`FXSAVE`/`XSAVE`) + SSE user target | gpui, inalterm | ✅ **Done (M1/M2)** — CR0/CR4 `OSFXSR`/`OSXMMEXCPT`, `FXSAVE`/`FXRSTOR`, `x86_64-nt-user.json` + `x86_64-pc-windows-gnu` |
 | Async I/O, pipes, ConPTY (S9) | inalterm | **Gap** — ConPTY is inalterm's core |
 | LFN, metadata, watchers, archives (S11) | rustyfiles | FAT32 8.3 only; LFN pending |
-| Real PE loader + `ProcessParameters` + std (S13) | all | Loader skeleton; std/ntdll/kernel32 stubs |
+| Real PE loader + `ProcessParameters` + std (S13) | all | ✅ **Done (M2, 2026-12-23, `M2-PASS`)** — 7 synthetic PE32+ shim DLLs, real Win64 `PEB`/`TEB`/`RTL_USER_PROCESS_PARAMETERS`/TLS, real Rust `std` PE32+ binary verified in QEMU |
 | TCP windowing, TLS/HTTP, AFD (S15) | hyperdownload, inalterm | VirtIO-Net + DHCP + UDP only |
-| `NtQuerySystemInformation(SystemProcessInformation)` + `#[repr(C)]` structs | hypertask | **Gap** — ABI_MAP addition required |
-| Shared-memory compositor surface + capture syscall | gpui, hypersnip | Snip captures GOP directly (kernel); user-space surface pending |
+| `NtQuerySystemInformation(SystemProcessInformation)` + `#[repr(C)]` structs | hypertask | **Next (M3)** — ABI_MAP addition queued |
+| Shared-memory compositor surface + capture syscall | gpui, hypersnip | **Next (M3)** — user-space surface syscalls queued |
 
 ## 5. Recommended bring-up order
 
-1. Minimal `std` + SSE user-space CLI binary on Rust-os (proves
-   S13 + FXSAVE + user target triple).
-2. `gpui-pre-windows` CPU-mode single-window smoke test via the
-   `gpui-ntos` backend (surface + input + timers only).
+1. ✅ **Done (`M1-PASS` 2026-12-22, `M2-PASS` 2026-12-23)** — Minimal `std` + SSE
+   user-space PE32+ binary (`user_std_test.exe`) verified end-to-end in QEMU:
+   1 MiB demand-paged `Vec`, `HashMap` + `ProcessPrng`, `println!`, dual
+   `std::thread` + `Mutex`/`Condvar` + `thread_local!` + SSE + `.join()`,
+   monotonic `Instant`, `std::fs::read_to_string(C:\HELLO.TXT)`, clean
+   `ExitProcess(0)` + leak-free teardown.
+2. 🚧 **Next (M3)** — `gpui-pre-windows` CPU-mode single-window smoke test via
+   the `gpui-ntos` backend (shared-memory surfaces + input + timers +
+   `NtQuerySystemInformation`).
 3. **HyperSnip + HyperTask** — smallest OS surfaces; prove
    screen capture, `NtQuerySystemInformation`, background
    threads, and CPU rendering in user space.
@@ -120,5 +125,5 @@ and is **not** the Phase C/D target; Path 1 is.
   screen-capture syscall for user-space snip.
 - ConPTY pipe pair + `NtReadFile`/`NtWriteFile` on pipe handles.
 
-Nothing in this roadmap is implemented yet; Phase C ships the
-Slint bring-up equivalents (see `STATE.md`).
+M1 (`M1-PASS`) and M2 (`M2-PASS`) are now complete and boot-verified;
+M3 (`gpui-ntos` + surfaces + `NtQuerySystemInformation`) is next (see `STATE.md`).
