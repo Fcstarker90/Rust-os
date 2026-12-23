@@ -467,6 +467,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_ke_ps(lapic_base);
                 init_ob_se();
                 init_syscalls(info.kernel_load_base, info.kernel_image_size);
+                init_m1();
                 init_m8(info.kernel_load_base);
                 init_m9(info.kernel_load_base);
                 init_m10(info.kernel_load_base);
@@ -1068,6 +1069,14 @@ unsafe fn scheduler_ctx(id: ke::ThreadId) -> *mut ke::context::KernelContext {
                 Some(t) => &mut t.context as *mut _,
                 None => core::ptr::null_mut(),
             },
+            201 => match &mut *core::ptr::addr_of_mut!(M1_THREAD_A) {
+                Some(t) => &mut t.context as *mut _,
+                None => core::ptr::null_mut(),
+            },
+            202 => match &mut *core::ptr::addr_of_mut!(M1_THREAD_B) {
+                Some(t) => &mut t.context as *mut _,
+                None => core::ptr::null_mut(),
+            },
             11 => match &mut *core::ptr::addr_of_mut!(WATCHER_THREAD) {
                 Some(t) => &mut t.context as *mut _,
                 None => core::ptr::null_mut(),
@@ -1077,9 +1086,19 @@ unsafe fn scheduler_ctx(id: ke::ThreadId) -> *mut ke::context::KernelContext {
     }
 }
 
-/// Kernel-stack top for a ring-3 thread id (101=A, 102=B).
+/// Kernel-stack top for a ring-3 thread id (101=A, 102=B, 201/202=M1).
 fn user_kernel_stack_top(id: u32) -> u64 {
     match id {
+        202 => {
+            (core::ptr::addr_of!(M1_STACK_B) as u64
+                + core::mem::size_of::<UserThreadStack>() as u64)
+                & !0xF
+        }
+        201 => {
+            (core::ptr::addr_of!(M1_STACK_A) as u64
+                + core::mem::size_of::<UserThreadStack>() as u64)
+                & !0xF
+        }
         102 => {
             (core::ptr::addr_of!(USER_THREAD_STACK_B) as u64
                 + core::mem::size_of::<UserThreadStack>() as u64)
@@ -1112,7 +1131,7 @@ fn arm_user_resume(id: u32) {
     let target = {
         // SAFETY: scheduler static, single-CPU contexts.
         let sched = unsafe { &*core::ptr::addr_of!(SCHEDULER) };
-        [101u32, 102]
+        [101u32, 102, 201, 202]
             .iter()
             .find(|&&c| {
                 c != id
@@ -1205,7 +1224,7 @@ extern "C" fn kernel_tick_hook() {
                 hal::cpu::send_eoi();
                 // M14: ring-3 target needs its RSP0 + terminate-resume
                 // armed before the switch (delivery stack + peer exit).
-                if to.to_u32() == 101 || to.to_u32() == 102 {
+                if matches!(to.to_u32(), 101 | 102 | 201 | 202) {
                     arm_user_resume(to.to_u32());
                 }
                 ke::context::context_switch_from_irq(old, new);
@@ -2157,10 +2176,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
             return ntabi::NtStatus::ACCESS_DENIED;
         }
         // SAFETY: VM_REGIONS/FRAME_ALLOCATOR statics; single-CPU
-        // syscall context. Committed regions get real pages mapped
-        // one frame at a time in the active process CR3 (reusing freed
-        // frames LIFO with no parallel tracking cap); MEM_RELEASE
-        // unmaps via the page table and returns each frame.
+        // syscall context. M1/S6 demand paging: MEM_COMMIT records
+        // the committed reservation WITHOUT mapping pages — the
+        // #PF demand-pager hook (hal::cpu::DEMAND_PAGER_HOOK)
+        // allocates a zeroed frame and maps it on first touch.
+        // MEM_RELEASE unmaps via the page table and returns frames.
         unsafe {
             let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
             let base_in = if req.base == 0 { None } else { Some(req.base) };
@@ -2170,56 +2190,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     return s;
                 }
             };
-            if req.alloc_type & nt::vm::alloc_type::MEM_COMMIT == 0 {
-                req.base = base;
-                req.size = size;
-                return ntabi::NtStatus::SUCCESS;
-            }
-            let pages = (size + 4095) / 4096;
-            let is_fresh_reserve = req.alloc_type & nt::vm::alloc_type::MEM_RESERVE != 0;
-            let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
-            let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
-            let mapper = mm::Mapper::new(root);
-            let mut pt_log = FrameLog::new();
-            let flags = alloc_page_flags(req.protect);
-            let mut map_err: Option<ntabi::NtStatus> = None;
-            let mut mapped_count = 0u64;
-            for page in 0..pages {
-                let va = base + page * 4096;
-                if !is_fresh_reserve && mapper.translate(&mut IdentityPhysMem, va).is_some() {
-                    continue;
-                }
-                let phys = match allocator.alloc_frame() {
-                    Ok(p) => p,
-                    Err(s) => {
-                        map_err = Some(s);
-                        break;
-                    }
-                };
-                // SAFETY: freshly allocated exclusive frame; zero via direct map
-                // (runs under process CR3, which omits the identity window).
-                core::ptr::write_bytes(phys_to_va(phys) as *mut u8, 0, 4096);
-                let mut source = || alloc_logged_frame(&mut pt_log);
-                if let Err(s) = mapper.map(&mut IdentityPhysMem, &mut source, va, phys, flags) {
-                    let _ = allocator.free_frame(phys);
-                    map_err = Some(s);
-                    break;
-                }
-                mapped_count = page + 1;
-            }
-            if let Some(s) = map_err {
-                if is_fresh_reserve {
-                    for page in 0..mapped_count {
-                        let va = base + page * 4096;
-                        if let Ok(phys) = mapper.unmap(&mut IdentityPhysMem, va) {
-                            invlpg_va(va);
-                            let _ = allocator.free_frame(phys);
-                        }
-                    }
-                    let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
-                }
-                return s;
-            }
             req.base = base;
             req.size = size;
             ntabi::NtStatus::SUCCESS
@@ -2945,6 +2915,195 @@ impl nt::ssdt::SysServices for KernelSysServices {
             if let Some(n) = compat_next_runnable(cur) {
                 *core::ptr::addr_of_mut!(COMPAT_WAITER) = cur;
                 compat_switch_to(n);
+            }
+        }
+    }
+
+    fn m1_done(&mut self, id: u32, code: u32) -> ntabi::NtStatus {
+        // SAFETY: syscall context; statics; single CPU.
+        unsafe {
+            serial::write_str("M1: thread ");
+            serial::write_u64_dec(id as u64);
+            serial::write_str(" exit code=");
+            serial::write_u64_hex(code as u64);
+            serial::write_str("\n");
+            match id {
+                201 => M1_EXIT_A.store(code, core::sync::atomic::Ordering::Release),
+                202 => M1_EXIT_B.store(code, core::sync::atomic::Ordering::Release),
+                _ => {}
+            }
+            let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+            let _ = sched.block(ke::ThreadId(id));
+            let peer = if id == 201 { 202 } else { 201 };
+            let peer_done = if peer == 201 {
+                M1_EXIT_A.load(core::sync::atomic::Ordering::Acquire) != 0
+            } else {
+                M1_EXIT_B.load(core::sync::atomic::Ordering::Acquire) != 0
+            };
+            if !peer_done {
+                // Keep scheduler.current coherent before the raw
+                // switch (tick accounting + m1_done id lookup).
+                let _ = sched.switch_to(ke::ThreadId(peer));
+                arm_user_resume(peer);
+                // The peer may never have entered (first entry
+                // consumed its prepare_initial_stack frame already
+                // if it did): rebuild a fresh entry frame on the
+                // peer's kernel stack so the switch-in `ret` lands
+                // in the trampoline again.
+                let peer_slot = if peer == 201 {
+                    &mut *core::ptr::addr_of_mut!(M1_THREAD_A)
+                } else {
+                    &mut *core::ptr::addr_of_mut!(M1_THREAD_B)
+                };
+                if let Some(pt) = peer_slot.as_mut() {
+                    let stack = if peer == 201 {
+                        &mut *core::ptr::addr_of_mut!(M1_STACK_A)
+                    } else {
+                        &mut *core::ptr::addr_of_mut!(M1_STACK_B)
+                    };
+                    let start = if peer == 201 {
+                        &*core::ptr::addr_of!(M1_START_A)
+                    } else {
+                        &*core::ptr::addr_of!(M1_START_B)
+                    };
+                    if let Ok(rsp) = ke::context::prepare_initial_stack(
+                        &mut stack.0,
+                        user_entry_trampoline as *const core::ffi::c_void as u64,
+                        start as *const UserStartInfo as u64,
+                    ) {
+                        pt.context.rsp = rsp;
+                        pt.context.rip = user_entry_trampoline as *const core::ffi::c_void as u64;
+                        pt.context.cr3 = start.cr3;
+                        pt.context.gs_base = nt::entry::cpu_area_va();
+                    }
+                }
+                let new = scheduler_ctx(ke::ThreadId(peer));
+                let old = scheduler_ctx(ke::ThreadId(id));
+                if !new.is_null() && !old.is_null() {
+                    CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
+                    ke::context::context_switch(old, new);
+                }
+            } else {
+                // Both done: return to the harness.
+                let old = scheduler_ctx(ke::ThreadId(id));
+                if !old.is_null() {
+                    ke::context::context_switch(old, core::ptr::addr_of!(M1_HARNESS_CONTEXT));
+                }
+            }
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn m1_create_event(
+        &mut self,
+        manual_reset: bool,
+        initial_state: bool,
+        out_handle: &mut u32,
+    ) -> ntabi::NtStatus {
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            if M1_EVENT_CREATED.load(core::sync::atomic::Ordering::Relaxed) {
+                return ntabi::NtStatus::CONFLICTING_ADDRESSES;
+            }
+            *core::ptr::addr_of_mut!(M1_EVENT) = ke::sync::Event::new(manual_reset, initial_state);
+            *core::ptr::addr_of_mut!(M1_EVENT_QUEUE) = ke::sync::WaitQueue::new();
+            M1_EVENT_CREATED.store(true, core::sync::atomic::Ordering::Release);
+            *out_handle = 0x5001;
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn m1_set_event(&mut self, handle: u64) -> ntabi::NtStatus {
+        if handle != 0x5001 || !M1_EVENT_CREATED.load(core::sync::atomic::Ordering::Relaxed) {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        }
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let ev = &mut *core::ptr::addr_of_mut!(M1_EVENT);
+            if !ev.set() {
+                return ntabi::NtStatus::SUCCESS; // already signaled
+            }
+            let q = &mut *core::ptr::addr_of_mut!(M1_EVENT_QUEUE);
+            if let Some(wid) = q.signal_one() {
+                let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                if sched.wake(ke::ThreadId(wid)).is_ok() {
+                    let _ = sched.switch_to(ke::ThreadId(wid));
+                    if matches!(wid, 201 | 202) {
+                        arm_user_resume(wid);
+                    }
+                    let old = scheduler_ctx({
+                        let sched = &*core::ptr::addr_of!(SCHEDULER);
+                        ke::ThreadId(sched.current().map(|t| t.to_u32()).unwrap_or(0))
+                    });
+                    let new = scheduler_ctx(ke::ThreadId(wid));
+                    if !old.is_null() && !new.is_null() {
+                        CURRENT_USER_ID.store(wid, core::sync::atomic::Ordering::Relaxed);
+                        ke::context::context_switch(old, new);
+                    }
+                }
+            }
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn m1_wait_event(&mut self, handle: u64, timeout_ms: u32) -> ntabi::NtStatus {
+        if handle != 0x5001 || !M1_EVENT_CREATED.load(core::sync::atomic::Ordering::Relaxed) {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        }
+        // Park until signaled or the deadline passes (tick = 10 ms).
+        let deadline = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+            + (timeout_ms as u64 / 10).max(1);
+        loop {
+            // SAFETY: syscall context; cli across check/enqueue/
+            // block/switch (no lost wakeup).
+            unsafe {
+                core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+                let ev = &mut *core::ptr::addr_of_mut!(M1_EVENT);
+                if matches!(
+                    ev.wait(hal::irq::Irql::PASSIVE_LEVEL),
+                    Ok(ke::sync::WaitOutcome::Signaled)
+                ) {
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    return ntabi::NtStatus::SUCCESS;
+                }
+                if TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed) >= deadline {
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    return ntabi::NtStatus::from_u32(0x102); // STATUS_TIMEOUT
+                }
+                let cur = {
+                    let sched = &*core::ptr::addr_of!(SCHEDULER);
+                    sched.current().map(|t| t.to_u32()).unwrap_or(0)
+                };
+                if cur == 0 {
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    return ntabi::NtStatus::INVALID_PARAMETER;
+                }
+                let q = &mut *core::ptr::addr_of_mut!(M1_EVENT_QUEUE);
+                let _ = q.enqueue(cur);
+                let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                let _ = sched.block(ke::ThreadId(cur));
+                let peer = if cur == 201 { 202 } else { 201 };
+                if matches!(
+                    sched.state_of(ke::ThreadId(peer)),
+                    Ok(ke::scheduler::ThreadState::Ready)
+                        | Ok(ke::scheduler::ThreadState::Running)
+                ) {
+                    let _ = sched.switch_to(ke::ThreadId(peer));
+                    arm_user_resume(peer);
+                    let old = scheduler_ctx(ke::ThreadId(cur));
+                    let new = scheduler_ctx(ke::ThreadId(peer));
+                    if !old.is_null() && !new.is_null() {
+                        CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
+                        ke::context::context_switch(old, new);
+                    }
+                } else {
+                    // No peer runnable: unblock self and poll again.
+                    let _ = sched.wake(ke::ThreadId(cur));
+                    core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                    core::hint::spin_loop();
+                }
             }
         }
     }
@@ -3840,6 +3999,35 @@ static mut USER_THREAD: Option<ps::Thread> = None;
 /// M14: second ring-3 thread (102) sharing the shell process CR3.
 static mut USER_THREAD_STACK_B: UserThreadStack = UserThreadStack([0; 16 * 1024]);
 static mut USER_THREAD_B: Option<ps::Thread> = None;
+/// M1: ring-3 demand-paging/SSE test threads (201=A, 202=B).
+/// M1 blocking event (single slot; handle 0x5001).
+static mut M1_EVENT: ke::sync::Event = ke::sync::Event::new(true, false);
+static mut M1_EVENT_QUEUE: ke::sync::WaitQueue = ke::sync::WaitQueue::new();
+static M1_EVENT_CREATED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// M1 exit tracking: per-thread exit code (0 = not exited).
+static M1_EXIT_A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static M1_EXIT_B: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Harness kernel context saved before the first switch into the
+/// M1 threads; m1_done switches back here when both are done.
+static mut M1_HARNESS_CONTEXT: ke::context::KernelContext = ke::context::KernelContext::empty();
+static mut M1_THREAD_A: Option<ps::Thread> = None;
+static mut M1_THREAD_B: Option<ps::Thread> = None;
+static mut M1_STACK_A: UserThreadStack = UserThreadStack([0; 16 * 1024]);
+static mut M1_STACK_B: UserThreadStack = UserThreadStack([0; 16 * 1024]);
+static mut M1_START_A: UserStartInfo = UserStartInfo {
+    entry_va: 0,
+    stack_top_va: 0,
+    cr3: 0,
+    teb_va: 0,
+};
+static mut M1_START_B: UserStartInfo = UserStartInfo {
+    entry_va: 0,
+    stack_top_va: 0,
+    cr3: 0,
+    teb_va: 0,
+};
 static mut SIBLING_START_B: UserStartInfo = UserStartInfo {
     entry_va: 0,
     stack_top_va: 0,
@@ -3904,6 +4092,51 @@ fn map_new_rw_page(root: u64, va: u64, flog: &mut FrameLog) {
             mm::PageFlags::user_data(),
         )
         .expect("map rw page");
+}
+
+/// M1/S6 demand-pager hook (hal::cpu::DEMAND_PAGER_HOOK): a user
+/// non-present #PF inside a committed-but-unmapped reservation
+/// gets a zeroed frame mapped at the faulting page with the
+/// reservation's protection; anything else (reserved-only,
+/// unmapped, guard) returns false -> user-fault teardown, never
+/// a kernel panic on a bad user pointer.
+/// # Safety invariants
+/// Called from the #PF handler at CPL0 with the faulting process
+/// CR3 active (single CPU, interrupts masked by the gate).
+extern "C" fn demand_pager_hook(address: u64, _error_code: u64) -> bool {
+    let page = address & !0xFFF;
+    // SAFETY: VM_REGIONS/FRAME_ALLOCATOR statics; #PF handler is
+    // the only concurrent accessor on this single CPU.
+    unsafe {
+        let regions = &*core::ptr::addr_of!(VM_REGIONS);
+        let Some((base, size, protect, committed)) = regions.find_containing(page) else {
+            return false;
+        };
+        if !committed || page < base || page + 4096 > base + size {
+            return false;
+        }
+        // Already mapped (spurious)? Nothing to do.
+        let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+        let mapper = mm::Mapper::new(root);
+        if mapper.translate(&mut IdentityPhysMem, page).is_some() {
+            return true;
+        }
+        let phys = match alloc_zeroed_frame() {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let mut flog = FrameLog::new();
+        let mut source = || alloc_logged_frame(&mut flog);
+        if mapper
+            .map(&mut IdentityPhysMem, &mut source, page, phys, alloc_page_flags(protect))
+            .is_err()
+        {
+            let _ = (*core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).free_frame(phys);
+            return false;
+        }
+        invlpg_va(page);
+        true
+    }
 }
 
 fn alloc_zeroed_frame() -> ntabi::KernelResult<u64> {
@@ -5903,6 +6136,212 @@ struct RamDiskData([u8; 4 * 1024 * 1024]);
 static mut RAMDISK_DATA: RamDiskData = RamDiskData([0; 4 * 1024 * 1024]);
 static mut IO_MANAGER: io::IoManager = io::IoManager::new();
 static mut DEVICE_REGISTRY: io::DeviceRegistry = io::DeviceRegistry::new();
+
+/// M1: ring-3 demand-paging + dual SSE threads + event sync.
+/// Loads the freestanding `usertest` ELF into a fresh process
+/// CR3, runs two threads (201=A, 202=B) through the iretq
+/// trampoline, and verifies exit codes + shared-page results
+/// from serial. Skips honestly when the ELF was not staged.
+fn init_m1() {
+    const ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/usertest.elf"));
+    if ELF.len() < 64 || &ELF[..4] != b"\x7fELF" {
+        serial::write_str("M1: usertest.elf not staged; skipping (build usertest first)\n");
+        return;
+    }
+    serial::write_str("M1: ring-3 demand-paging + SSE test start\n");
+    // SAFETY: single-CPU boot path; statics published here.
+    unsafe {
+        hal::cpu::set_demand_pager_hook(Some(demand_pager_hook));
+        let mut flog = FrameLog::new();
+        // Fresh CR3: clone the kernel half, fresh user half.
+        let root = alloc_logged_frame(&mut flog).expect("M1 PML4");
+        let kernel_pml4_phys = hal::cpu::read_cr3();
+        for i in 256..512u64 {
+            let entry = core::ptr::read_volatile((kernel_pml4_phys + i * 8) as *const u64);
+            core::ptr::write_volatile((root + i * 8) as *mut u64, entry);
+        }
+        serial::write_str("M1: CR3 cloned\n");
+        // Map ELF PT_LOAD segments at their p_vaddr.
+        let ehdr = &ELF[..64];
+        let entry_va = u64::from_le_bytes(ehdr[24..32].try_into().unwrap());
+        let phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap()) as usize;
+        let phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap()) as usize;
+        let mapper = mm::Mapper::new(root);
+        for i in 0..phnum {
+            let ph = &ELF[phoff + i * phentsize..phoff + (i + 1) * phentsize];
+            if u32::from_le_bytes(ph[0..4].try_into().unwrap()) != 1 {
+                continue; // PT_LOAD only
+            }
+            let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap()) as usize;
+            let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap()) as usize;
+            let p_memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(ph[4..8].try_into().unwrap());
+            let page_flags = if flags & 1 != 0 {
+                mm::PageFlags::user_code()
+            } else {
+                mm::PageFlags::user_data()
+            };
+            let first = p_vaddr & !0xFFF;
+            let last = (p_vaddr + p_memsz as u64 - 1) & !0xFFF;
+            let mut va = first;
+            while va <= last {
+                let phys = alloc_logged_frame(&mut flog).expect("M1 segment frame");
+                let mut source = || alloc_logged_frame(&mut flog);
+                mapper
+                    .map(&mut IdentityPhysMem, &mut source, va, phys, page_flags)
+                    .expect("M1 segment map");
+                // Copy file bytes for the overlapping page range.
+                let page_lo = va.max(p_vaddr);
+                let page_hi = (va + 4096).min(p_vaddr + p_filesz as u64);
+                if page_hi > page_lo {
+                    let src = &ELF[p_offset + (page_lo - p_vaddr) as usize..p_offset + (page_hi - p_vaddr) as usize];
+                    let dst = phys_to_va(phys) as *mut u8;
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add((page_lo - va) as usize), src.len());
+                }
+                va += 4096;
+            }
+        }
+        serial::write_str("M1: ELF mapped, entry=");
+        serial::write_u64_hex(entry_va);
+        serial::write_str("\n");
+        // Shared page (both threads see the same CR3).
+        let shared_va = 0x0000_0000_2000_0000u64;
+        let phys = alloc_logged_frame(&mut flog).expect("M1 shared frame");
+        core::ptr::write_bytes(phys_to_va(phys) as *mut u8, 0, 4096);
+        {
+            let mut source = || alloc_logged_frame(&mut flog);
+            mapper
+                .map(&mut IdentityPhysMem, &mut source, shared_va, phys, mm::PageFlags::user_data())
+                .expect("M1 shared map");
+        }
+        // Two user stacks + TEBs.
+        let mk_stack = |root: u64, va: u64, flog: &mut FrameLog| {
+            for page in 0..16u64 {
+                let phys = alloc_logged_frame(flog).expect("M1 stack frame");
+                let mut source = || alloc_logged_frame(flog);
+                mapper
+                    .map(&mut IdentityPhysMem, &mut source, va + page * 4096, phys, mm::PageFlags::user_data())
+                    .expect("M1 stack map");
+            }
+        };
+        mk_stack(root, 0x1000_0000_0000, &mut flog);
+        mk_stack(root, 0x1000_0001_0000, &mut flog);
+        let mut teb_va = [0u64; 2];
+        for (i, va) in [0x1000_0002_0000u64, 0x1000_0003_0000].iter().enumerate() {
+            let phys = alloc_logged_frame(&mut flog).expect("M1 teb frame");
+            core::ptr::write_bytes(phys_to_va(phys) as *mut u8, 0, 4096);
+            let mut source = || alloc_logged_frame(&mut flog);
+            mapper
+                .map(&mut IdentityPhysMem, &mut source, *va, phys, mm::PageFlags::user_data())
+                .expect("M1 teb map");
+            teb_va[i] = *va;
+        }
+        serial::write_str("M1: shared + stacks + tebs mapped\n");
+        // Publish ACTIVE_CR3 for the demand pager / alloc_vm.
+        ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
+        let process = &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
+        let mk_thread = |id: u32, stack_va: u64, start: &mut UserStartInfo, teb: u64, stack: &mut UserThreadStack, process: &mut ps::Process| {
+            start.entry_va = entry_va;
+            start.stack_top_va = (stack_va + 0x10000) & !0xF;
+            start.cr3 = root;
+            start.teb_va = teb;
+            let user_stack = core::slice::from_raw_parts_mut(
+                stack.0.as_mut_ptr(),
+                16 * 1024,
+            );
+            ps::Thread::create_kernel_thread(
+                ke::ThreadId(id),
+                process,
+                16,
+                user_entry_trampoline as *const core::ffi::c_void as u64,
+                start as *const UserStartInfo as u64,
+                user_stack,
+            )
+        };
+        let a = mk_thread(201, 0x1000_0000_0000, &mut *core::ptr::addr_of_mut!(M1_START_A), teb_va[0], &mut *core::ptr::addr_of_mut!(M1_STACK_A), process);
+        let b = mk_thread(202, 0x1000_0001_0000, &mut *core::ptr::addr_of_mut!(M1_START_B), teb_va[1], &mut *core::ptr::addr_of_mut!(M1_STACK_B), process);
+        *core::ptr::addr_of_mut!(M1_THREAD_A) = Some(a.expect("M1 thread A"));
+        *core::ptr::addr_of_mut!(M1_THREAD_B) = Some(b.expect("M1 thread B"));
+        let a_ref = core::ptr::addr_of_mut!(M1_THREAD_A).as_mut().unwrap().as_mut().unwrap();
+        let b_ref = core::ptr::addr_of_mut!(M1_THREAD_B).as_mut().unwrap().as_mut().unwrap();
+        a_ref.pin_fpu_state();
+        b_ref.pin_fpu_state();
+        a_ref.context.cr3 = root;
+        b_ref.context.cr3 = root;
+        // Seed GS_BASE with the CpuArea VA (trampoline entry
+        // invariant; see ke::context::KernelContext::gs_base).
+        a_ref.context.gs_base = nt::entry::cpu_area_va();
+        b_ref.context.gs_base = nt::entry::cpu_area_va();
+        // Scheduler registration (201/202, priority 16).
+        let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        serial::write_str("M1: add 201=");
+        serial::write_u64_hex(sched.add_thread(ke::ThreadId(201), 16, true).map(|_| 0).unwrap_or(1) as u64);
+        serial::write_str(" add 202=");
+        serial::write_u64_hex(sched.add_thread(ke::ThreadId(202), 16, true).map(|_| 0).unwrap_or(1) as u64);
+        serial::write_str(" mark201=");
+        serial::write_u64_hex(sched.mark_running(ke::ThreadId(201)).map(|_| 0).unwrap_or(1) as u64);
+        serial::write_str(" current=");
+        serial::write_u64_dec(sched.current().map(|t| t.to_u32() as u64).unwrap_or(u64::MAX));
+        serial::write_str("\n");
+        serial::write_str("M1: threads created, switching to A\n");
+        // Arm TSS RSP0 for ring-3 delivery (as the compat launch
+        // does) and publish the terminate-resume target.
+        {
+            let top = user_kernel_stack_top(201);
+            let slotv = hal::cpu::delivery_stack_value(top);
+            // SAFETY: per set_tss_stacks contract.
+            hal::cpu::set_tss_stacks(slotv, slotv, slotv, [slotv; 7]);
+        }
+        nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(M1_HARNESS_CONTEXT));
+        CURRENT_USER_ID.store(201, core::sync::atomic::Ordering::Relaxed);
+        // Switch from the harness context into thread A.
+        let harness_ctx = core::ptr::addr_of_mut!(M1_HARNESS_CONTEXT);
+        (*harness_ctx).cr3 = hal::cpu::read_cr3();
+        let a_ctx = &mut a_ref.context as *mut ke::context::KernelContext;
+        ke::context::context_switch(harness_ctx, a_ctx);
+        // Both threads exited (m1_done switched the last one back).
+        let ea = M1_EXIT_A.load(core::sync::atomic::Ordering::Acquire);
+        let eb = M1_EXIT_B.load(core::sync::atomic::Ordering::Acquire);
+        // Read the shared page via its physical frame (kernel
+        // direct map); `phys` still holds the shared frame here.
+        let sh_bytes = core::slice::from_raw_parts(phys_to_va(phys) as *const u8, 32);
+        let ev_handle = u32::from_le_bytes(sh_bytes[0..4].try_into().unwrap());
+        let a_ready = u32::from_le_bytes(sh_bytes[4..8].try_into().unwrap());
+        let a_checksum = u64::from_le_bytes(sh_bytes[8..16].try_into().unwrap());
+        let b_checksum = u64::from_le_bytes(sh_bytes[16..24].try_into().unwrap());
+        let a_sum = u64::from_le_bytes(sh_bytes[24..32].try_into().unwrap());
+        // Expected a_sum: sum over 512 pages of (0xA5A5_0000_0000_0000 | (page*4096 >> 12)).
+        let mut expected_sum: u64 = 0;
+        for page in 0..512u64 {
+            expected_sum = expected_sum.wrapping_add(0xA5A5_0000_0000_0000 | page);
+        }
+        let switches = SCHED_SWITCHES.load(core::sync::atomic::Ordering::Relaxed);
+        let pass = ea == 0xA1 && eb == 0xB2 && a_ready == 1 && a_sum == expected_sum && a_checksum != 0 && b_checksum != 0 && b_checksum != a_checksum;
+        serial::write_str("M1: exit A=");
+        serial::write_u64_hex(ea as u64);
+        serial::write_str(" B=");
+        serial::write_u64_hex(eb as u64);
+        serial::write_str(" event=");
+        serial::write_u64_dec(ev_handle as u64);
+        serial::write_str(" a_sum_ok=");
+        serial::write_u64_dec(if a_sum == expected_sum { 1 } else { 0 });
+        serial::write_str(" switches=");
+        serial::write_u64_dec(switches);
+        serial::write_str("\n");
+        if pass {
+            serial::write_str("M1-PASS: demand paging + dual SSE threads + event sync verified\n");
+        } else {
+            serial::write_str("M1-FAIL: see exit codes / sums above\n");
+        }
+        // Leave the scheduler clean for later smokes.
+        let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        let _ = sched.block(ke::ThreadId(201));
+        let _ = sched.block(ke::ThreadId(202));
+        let _ = sched.mark_running(ke::ThreadId(1));
+    }
+}
 
 /// M8 kernel init: RAM-disk device object + symlink, FAT32
 /// format/mount/create/read smoke, IRP dispatch read, partition

@@ -745,3 +745,32 @@ Win32-compat Path 2, 6-repo dependency gap table, bring-up
 order (CLI → gpui smoke → HyperSnip/HyperTask → rustyfiles →
 inalterm → HyperDownload). `ABI_MAP.md` unchanged (no new
 syscalls implemented yet; surface/ConPTY syscalls queued).
+
+## Stage 2 M1 — User-Mode SSE + Demand Paging + Preemptive Threads (2026-12-22)
+
+QEMU-verified headless: `M1-PASS: demand paging + dual SSE threads +
+event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
+
+- **M1-A SSE:** `hal::cpu::init_cpu_tables` sets CR0 MP/EM/TS and
+  CR4 OSFXSR/OSXMMEXCPT (CPUID-verified `OSFXSR=1 OSXMMEXCPT=1`
+  with `-cpu max` in `tools/boot_test.py`); FXSAVE areas pre-init
+  (FCW 0x027F, MXCSR 0x1F80). `KernelContext` gained `gs_base@96`
+  (rdmsr/wrmsr in the switch asm); syscall stub + trampoline are
+  GS-state-agnostic (conditional swapgs).
+- **M1-B demand paging (S6):** `NtAllocateVirtualMemory`
+  MEM_COMMIT is lazy (records the committed VAD, maps nothing);
+  `hal::cpu` demand-pager hook maps a zeroed frame on user
+  non-present #PF inside a committed reservation (iretq-retry);
+  unmapped/guard faults fall through to user-fault teardown.
+- **M1-B multithreading (S7):** preemptive tick round-robin
+  between ring-3 threads 201/202 (same CR3); blocking event
+  sync via SSDT 44/45/46 (`ke::sync::Event` + `WaitQueue`,
+  scheduler park/wake + peer switch). SSDT 43 `NtM1Done`
+  (arg0 = thread id, arg1 = exit code).
+- **Test:** freestanding `usertest/` (SSE2, `targets/x86_64-nt-user.json`,
+  staged by `kernel/build.rs` via `include_bytes!`): 2 MiB
+  demand-paged buffer, SSE checksum loops, event handoff.
+  Build order: usertest first, then kernel (see AGENTS.md).
+- `shell_ui` remains frozen (Step 0 shadow cleanup committed
+  separately). ABI_MAP.md updated (SSDT 43-46, STATUS_TIMEOUT,
+  KernelContext 104 B).

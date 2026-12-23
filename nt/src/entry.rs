@@ -61,6 +61,13 @@ pub unsafe fn set_terminate_resume(ctx: *mut KernelContext) {
     }
 }
 
+/// VA of the per-CPU area (IA32_GS_BASE in kernel mode). Used to
+/// seed ring-3 thread contexts' gs_base so the switch core
+/// restores the kernel GS base on first trampoline entry.
+pub fn cpu_area_va() -> u64 {
+    core::ptr::addr_of!(CPU_AREA) as u64
+}
+
 static mut CPU_AREA: CpuArea = CpuArea {
     kernel_stack_top: 0,
     kernel_load_base: 0,
@@ -104,10 +111,25 @@ fn to_kernel_va(runtime: u64) -> u64 {
 core::arch::global_asm!(
     ".global nt_syscall_entry",
     "nt_syscall_entry:",
+    // Save the user return address in rbx (callee-saved, survives
+    // dispatch). Probe GS_BASE with rdmsr (ecx) -- it clobbers
+    // rax (number) and rdx (arg1), so save both around it -- then
+    // swapgs only when GS_BASE is 0 (user). A thread preempted
+    // mid-syscall and resumed with a kernel GS_BASE must not be
+    // swapped twice.
+    "mov rbx, rcx",
+    "push rax",
+    "push rdx",
+    "mov ecx, 0xC0000101",
+    "rdmsr",
+    "test rax, rax",
+    "jne 1f",
     "swapgs",
+    "1:",
+    "pop rdx",
+    "pop rax",
     "mov gs:[16], rsp",
     "mov rsp, gs:[0]",
-    "push rcx",
     "push r11",
     "sub rsp, 80",
     // SysRequest at [rsp]: number@0, args@8..72 (8 pad bytes at +72).
@@ -129,9 +151,17 @@ core::arch::global_asm!(
     "call nt_dispatch_entry",
     "add rsp, 80",
     "pop r11",
-    "pop rcx",
     "mov rsp, gs:[16]",
+    // Probe GS_BASE into r8 (never clobber rbx, the saved user
+    // return address), then swap back only when GS_BASE is the
+    // kernel CpuArea.
+    "mov r8d, 0xC0000101",
+    "rdmsr",
+    "test rax, rax",
+    "jz 2f",
     "swapgs",
+    "2:",
+    "mov rcx, rbx",
     "sysretq",
 );
 

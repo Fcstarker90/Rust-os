@@ -1,0 +1,44 @@
+{
+  "arch": "x86_64",
+  "archive-format": "gnu",
+  "binary-format": "elf",
+  "cpu": "x86-64",
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+  "debuginfo-kind": "dwarf",
+  "dynamic-linking": false,
+  "env": "none",
+  "exe-suffix": "",
+  "features": "+cmpxchg16b,+sse,+sse2,+sse3,+lahfsahf",
+  "has-thread-local": false,
+  "is-like-windows": false,
+  "linker-flavor": "ld.lld",
+  "linker-is-gnu": true,
+  "llvm-target": "x86_64-unknown-none",
+  "max-atomic-width": 128,
+  "metadata": {
+    "description": "Rust-os ring-3 user-space target: SSE2 enabled, soft-float off, no_std ELF. Kernel stays soft-float/no-SSE.",
+    "standard_library_support": {
+      "default": [
+        "core"
+      ],
+      "supported": [
+        "core"
+      ]
+    },
+    "std": false,
+    "tier": 1
+  },
+  "no-default-libraries": true,
+  "os": "none",
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "requires-uwtable": false,
+  "split-debuginfo": "off",
+  "target-family": [],
+  "target-pointer-width": 64,
+  "crt-static-default": false,
+  "crt-static-respected": true,
+  "position-independent-executables": false,
+  "linker": "rust-lld",
+  "lld-flavor": "gnu"
+}

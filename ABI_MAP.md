@@ -66,6 +66,14 @@ User pointers are probed then copied **once** (see `nt/src/probe.rs`).
 | 36 | `NtGetCurrentDirectory` | `(OutBuf: *mut u8, Size: u32) -> required_len_with_nul` — internal: formats `C:\` + display cwd with backslashes; copies only if capacity suffices; returns needed length as status value (WinAPI semantics) | `nt/`, kernel services |
 | 37 | `NtCompatYield` | `() -> NtStatus` — internal: cooperative yield to next runnable compat thread | `nt/`, kernel services |
 | 38 | `NtResumeCompatThread` | `(Handle: u64) -> previous suspend count or -1` — internal: unsuspends; if resumed from suspended, immediately switches to it (waiter = caller) | `nt/`, kernel services |
+| 39 | `NtCreateEventCompat` | `(ManualReset: u32(bool), InitialState: u32(bool), *OutHandle: *mut u32) -> NtStatus` — internal: compat event table | `nt/`, kernel services |
+| 40 | `NtSetEventCompat` | `(Handle: u64, SetNotReset: u32(bool)) -> BOOL` — internal: signal compat event | `nt/`, kernel services |
+| 41 | `NtD3D8Op` | `(Args: [u64; 8]) -> u32 raw` — internal: D3D8 software-rasterizer op dispatch (see §3.17) | `nt/`, kernel services |
+| 42 | `NtCompatInput` | `(Kind: u32, Value: u64, Flags: u32) -> u32` — internal: compat keyboard/mouse injection | `nt/`, kernel services |
+| 43 | `NtM1Done` | `(ThreadId: u32, ExitCode: u32) -> !` — internal M1 ring-3 test harness exit: records the exit code, switches to the peer thread or back to the harness. Never returns | `nt/`, kernel services |
+| 44 | `NtM1CreateEvent` | `(ManualReset: u32(bool), InitialState: u32(bool), *OutHandle: *mut u32) -> NtStatus` — internal M1: single-slot `ke::sync::Event` (handle 0x5001); second create → `STATUS_CONFLICTING_ADDRESSES` | `nt/`, kernel services |
+| 45 | `NtM1SetEvent` | `(Handle: u64) -> NtStatus` — internal M1: signals the event, dequeues a parked waiter, wakes and switches to it | `nt/`, kernel services |
+| 46 | `NtM1WaitEvent` | `(Handle: u64, TimeoutMs: u32) -> NtStatus` — internal M1: parks the current thread on the event's `WaitQueue` (scheduler block + peer switch) until signaled (`STATUS_SUCCESS`) or deadline (`STATUS_TIMEOUT` 0x102) | `nt/`, kernel services |
 
 Template for new rows:
 
@@ -88,6 +96,7 @@ Implemented in `crates/ntabi` (`NtStatus` consts). Values are the canonical
 | `STATUS_BUFFER_TOO_SMALL` | `0xC0000023` | Caller buffer too small |
 | `STATUS_OBJECT_NAME_NOT_FOUND` | `0xC0000034` | Object name not found in namespace |
 | `STATUS_OBJECT_NAME_COLLISION` | `0xC0000035` | Object name already exists in directory (M5) |
+| `STATUS_TIMEOUT` | `0x0102` | Wait deadline elapsed (warning severity; used as raw value by `NtM1WaitEvent`) |
 | `STATUS_OBJECT_PATH_NOT_FOUND` | `0xC000003A` | Parent directory of object path does not exist (M5) |
 | `STATUS_INSUFFICIENT_RESOURCES` | `0xC000009A` | Insufficient system resources |
 | `STATUS_ACCESS_DENIED` | `0xC0000022` | Access denied by security check (M9) |
@@ -320,7 +329,7 @@ mapper walk and #PF decode.
 
 | Type | Repr | Size/Align | Contract |
 |---|---|---|---|
-| `KernelContext` | `#[repr(C)]` | 96/8 | rsp@0, rbp@8, rbx@16, rsi@24, rdi@32, r12@40, r13@48, r14@56, r15@64, rip@72, fp_state@80 (`*mut u8`, 512 B FXSAVE area or null), cr3@88 (0 = keep). Switch asm offsets 80/88 asserted |
+| `KernelContext` | `#[repr(C)]` | 104/8 | rsp@0, rbp@8, rbx@16, rsi@24, rdi@32, r12@40, r13@48, r14@56, r15@64, rip@72, fp_state@80 (`*mut u8`, 512 B FXSAVE area or null), cr3@88 (0 = keep), gs_base@96 (IA32_GS_BASE at switch-out; saved/restored by the switch asm via rdmsr/wrmsr 0xC000_0100). Switch asm offsets 80/88/96 asserted |
 | Initial thread stack frame | byte layout | 72 B @ rsp | ascending r15,r14,r13,r12,rdi=arg,rsi,rbx,rbp,rip=entry; rsp 16-aligned via `align_down(top-72,16)` |
 | `Teb` (subset) | `#[repr(C)]` | 104/8 (0x68) | ExceptionList@0x00, StackBase@0x08, StackLimit@0x10, Self@0x30, ClientId pid@0x40 tid@0x48, TlsPtr@0x58, PEB@0x60 — true Win64 offsets |
 | `Peb` (subset) | `#[repr(C)]` | 40/8 (0x28) | BeingDebugged@0x02, Mutant@0x04, ImageBase@0x10, Ldr@0x18, ProcessParameters@0x20 |

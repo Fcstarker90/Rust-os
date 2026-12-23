@@ -59,6 +59,14 @@ pub mod number {
     pub const SET_EVENT_COMPAT: u64 = 40;
     pub const D3D8_OP: u64 = 41;
     pub const COMPAT_INPUT: u64 = 42;
+    /// M1 ring-3 test harness exit: record `code`, switch back to
+    /// the harness kernel thread. Never returns.
+    pub const M1_DONE: u64 = 43;
+    /// M1 blocking event sync: create/set/wait (kernel ke::sync
+    /// Event + WaitQueue, scheduler park/wake).
+    pub const M1_CREATE_EVENT: u64 = 44;
+    pub const M1_SET_EVENT: u64 = 45;
+    pub const M1_WAIT_EVENT: u64 = 46;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -282,6 +290,21 @@ pub trait SysServices {
     fn exit_compat_thread(&mut self, code: u32) -> !;
     /// Cooperatively yield to another runnable compat thread (SSDT 37).
     fn compat_yield(&mut self);
+    /// M1 test thread exit (SSDT 43): never returns. arg0 = the
+    /// exiting thread id (201/202), arg1 = exit code.
+    fn m1_done(&mut self, id: u32, code: u32) -> NtStatus;
+    /// M1 event create (SSDT 44): writes a handle via `out_handle`.
+    fn m1_create_event(
+        &mut self,
+        manual_reset: bool,
+        initial_state: bool,
+        out_handle: &mut u32,
+    ) -> NtStatus;
+    /// M1 event set (SSDT 45): wakes a parked waiter if any.
+    fn m1_set_event(&mut self, handle: u64) -> NtStatus;
+    /// M1 event wait (SSDT 46): parks the current thread until
+    /// signaled or `timeout_ms` elapses.
+    fn m1_wait_event(&mut self, handle: u64, timeout_ms: u32) -> NtStatus;
     /// Resume a suspended compat thread (SSDT 38): returns the
     /// previous suspend count, or u32::MAX on error.
     fn resume_compat_thread(&mut self, handle: u64) -> u32;
@@ -395,6 +418,10 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::SET_EVENT_COMPAT, handle_set_event_compat);
     table.register(number::D3D8_OP, handle_d3d8_op);
     table.register(number::COMPAT_INPUT, handle_compat_input);
+    table.register(number::M1_DONE, handle_m1_done);
+    table.register(number::M1_CREATE_EVENT, handle_m1_create_event);
+    table.register(number::M1_SET_EVENT, handle_m1_set_event);
+    table.register(number::M1_WAIT_EVENT, handle_m1_wait_event);
     table
 }
 
@@ -950,6 +977,31 @@ fn handle_set_event_compat(request: &SysRequest, services: &mut dyn SysServices)
 
 fn handle_d3d8_op(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     NtStatus::from_u32(services.d3d8_op(request.args) as u32)
+}
+
+fn handle_m1_done(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.m1_done(request.arg(0) as u32, request.arg(1) as u32)
+}
+
+fn handle_m1_create_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // (ManualReset, InitialState, *OutHandle) -> NtStatus.
+    let mut handle: u32 = 0;
+    let st = services.m1_create_event(request.arg(0) != 0, request.arg(1) != 0, &mut handle);
+    if !st.is_success() {
+        return st;
+    }
+    match crate::probe::write_user_value(services.user_mem(), request.arg(2), handle) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_m1_set_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.m1_set_event(request.arg(0))
+}
+
+fn handle_m1_wait_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.m1_wait_event(request.arg(0), request.arg(1) as u32)
 }
 
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {

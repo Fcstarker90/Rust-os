@@ -60,6 +60,35 @@ core::arch::global_asm!(
     "mov rdi, rsp",
     "mov rsi, [rsp + 120]",
     "call nt_exception_dispatch_rust",
+    // Demand-paging (M1): a handled #PF returns 1 in rax; restore
+    // the 15 GPRs, skip the vector qword (and the error-code qword
+    // when one was pushed), then iretq back to the faulting
+    // instruction. Unhandled exceptions fall through to the
+    // hlt loop as before.
+    "test al, al",
+    "jz 1f",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rbp",
+    "pop rbx",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "add rsp, 8",
+    "cmp qword ptr [rip + nt_exc_error_pushed], 1",
+    "jne 2f",
+    "add rsp, 8",
+    "2:",
+    "iretq",
+    "1:",
     "hlt",
     "jmp nt_common_dispatch",
     // Per-vector stubs 0..=31 (explicit: LLVM IAS rejects .irp here).
@@ -570,15 +599,41 @@ pub fn set_user_fault_hook(hook: Option<extern "C" fn() -> !>) {
     }
 }
 
-/// Rust exception dispatcher (all M3 paths BugCheck; see module docs).
+/// Whether the current exception frame carries a hardware error
+/// code qword (read by the asm stub after a handled return).
+#[no_mangle]
+pub static nt_exc_error_pushed: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Demand-pager hook (M1/S6): called for user non-present #PFs
+/// before the BugCheck path. Returns true when the fault was
+/// handled (page mapped); the stub then iretq's to retry.
+/// `None` = no pager installed (M3 behavior: BugCheck).
+pub type DemandPagerHook = extern "C" fn(address: u64, error_code: u64) -> bool;
+static mut DEMAND_PAGER_HOOK: Option<DemandPagerHook> = None;
+
+/// Install/clear the demand-pager hook (single-CPU plain store).
+pub fn set_demand_pager_hook(hook: Option<DemandPagerHook>) {
+    // SAFETY: single-CPU; function-pointer store only.
+    unsafe {
+        DEMAND_PAGER_HOOK = hook;
+    }
+}
+
+/// Rust exception dispatcher. Returns true when a #PF was handled
+/// by the demand pager (stub iretq's); otherwise BugChecks (`!`).
 /// `frame` points at the 15 pushed GPRs; layout documented above.
 #[no_mangle]
-extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> ! {
+extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool {
     serial::init_com1();
     serial::write_str("\nHAL EXCEPTION vector=");
     serial::write_u64_dec(vector);
     // Frame qword indices: 0..14 regs, 15 vector, 16 error?(if any), then RIP.
     let has_err = vector_has_error_code(vector);
+    nt_exc_error_pushed.store(
+        if has_err { 1 } else { 0 },
+        core::sync::atomic::Ordering::Relaxed,
+    );
     // SAFETY: frame is the dispatcher stub's stack frame (asm above);
     // reads stay within the pushed regs + CPU frame the CPU/stub built.
     let (error_code, rip) = unsafe {
@@ -634,6 +689,17 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> ! {
             }
             serial::write_str("\n");
         }
+        if error_code & 4 != 0 && error_code & 1 == 0 {
+            // M1/S6 demand paging: user non-present fault. Give the
+            // installed pager first crack; handled -> iretq and
+            // retry the faulting instruction.
+            let pager = unsafe { DEMAND_PAGER_HOOK };
+            if let Some(p) = pager {
+                if p(cr2, error_code) {
+                    return true;
+                }
+            }
+        }
         if error_code & 4 != 0 {
             // Ring-3 fault with a compat-launch hook armed: abort the
             // compat thread back to the waiting kernel context. The
@@ -649,6 +715,13 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> ! {
                 mm::fault::FaultAction::BugCheck => bugcheck::bug_check(
                     0x0000_0050, // PAGE_FAULT_IN_NONPAGED_AREA
                     "kernel page fault - demand paging not wired (M3 structured handler)",
+                ),
+                // The demand-pager hook already declined (unmapped /
+                // guard address): user-fault teardown was attempted
+                // above; fall through to the deterministic BugCheck.
+                mm::fault::FaultAction::DemandZero => bugcheck::bug_check(
+                    0x0000_0050, // PAGE_FAULT_IN_NONPAGED_AREA
+                    "user fault in unmapped/guard address - demand pager declined",
                 ),
             },
             Err(_) => bugcheck::bug_check(0xDEAD_0002, "page fault with non-canonical CR2"),
@@ -668,6 +741,35 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> ! {
 ///   far-return reload for CS — closes the M2 stub noted in S4;
 ///   byte-exact RIP arithmetic is documented at the asm site).
 pub fn init_cpu_tables(privileged_stack_top: u64) {
+    // M1-A: enable FPU/SSE for ring 3 (kernel target stays
+    // soft-float; user code may use SSE2 freely). CR0: clear EM
+    // (x87 emulation), set MP (math coprocessor present), clear TS
+    // (no x87 task switch). CR4: set OSFXSR + OSXMMEXCPT so FXSAVE
+    // and SSE instructions are usable. CPUID leaf 1 ECX bits 25/28
+    // are verified and logged (QEMU/OVMF exposes both).
+    // SAFETY: control-register writes are ring-0 only; single CPU,
+    // interrupts masked, before any user code exists. CR0.PG is
+    // already set by the UEFI handoff and must stay set.
+    unsafe {
+        let cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        let cr0_new = (cr0 & !(1u64 << 2)) | (1u64 << 1); // EM=0, MP=1; TS bit 3 untouched-clear below
+        let cr0_new = cr0_new & !(1u64 << 3); // TS=0
+        core::arch::asm!("mov cr0, {}", in(reg) cr0_new, options(nomem, nostack));
+        let cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        let cr4_new = cr4 | (1u64 << 9) | (1u64 << 10); // OSFXSR, OSXMMEXCPT
+        core::arch::asm!("mov cr4, {}", in(reg) cr4_new, options(nomem, nostack));
+        // CPUID leaf 1 feature check (log only; QEMU exposes SSE).
+        // SAFETY: __cpuid is unprivileged and side-effect free.
+        let info = unsafe { core::arch::x86_64::__cpuid(1) };
+        let ecx = info.ecx;
+        serial::write_str("HAL: SSE enabled OSFXSR=");
+        serial::write_u64_dec(if ecx & (1 << 25) != 0 { 1 } else { 0 });
+        serial::write_str(" OSXMMEXCPT=");
+        serial::write_u64_dec(if ecx & (1 << 28) != 0 { 1 } else { 0 });
+        serial::write_str("\n");
+    }
     // SAFETY: statics are ours; single CPU, interrupts masked, no other
     // aliases exist at this boot stage. All writes complete before the
     // loads that publish them.

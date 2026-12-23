@@ -67,6 +67,12 @@ pub struct KernelContext {
     pub fp_state: *mut u8,
     /// CR3 to load on switch-in; 0 = keep current (kernel thread).
     pub cr3: u64,
+    /// IA32_GS_BASE at switch-out (ring-3 threads run with GS_BASE
+    /// = 0 after the trampoline's swapgs; kernel threads with the
+    /// CpuArea). Restored on switch-in so a thread preempted in
+    /// kernel mode never resumes in ring 3 with a kernel GS_BASE
+    /// (the next syscall's `mov rsp, gs:0x10` would fault at 0x10).
+    pub gs_base: u64,
 }
 
 impl KernelContext {
@@ -84,6 +90,7 @@ impl KernelContext {
             rip: 0,
             fp_state: core::ptr::null_mut(),
             cr3: 0,
+            gs_base: 0,
         }
     }
 
@@ -231,10 +238,17 @@ unsafe fn context_switch_inner(
 /// rdi=old, rsi=new. Sequence: push callee-saved, fxsave old, store
 /// rsp, cache new rsp/fp/cr3, load CR3, load rsp, fxrstor, pop in
 /// reverse, `ret` into the saved continuation/entry. Field offsets:
-/// rsp@0, fp_state@80, cr3@88 (asserted below).
+/// rsp@0, fp_state@80, cr3@88, gs_base@96 (asserted below).
+///
+/// SAFETY: the whole body is the `naked_asm!` sequence (no Rust
+/// prologue/epilogue by design — a prologue would desync the
+/// ret-slot stack contract). Callers must uphold the
+/// `context_switch` contract: both contexts pinned and live,
+/// fp_state areas 512-byte 16-byte-aligned when non-null, and
+/// new.cr3 a valid PML4 covering both stacks.
 #[cfg(target_os = "none")]
 #[unsafe(naked)]
-pub unsafe extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const KernelContext) {
+pub extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const KernelContext) {
     core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -265,6 +279,13 @@ pub unsafe extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const
         "jz 4f",
         "fxrstor [rdx]",
         "4:",
+        // Restore GS_BASE from new@96 (wrmsr 0xC000_0100).
+        // Thread contexts are seeded with the CpuArea VA, so
+        // first trampoline entry always sees GS_BASE=CpuArea
+        // and the trampoline's swapgs exchanges it to user 0.
+        "mov rax, [rsi + 96]",
+        "mov ecx, 0xC0000100",
+        "wrmsr",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -277,10 +298,11 @@ pub unsafe extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const
     );
 }
 
-const _: () = assert!(core::mem::size_of::<KernelContext>() == 96);
+const _: () = assert!(core::mem::size_of::<KernelContext>() == 104);
 const _: () = assert!(core::mem::offset_of!(KernelContext, rsp) == 0);
 const _: () = assert!(core::mem::offset_of!(KernelContext, fp_state) == 80);
 const _: () = assert!(core::mem::offset_of!(KernelContext, cr3) == 88);
+const _: () = assert!(core::mem::offset_of!(KernelContext, gs_base) == 96);
 
 #[cfg(test)]
 mod tests {

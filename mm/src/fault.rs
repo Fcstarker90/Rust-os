@@ -32,8 +32,13 @@ pub struct PageFaultInfo {
 /// What the handler should do with a decoded fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultAction {
-    /// Terminate via BugCheck with the decoded context (all M3 faults).
+    /// Terminate via BugCheck with the decoded context (kernel
+    /// faults and reserved-bit violations).
     BugCheck,
+    /// User non-present fault inside a committed-but-unmapped
+    /// reservation: the demand pager allocates a zeroed frame,
+    /// maps it, and the faulting instruction retries (M1/S6).
+    DemandZero,
 }
 
 /// Decode (address, error_code); non-canonical addresses are rejected
@@ -52,11 +57,17 @@ pub fn decode(address: u64, error_code: u64) -> KernelResult<PageFaultInfo> {
     })
 }
 
-/// M3 decision: always BugCheck (see module docs). Kept as a function
-/// (not inlined at the call site) so M6 demand paging extends exactly
-/// one place.
-pub const fn decide(_info: &PageFaultInfo) -> FaultAction {
-    FaultAction::BugCheck
+/// Decision: user non-present faults with a clean error code are
+/// candidates for demand paging (the handler still consults the
+/// demand-pager hook, which returns false for unmapped/guard
+/// addresses -> process teardown, never a kernel panic). Kernel
+/// faults and reserved-bit violations always BugCheck.
+pub const fn decide(info: &PageFaultInfo) -> FaultAction {
+    if info.user_mode && !info.present && !info.reserved_violation {
+        FaultAction::DemandZero
+    } else {
+        FaultAction::BugCheck
+    }
 }
 
 #[cfg(test)]
@@ -89,8 +100,15 @@ mod tests {
     }
 
     #[test]
-    fn decision_is_bugcheck_in_m3() {
+    fn decision_demand_zero_for_user_nonpresent() {
+        // User non-present (error 0) is a demand-paging candidate.
         let f = decode(0x1000, 0).unwrap();
+        assert_eq!(decide(&f), FaultAction::DemandZero);
+        // Kernel fault (U=0) still BugChecks.
+        let f = decode(0xFFFF_8000_0000_0000, 0).unwrap();
+        assert_eq!(decide(&f), FaultAction::BugCheck);
+        // User write to a present page is a protection error.
+        let f = decode(0x1000, 0b0011).unwrap();
         assert_eq!(decide(&f), FaultAction::BugCheck);
     }
 }
