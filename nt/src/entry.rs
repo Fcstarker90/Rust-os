@@ -111,26 +111,20 @@ fn to_kernel_va(runtime: u64) -> u64 {
 core::arch::global_asm!(
     ".global nt_syscall_entry",
     "nt_syscall_entry:",
-    // Save the user return address in rbx (callee-saved, survives
-    // dispatch). Probe GS_BASE with rdmsr (ecx) -- it clobbers
-    // rax (number) and rdx (arg1), so save both around it -- then
-    // swapgs only when GS_BASE is 0 (user). A thread preempted
-    // mid-syscall and resumed with a kernel GS_BASE must not be
-    // swapped twice.
-    "mov rbx, rcx",
-    "push rax",
-    "push rdx",
-    "mov ecx, 0xC0000101",
-    "rdmsr",
-    "test rax, rax",
-    "jne 1f",
+    // Save user RIP (rcx) and RFLAGS (r11) on the kernel stack.
+    // Ring-3 threads always run with GS_BASE=TEB and the kernel with
+    // GS_BASE=CpuArea, so swapgs unconditionally (exchanges with
+    // KERNEL_GS_BASE, set to CpuArea by the trampoline's seed /
+    // init_syscall_entry). Pushing both rcx and r11 preserves callee-
+    // saved rbx AND keeps rsp 16-byte aligned before `call`.
     "swapgs",
-    "1:",
-    "pop rdx",
-    "pop rax",
     "mov gs:[16], rsp",
     "mov rsp, gs:[0]",
+    "push rcx",
     "push r11",
+    // Preserve Win64 callee-saved rdi/rsi across the SysV Rust call!
+    "push rdi",
+    "push rsi",
     "sub rsp, 80",
     // SysRequest at [rsp]: number@0, args@8..72 (8 pad bytes at +72).
     "mov [rsp + 0], rax",
@@ -150,18 +144,13 @@ core::arch::global_asm!(
     "mov rdi, rsp",
     "call nt_dispatch_entry",
     "add rsp, 80",
+    "pop rsi",
+    "pop rdi",
     "pop r11",
+    "pop rcx",
     "mov rsp, gs:[16]",
-    // Probe GS_BASE into r8 (never clobber rbx, the saved user
-    // return address), then swap back only when GS_BASE is the
-    // kernel CpuArea.
-    "mov r8d, 0xC0000101",
-    "rdmsr",
-    "test rax, rax",
-    "jz 2f",
+    // Swap back unconditionally (mirror of entry).
     "swapgs",
-    "2:",
-    "mov rcx, rbx",
     "sysretq",
 );
 
@@ -387,11 +376,24 @@ pub extern "C" fn nt_dispatch_entry(request: *const SysRequest) -> u32 {
         let services: *mut dyn SysServices =
             core::mem::transmute::<FatPtr, *mut dyn SysServices>(fat);
         let request_ref = &*request;
+        if request_ref.number == 45 {
+            // Debug trace (M1 set_event): COM1 port writes.
+            core::arch::asm!(
+                "out dx, al", in("dx") 0x3F8u16, in("al") b'5' as u8,
+                options(nostack)
+            );
+        }
         let status = dispatch(&SYSCALLS, request_ref, &mut *services);
         // Transitional teardown (S10): a successful NtTerminateProcess
         // never returns to ring 3 — switch back to the waiting kernel
-        // context, abandoning this syscall stack frame.
-        if request_ref.number == crate::ssdt::number::TERMINATE_PROCESS && status.is_success() {
+        // context, abandoning this syscall stack frame. M2: the same
+        // rule for NtTerminateThread (SSDT 48) — the thread's service
+        // has already terminated its scheduler slot and published the
+        // next runnable peer (or the harness) as the resume target.
+        if (request_ref.number == crate::ssdt::number::TERMINATE_PROCESS
+            || request_ref.number == crate::ssdt::number::TERMINATE_THREAD)
+            && status.is_success()
+        {
             let target_raw = *core::ptr::addr_of!(TERMINATE_RESUME_CTX);
             if target_raw != 0 {
                 let target = to_kernel_va(target_raw as u64) as *mut KernelContext;

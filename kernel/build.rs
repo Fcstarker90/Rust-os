@@ -25,4 +25,27 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", src.display());
+    // M2: stage the real std test PE32+ binary (user_std_test).
+    // Build it first: RUSTFLAGS="-C target-feature=+crt-static"
+    //   cargo +nightly-x86_64-pc-windows-gnu build --release
+    //     --target x86_64-pc-windows-gnu --manifest-path user_std_test/Cargo.toml
+    // (workspace root via CARGO_MANIFEST_DIR, not `..` counting).
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let root = Path::new(&manifest_dir).parent().expect("workspace root");
+    let src2 = root.join(
+        "user_std_test/target/x86_64-pc-windows-gnu/release/user_std_test.exe",
+    );
+    let dst2 = Path::new(&out).join("user_std_test.exe");
+    if src2.exists() {
+        std::fs::copy(&src2, &dst2).expect("stage user_std_test.exe");
+        println!("cargo:warning=M2: staged user_std_test.exe from {}", src2.display());
+    } else {
+        std::fs::write(&dst2, b"").expect("write user_std_test placeholder");
+        println!(
+            "cargo:warning=M2: user_std_test.exe not built ({}); M2 harness will skip",
+            src2.display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", src2.display());
 }

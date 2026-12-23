@@ -85,7 +85,8 @@ Ours (Cargo workspace at root):
 | `ldr/` | `ldr` | PE32/PE32+ loader: sections, reloc, IAT/EAT, TLS, synthetic system DLLs |
 | `se/` | `se` | SIDs, tokens, ACLs, access checks |
 | `win32k/` | `win32k` | Window manager, GDI, GOP framebuffer compositor, **1:1 RustyFiles Obsidian Glass UI** (`rf_theme`, `rf_gfx`, `rf_icons` + `gen_icons.py`, `rf_wallpaper`, `rf_explorer`, `rf_shell`), and the pure-integer software D3D8 rasterizer (`d3d8_sw`, SSDT 41) that renders GTA III to GOP. **Legacy desktop — do not extend** (replaced by `shell_ui`; retained behind `USE_SLINT_SHELL=false` for regression comparison) |
-| `usertest/` | `usertest` | **M1 ring-3 verification binary** (freestanding, SSE2, `targets/x86_64-nt-user.json`): demand-paged 2 MiB buffer + dual-thread SSE checksums + blocking event sync; staged into the kernel by `kernel/build.rs`. Stage 2 / M2 replaces this with a real `std` binary. |
+| `usertest/` | `usertest` | **M1 ring-3 verification binary** (freestanding, SSE2, `targets/x86_64-nt-user.json`): demand-paged 2 MiB buffer + dual-thread SSE checksums + blocking event sync; staged into the kernel by `kernel/build.rs`. |
+| `user_std_test/` | `user_std_test` | **M2 real Rust `std` PE32+ verification binary** (`x86_64-pc-windows-gnu` + `crt-static`): 1 MiB demand-paged `Vec` + `HashMap` + `println!` + dual `std::thread` (`Mutex`/`Condvar`/`thread_local!`/SSE) + `Instant` + `std::fs::read_to_string(C:\HELLO.TXT)` + clean `ExitProcess(0)`; staged into the kernel by `kernel/build.rs`. |
 | `shell_ui/` | `shell_ui` | **Active desktop shell (Phase 3+)** — **FROZEN (Step 0, 2026-12-22): temporary bring-up shell only; do not extend**: Slint 1.19.1 `#![no_std]` Fluent 2 UI (`ui/main.slint`, `slint-build` + `EmbedForSoftwareRenderer`), `MinimalSoftwareWindow` dirty-region rendering into premultiplied RGBA, genuine OFL Inter (Regular/Medium/SemiBold) + JetBrains Mono TTFs imported in `.slint` (fonts-only `gen_assets.py` via fonttools instancer), Fluent UI System Icons + Fluent-style colored SVGs in `assets/svg/` pre-rasterized by the standalone `tools/icon_raster` (resvg/usvg — **never PIL**) to exact 1:1 PNGs at 48/32/24/16 in `assets/icons/`. Kernel wiring: `kernel/src/main.rs::init_desktop_slint` |
 | `subsystems/` | `kernelbase`, `kernel32`, `user32`, `gdi32` | Win32 API subsystem crates over `ntdll`/`win32k` |
 | `net/` | `net` | Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP stack behind AFD/Winsock |
@@ -118,6 +119,12 @@ cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-
 # kernel/build.rs stages it for include_bytes!; RUSTFLAGS="" clears
 # the root config's kernel link script)
 RUSTFLAGS="" cargo +nightly-x86_64-pc-windows-gnu build --release -Z build-std=core -Zjson-target-spec --target targets/x86_64-nt-user.json --manifest-path usertest/Cargo.toml
+
+# M2 real Rust std PE32+ binary (staged by kernel/build.rs)
+RUSTFLAGS="-C target-feature=+crt-static" cargo +nightly-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --manifest-path user_std_test/Cargo.toml
+
+# Regenerate M2 NASM shim bodies when editing ldr/shim_bodies.asm
+py -3 ldr/gen_shim_bodies.py
 
 # Rebuild offline font/icon atlases (only when changing fonts or icons; requires Python Pillow)
 py -3 crates\ntfont\gen_atlas.py

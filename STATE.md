@@ -774,3 +774,16 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
 - `shell_ui` remains frozen (Step 0 shadow cleanup committed
   separately). ABI_MAP.md updated (SSDT 43-46, STATUS_TIMEOUT,
   KernelContext 104 B).
+
+## Stage 2 M2 — Real PE32+ Loader + Win64 PEB/TEB/TLS + First Real Rust `std` Binary (2026-12-23)
+
+**Status: 🟢 VERIFIED (`M2-PASS` in headless QEMU + full boot through frozen Slint 1920×1080 desktop).**
+
+- **Step 0 (CI fix, commit `043122d`)**: fixed `nt` (`lib test`) mock missing M1 `SysServices` methods and cleared 5 `win32k` test warnings; all 3 `.github/workflows/ci.yml` jobs verified locally.
+- **Target & IAT audit (`tools/audit_pe_imports.py`)**: `user_std_test` built as a genuine Rust `std` PE32+ binary for `x86_64-pc-windows-gnu` with `-C target-feature=+crt-static` (193 imports across 13 DLLs; 7 synthetic PE32+ shim DLLs in `ldr/src/shim.rs` + NASM `ldr/shim_bodies.asm`).
+- **Kernel & Runtime (`S13`)**:
+  - SSDT 47–55: `NtCreateThreadEx`, `NtTerminateThread`, `NtWaitForSingleObject`, `NtWaitOnAddress`, `NtWakeByAddressSingle`, `NtWakeByAddressAll`, `NtGetSystemTimeAsFileTime`, `NtResumeThread`, `NtSuspendThread`.
+  - Real Windows x64 `PEB` (`ImageBase@0x10`, `Ldr@0x18`, `ProcessParameters@0x20`, `ProcessHeap@0x30`), `RTL_USER_PROCESS_PARAMETERS` (`StdIn/Out/Err@0x20/0x28/0x30`, `ImagePathName@0x60`, `CommandLine@0x70`, `Environment@0x80`), and per-thread `TEB` (`GS:[0x08/0x10/0x30/0x40/0x48/0x58/0x60/0x68]`, static `.tls` + `TlsSlots` + `FlsSlots`).
+  - `nt_syscall_entry` preserves Win64 callee-saved `rbx`/`rdi`/`rsi`; `ke::context::context_switch_asm` updates per-thread `CpuArea.kernel_stack_top`/`user_rsp` via `kernel_gs_base`; `hal::cpu` demand-pages silently before exception logging; `display_path` strips `\\?\` and `\??\` prefixes.
+  - Real `std` verification (`user_std_test/src/main.rs`): `vec=1000000 map=100 sum=124998120`, `threads joined sums=1051.654 state=2`, `instant monotonic=true`, `file=hello from virtio-blk FAT32`, `M2-PASS: real std PE32+ binary verified`, clean `ExitProcess(0)` + teardown (`frames_freed=297 overflow=0`), followed by clean M10/M14/WOW64/WINGUITEST/NET/Slint 1920×1080 desktop boot.
+- **Next task:** Stage 2 **M3** (`gpui-pre-windows` `gpui-ntos` CPU-mode backend + shared-memory surfaces + `NtQuerySystemInformation`).

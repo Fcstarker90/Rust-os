@@ -13,3 +13,5 @@ __pycache__/
 
 # Upstream reference clones (read-only, never committed).
 /.ref/
+/usertest/target/
+/user_std_test/target/

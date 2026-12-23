@@ -619,7 +619,8 @@ fn emit_writefile_stub(out: &mut [u8], off: usize) {
     };
     emit(&mut code, &mut n, &[0x53]); // push rbx
     emit(&mut code, &mut n, &[0x56]); // push rsi
-    emit(&mut code, &mut n, &[0x4C, 0x89, 0xCB]); // mov rbx, r9 (returned ptr)
+    emit(&mut code, &mut n, &[0x41, 0x54]); // push r12 (syscall stub clobbers rbx)
+    emit(&mut code, &mut n, &[0x4D, 0x89, 0xCC]); // mov r12, r9 (returned ptr)
     emit(&mut code, &mut n, &[0x48, 0x89, 0xD6]); // mov rsi, rdx (buffer)
     emit(&mut code, &mut n, &[0x48, 0x83, 0xC4, 0x18]); // add rsp,24 (net +8 vs entry)
     emit(&mut code, &mut n, &[0x48, 0xB8]); // mov rax, iosb
@@ -642,12 +643,12 @@ fn emit_writefile_stub(out: &mut [u8], off: usize) {
     emit(&mut code, &mut n, &[0x0F, 0x05]); // syscall
     emit(&mut code, &mut n, &[0x85, 0xC0, 0x75, 0x00]); // test eax,eax; jne fail
     let jne_disp = n - 1;
-    emit(&mut code, &mut n, &[0x48, 0x85, 0xDB, 0x74, 0x00]); // test rbx,rbx; je done
+    emit(&mut code, &mut n, &[0x4D, 0x85, 0xE4, 0x74, 0x00]); // test r12,r12; je done
     let je_disp = n - 1;
     emit(&mut code, &mut n, &[0x48, 0xB8]); // mov rax, iosb
     emit(&mut code, &mut n, &iosb_va.to_le_bytes());
     emit(&mut code, &mut n, &[0x48, 0x8B, 0x08]); // mov rcx,[rax]
-    emit(&mut code, &mut n, &[0x48, 0x89, 0x0B]); // mov [rbx],rcx
+    emit(&mut code, &mut n, &[0x49, 0x89, 0x0C, 0x24]); // mov [r12], rcx
     let done_pos = n;
     emit(&mut code, &mut n, &[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax,1
     emit(&mut code, &mut n, &[0xEB, 0x00]); // jmp epilogue
@@ -656,6 +657,7 @@ fn emit_writefile_stub(out: &mut [u8], off: usize) {
     emit(&mut code, &mut n, &[0x31, 0xC0]); // xor eax,eax
     let epilogue_pos = n;
     emit(&mut code, &mut n, &[0x48, 0x83, 0xEC, 0x18]); // sub rsp,24
+    emit(&mut code, &mut n, &[0x41, 0x5C]); // pop r12
     emit(&mut code, &mut n, &[0x5E, 0x5B, 0xC3]); // pop rsi; pop rbx; ret
     code[jne_disp] = (fail_pos as i32 - (jne_disp as i32 + 1)) as u8;
     code[je_disp] = (done_pos as i32 - (je_disp as i32 + 1)) as u8;
@@ -681,8 +683,9 @@ fn emit_readfile_stub(out: &mut [u8], off: usize) {
     };
     emit(&mut code, &mut n, &[0x53]); // push rbx
     emit(&mut code, &mut n, &[0x56]); // push rsi
+    emit(&mut code, &mut n, &[0x41, 0x54]); // push r12 (syscall stub clobbers rbx)
     emit(&mut code, &mut n, &[0x48, 0x83, 0xEC, 0x40]); // sub rsp,64 (args [rsp+32..64) inside frame)
-    emit(&mut code, &mut n, &[0x4C, 0x89, 0xCB]); // mov rbx, r9 (&read)
+    emit(&mut code, &mut n, &[0x4D, 0x89, 0xCC]); // mov r12, r9 (&read)
     emit(&mut code, &mut n, &[0x48, 0x89, 0xD6]); // mov rsi, rdx (buffer)
     emit(&mut code, &mut n, &[0x44, 0x89, 0x44, 0x24, 0x18]); // mov [rsp+24],r8d (len in)
     emit(&mut code, &mut n, &[0x48, 0xB8]);
@@ -706,10 +709,10 @@ fn emit_readfile_stub(out: &mut [u8], off: usize) {
     emit(&mut code, &mut n, &[0x0F, 0x05]); // syscall
     emit(&mut code, &mut n, &[0x85, 0xC0, 0x75, 0x00]); // test eax,eax; jne fail
     let jne_disp = n - 1;
-    emit(&mut code, &mut n, &[0x48, 0x85, 0xDB, 0x74, 0x00]); // test rbx,rbx; je done
+    emit(&mut code, &mut n, &[0x4D, 0x85, 0xE4, 0x74, 0x00]); // test r12,r12; je done
     let je_disp = n - 1;
     emit(&mut code, &mut n, &[0x8B, 0x4C, 0x24, 0x18]); // mov ecx,[rsp+24] (bytes read)
-    emit(&mut code, &mut n, &[0x89, 0x0B]); // mov [rbx],ecx
+    emit(&mut code, &mut n, &[0x41, 0x89, 0x0C, 0x24]); // mov [r12],ecx
     let done_pos = n;
     emit(&mut code, &mut n, &[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax,1
     emit(&mut code, &mut n, &[0xEB, 0x00]); // jmp epilogue
@@ -718,6 +721,7 @@ fn emit_readfile_stub(out: &mut [u8], off: usize) {
     emit(&mut code, &mut n, &[0x31, 0xC0]); // xor eax,eax
     let epilogue_pos = n;
     emit(&mut code, &mut n, &[0x48, 0x83, 0xC4, 0x40]); // add rsp,64
+    emit(&mut code, &mut n, &[0x41, 0x5C]); // pop r12
     emit(&mut code, &mut n, &[0x5E, 0x5B, 0xC3]); // pop rsi; pop rbx; ret
     code[jne_disp] = (fail_pos as i32 - (jne_disp as i32 + 1)) as u8;
     code[je_disp] = (done_pos as i32 - (je_disp as i32 + 1)) as u8;
@@ -1714,4 +1718,19 @@ pub fn build_user32_image(out: &mut [u8]) -> KernelResult<usize> {
     put32(out, exp + 32, 0x20C4); // AddressOfNames
     put32(out, exp + 36, 0x2160); // AddressOfNameOrdinals
     Ok(U32_FILE_SIZE)
+}
+
+
+#[cfg(test)]
+mod debug_dump_k32 {
+    #[test]
+    fn dump_kernel32() {
+        let mut buf = [0u8; 8192];
+        super::build_kernel32_image(&mut buf).unwrap();
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../target/k32_synth.bin"),
+            &buf[..],
+        )
+        .unwrap();
+    }
 }

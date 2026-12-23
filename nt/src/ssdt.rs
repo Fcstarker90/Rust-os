@@ -67,6 +67,20 @@ pub mod number {
     pub const M1_CREATE_EVENT: u64 = 44;
     pub const M1_SET_EVENT: u64 = 45;
     pub const M1_WAIT_EVENT: u64 = 46;
+    /// M2 user-space threading + futex (Stage 2 S13/S7).
+    pub const CREATE_THREAD_EX: u64 = 47;
+    pub const TERMINATE_THREAD: u64 = 48;
+    pub const WAIT_FOR_SINGLE_OBJECT: u64 = 49;
+    pub const WAIT_ON_ADDRESS: u64 = 50;
+    pub const WAKE_BY_ADDRESS_SINGLE: u64 = 51;
+    pub const WAKE_BY_ADDRESS_ALL: u64 = 52;
+    /// M2: (out FILETIME*) — SYSTEMTIME (SSDT 17) converted to
+    /// 100-ns ticks since 1601-01-01 in the kernel.
+    pub const GET_SYSTEM_TIME_AS_FILE_TIME: u64 = 53;
+    /// M2: resume a suspended M2 user thread (handle) -> prev count.
+    pub const RESUME_THREAD: u64 = 54;
+    /// M2: suspend an M2 user thread (handle) -> prev count.
+    pub const SUSPEND_THREAD: u64 = 55;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -305,6 +319,49 @@ pub trait SysServices {
     /// M1 event wait (SSDT 46): parks the current thread until
     /// signaled or `timeout_ms` elapses.
     fn m1_wait_event(&mut self, handle: u64, timeout_ms: u32) -> NtStatus;
+    /// Create a user-space thread (SSDT 47, NtCreateThreadEx).
+    /// Default: honest NOT_IMPLEMENTED (test mocks / hosts).
+    fn create_thread_ex(&mut self, _request: &SysRequest) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Terminate a user-space thread (SSDT 48, NtTerminateThread).
+    fn terminate_thread(&mut self, _handle: u64, _exit_code: u32) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Wait on a thread/event handle (SSDT 49): raw WAIT_* result.
+    fn wait_for_single_object(&mut self, _handle: u64, _timeout_ms: u32) -> u32 {
+        0xFFFF_FFFF // WAIT_FAILED
+    }
+    /// Futex wait on a user address (SSDT 50, NtWaitOnAddress).
+    /// `size` = compare width in bytes (4 or 8).
+    fn wait_on_address(
+        &mut self,
+        _address: u64,
+        _comparison_value: u64,
+        _timeout_ms: u64,
+        _alertable: u32,
+        _size: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Futex wake (SSDT 51 single / 52 all).
+    fn wake_by_address(&mut self, _address: u64, _wake_all: bool) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// FILETIME (SSDT 53): write 8-byte 100-ns ticks since 1601.
+    fn get_system_time_as_file_time(&mut self, _out_ptr: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Resume a suspended M2 thread (SSDT 54): prev suspend count,
+    /// or u32::MAX on error.
+    fn resume_thread(&mut self, _handle: u64) -> u32 {
+        u32::MAX
+    }
+    /// Suspend an M2 thread (SSDT 55): prev suspend count, or
+    /// u32::MAX on error.
+    fn suspend_thread(&mut self, _handle: u64) -> u32 {
+        u32::MAX
+    }
     /// Resume a suspended compat thread (SSDT 38): returns the
     /// previous suspend count, or u32::MAX on error.
     fn resume_compat_thread(&mut self, handle: u64) -> u32;
@@ -422,6 +479,15 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::M1_CREATE_EVENT, handle_m1_create_event);
     table.register(number::M1_SET_EVENT, handle_m1_set_event);
     table.register(number::M1_WAIT_EVENT, handle_m1_wait_event);
+    table.register(number::CREATE_THREAD_EX, handle_create_thread_ex);
+    table.register(number::TERMINATE_THREAD, handle_terminate_thread);
+    table.register(number::WAIT_FOR_SINGLE_OBJECT, handle_wait_for_single_object);
+    table.register(number::WAIT_ON_ADDRESS, handle_wait_on_address);
+    table.register(number::WAKE_BY_ADDRESS_SINGLE, handle_wake_by_address_single);
+    table.register(number::WAKE_BY_ADDRESS_ALL, handle_wake_by_address_all);
+    table.register(number::GET_SYSTEM_TIME_AS_FILE_TIME, handle_get_system_time_as_file_time);
+    table.register(number::RESUME_THREAD, handle_resume_thread);
+    table.register(number::SUSPEND_THREAD, handle_suspend_thread);
     table
 }
 
@@ -1002,6 +1068,57 @@ fn handle_m1_set_event(request: &SysRequest, services: &mut dyn SysServices) -> 
 
 fn handle_m1_wait_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     services.m1_wait_event(request.arg(0), request.arg(1) as u32)
+}
+
+fn handle_create_thread_ex(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.create_thread_ex(request)
+}
+
+fn handle_terminate_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.terminate_thread(request.arg(0), request.arg(1) as u32)
+}
+
+fn handle_wait_for_single_object(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::from_u32(services.wait_for_single_object(request.arg(0), request.arg(1) as u32))
+}
+
+fn handle_wait_on_address(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // arg4 = compare size in bytes (1, 2, 4, or 8; 0 defaults to 8 —
+    // the Win32 WaitOnAddress Size field, forwarded by the shim).
+    let size = match request.arg(4) {
+        1 | 2 | 4 | 8 => request.arg(4),
+        _ => 8,
+    };
+    services.wait_on_address(
+        request.arg(0),
+        request.arg(1),
+        request.arg(2),
+        request.arg(3) as u32,
+        size,
+    )
+}
+
+fn handle_wake_by_address_single(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.wake_by_address(request.arg(0), false)
+}
+
+fn handle_wake_by_address_all(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.wake_by_address(request.arg(0), true)
+}
+
+fn handle_get_system_time_as_file_time(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.get_system_time_as_file_time(request.arg(0))
+}
+
+fn handle_resume_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::from_u32(services.resume_thread(request.arg(0)))
+}
+
+fn handle_suspend_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::from_u32(services.suspend_thread(request.arg(0)))
 }
 
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {

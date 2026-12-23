@@ -73,6 +73,36 @@ pub struct KernelContext {
     /// kernel mode never resumes in ring 3 with a kernel GS_BASE
     /// (the next syscall's `mov rsp, gs:0x10` would fault at 0x10).
     pub gs_base: u64,
+    /// User RSP last saved into the per-CPU area (`gs:[16]`) by
+    /// this thread's syscall entry. The CpuArea slot is shared, so
+    /// a cooperative switch from syscall context must stash/restore
+    /// it per thread or the resumed thread would `sysretq` onto the
+    /// peer's user stack (M2: user threads wait/switch from syscalls).
+    pub user_rsp: u64,
+    /// Top of this thread's *dedicated* syscall stack (the value
+    /// loaded into `gs:[0]` on switch-in). 0 = keep the current
+    /// `gs:[0]` (kernel threads share the global SYSCALL_STACK).
+    /// User threads get private stacks so a cooperative switch
+    /// from syscall context never lets a peer overwrite the saved
+    /// syscall frame on a shared stack.
+    pub syscall_stack_top: u64,
+    /// IA32_FS_BASE at switch-in (TEB VA for ring-3 threads, 0 for
+    /// kernel threads). Restoring FS_BASE per thread keeps the
+    /// TEB reachable after preemption; the old asm mistakenly
+    /// wrote this MSR with the GS base value.
+    pub fs_base: u64,
+    /// IA32_KERNEL_GS_BASE at switch-in (CpuArea for ring-3
+    /// threads, 0 for kernel threads). The syscall stub swaps
+    /// GS_BASE with this MSR, so a cooperative switch from
+    /// syscall context (which never sysret's) must restore it
+    /// or the next syscall's swapgs lands on a stale TEB.
+    pub kernel_gs_base: u64,
+    /// True when this thread was last saved from *inside* a syscall
+    /// (cooperative switch). On switch-in, such a thread resumes
+    /// in the syscall stub's exit path, which expects
+    /// GS_BASE=CpuArea; a ring-3-saved thread resumes via iretq
+    /// and expects GS_BASE=TEB.
+    pub in_syscall: bool,
 }
 
 impl KernelContext {
@@ -91,6 +121,11 @@ impl KernelContext {
             fp_state: core::ptr::null_mut(),
             cr3: 0,
             gs_base: 0,
+            user_rsp: 0,
+            syscall_stack_top: 0,
+            fs_base: 0,
+            kernel_gs_base: 0,
+            in_syscall: false,
         }
     }
 
@@ -161,7 +196,7 @@ pub fn prepare_initial_stack(stack: &mut [u8], entry: u64, arg: u64) -> KernelRe
 pub unsafe fn context_switch(old: *mut KernelContext, new: *const KernelContext) {
     // SAFETY: per fn contract; cooperative callers run with IF as
     // they choose — the wrapper restores interrupts on resume.
-    unsafe { context_switch_inner(old, new, true) }
+    unsafe { context_switch_inner(old, new, true, false) }
 }
 
 /// IRQ-context variant (S7 minimal preemption): called from a tick
@@ -178,7 +213,7 @@ pub unsafe fn context_switch(old: *mut KernelContext, new: *const KernelContext)
 #[cfg(target_os = "none")]
 pub unsafe fn context_switch_from_irq(old: *mut KernelContext, new: *const KernelContext) {
     // SAFETY: per fn contract above.
-    unsafe { context_switch_inner(old, new, false) }
+    unsafe { context_switch_inner(old, new, false, true) }
 }
 
 #[cfg(target_os = "none")]
@@ -186,6 +221,7 @@ unsafe fn context_switch_inner(
     old: *mut KernelContext,
     new: *const KernelContext,
     restore_if: bool,
+    from_irq: bool,
 ) {
     // Normalize new.rsp/fp_state to kernel VAs (see to_kernel_va):
     // pointers captured while identity-executing are phys-form and
@@ -199,6 +235,11 @@ unsafe fn context_switch_inner(
         if !(*n).fp_state.is_null() {
             (*n).fp_state = to_kernel_va((*n).fp_state as u64) as *mut u8;
         }
+        // The outgoing thread is in syscall context exactly when
+        // this is a cooperative switch (IRQ switches come from
+        // ring 3). Record it so the asm restores the right
+        // GS_BASE/KERNEL_GS_BASE pair on switch-in.
+        (*old).in_syscall = !from_irq;
     }
     // SAFETY: per fn contract. The asm core is a naked function
     // (below): a Rust prologue here would desync the ret-slot stack
@@ -211,7 +252,7 @@ unsafe fn context_switch_inner(
     // thread is resumed (the switch-away path never returns here).
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
-        context_switch_asm(old, new);
+        context_switch_asm(old, new, from_irq as u64);
         // Reload kernel data segments BEFORE sti: after an excursion
         // to ring 3 the SS/DS/ES registers still hold user selectors
         // (the asm core only saves GPRs), and a timer IRQ's iretq back
@@ -238,7 +279,8 @@ unsafe fn context_switch_inner(
 /// rdi=old, rsi=new. Sequence: push callee-saved, fxsave old, store
 /// rsp, cache new rsp/fp/cr3, load CR3, load rsp, fxrstor, pop in
 /// reverse, `ret` into the saved continuation/entry. Field offsets:
-/// rsp@0, fp_state@80, cr3@88, gs_base@96 (asserted below).
+/// rsp@0, fp_state@80, cr3@88, gs_base@96, user_rsp@104,
+/// syscall_stack_top@112 (asserted below).
 ///
 /// SAFETY: the whole body is the `naked_asm!` sequence (no Rust
 /// prologue/epilogue by design — a prologue would desync the
@@ -248,7 +290,11 @@ unsafe fn context_switch_inner(
 /// new.cr3 a valid PML4 covering both stacks.
 #[cfg(target_os = "none")]
 #[unsafe(naked)]
-pub extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const KernelContext) {
+pub extern "C" fn context_switch_asm(
+    old: *mut KernelContext,
+    new: *const KernelContext,
+    from_irq: u64,
+) {
     core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -258,11 +304,23 @@ pub extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const Kernel
         "push r13",
         "push r14",
         "push r15",
+        "mov r11, rdx",
         "mov rax, [rdi + 80]",
         "test rax, rax",
         "jz 2f",
         "fxsave [rax]",
         "2:",
+        // Stash this thread's saved user RSP (CpuArea+16) into old@104
+        // before the CR3 load (via old.kernel_gs_base so we never
+        // dereference GS_BASE=0 on kernel or int 0x2E contexts).
+        "test r11, r11",
+        "jnz 6f",
+        "mov rcx, [rdi + 128]",
+        "test rcx, rcx",
+        "jz 6f",
+        "mov rax, [rcx + 16]",
+        "mov [rdi + 104], rax",
+        "6:",
         "mov [rdi], rsp",
         // Cache new rsp + fp_state BEFORE the CR3 load: after the
         // switch, `new` may be an identity-form pointer that is
@@ -279,13 +337,64 @@ pub extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const Kernel
         "jz 4f",
         "fxrstor [rdx]",
         "4:",
-        // Restore GS_BASE from new@96 (wrmsr 0xC000_0100).
-        // Thread contexts are seeded with the CpuArea VA, so
-        // first trampoline entry always sees GS_BASE=CpuArea
-        // and the trampoline's swapgs exchanges it to user 0.
-        "mov rax, [rsi + 96]",
+        // Restore FS_BASE (new@120, TEB for user threads).
+        // wrmsr consumes EDX:EAX, so split RAX explicitly (a
+        // 32-bit shr by 32 would be a no-op).
+        "mov rax, [rsi + 120]",
+        "mov rdx, rax",
+        "shr rdx, 32",
         "mov ecx, 0xC0000100",
         "wrmsr",
+        // Restore GS_BASE / KERNEL_GS_BASE by the NEW thread's
+        // saved state (new@136 in_syscall) when new is a user thread
+        // (new.kernel_gs_base != 0). Kernel threads (kernel_gs_base==0)
+        // keep the active kernel GS_BASE untouched.
+        "cmp qword ptr [rsi + 128], 0",
+        "je 9f",
+        "cmp byte ptr [rsi + 136], 0",
+        "je 8f",
+        "mov rax, [rsi + 128]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000101",
+        "wrmsr",
+        "mov rax, [rsi + 96]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000102",
+        "wrmsr",
+        "jmp 9f",
+        "8:",
+        "mov rax, [rsi + 96]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000101",
+        "wrmsr",
+        "mov rax, [rsi + 128]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000102",
+        "wrmsr",
+        "9:",
+        // Restore this thread's user RSP (CpuArea+16) and dedicated
+        // syscall-stack top (CpuArea+0) directly via new.kernel_gs_base
+        // (CpuArea VA for user threads; 0 for kernel threads). Using
+        // the CpuArea pointer directly instead of `gs:` works even when
+        // new.in_syscall == 0 (where GS_BASE was just loaded with the
+        // user TEB, not CpuArea).
+        "mov rcx, [rsi + 128]",
+        "test rcx, rcx",
+        "jz 5f",
+        "mov rax, [rsi + 104]",
+        "test rax, rax",
+        "jz 7f",
+        "mov [rcx + 16], rax",
+        "7:",
+        "mov rax, [rsi + 112]",
+        "test rax, rax",
+        "jz 5f",
+        "mov [rcx + 0], rax",
+        "5:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -298,11 +407,16 @@ pub extern "C" fn context_switch_asm(old: *mut KernelContext, new: *const Kernel
     );
 }
 
-const _: () = assert!(core::mem::size_of::<KernelContext>() == 104);
+const _: () = assert!(core::mem::size_of::<KernelContext>() == 144);
 const _: () = assert!(core::mem::offset_of!(KernelContext, rsp) == 0);
 const _: () = assert!(core::mem::offset_of!(KernelContext, fp_state) == 80);
 const _: () = assert!(core::mem::offset_of!(KernelContext, cr3) == 88);
 const _: () = assert!(core::mem::offset_of!(KernelContext, gs_base) == 96);
+const _: () = assert!(core::mem::offset_of!(KernelContext, user_rsp) == 104);
+const _: () = assert!(core::mem::offset_of!(KernelContext, syscall_stack_top) == 112);
+const _: () = assert!(core::mem::offset_of!(KernelContext, fs_base) == 120);
+const _: () = assert!(core::mem::offset_of!(KernelContext, kernel_gs_base) == 128);
+const _: () = assert!(core::mem::offset_of!(KernelContext, in_syscall) == 136);
 
 #[cfg(test)]
 mod tests {

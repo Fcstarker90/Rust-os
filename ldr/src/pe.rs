@@ -669,6 +669,70 @@ pub fn tls_callbacks_ex<M: VaMem>(
 /// then `jmp final_jump`. This is how the loader runs TLS callbacks
 /// and DLL entry points before jumping to the exe entry (they
 /// `ret` back into the trampoline). Returns bytes written.
+/// Static TLS template for one loaded image (M2): the loader
+/// copies `[template_va, template_va + size)` into a fresh
+/// per-thread block and publishes the block VA in
+/// `TEB.TlsSlots[index]`; `index_va` (the image's `_tls_index`
+/// cell, `AddressOfIndex`) is written by the kernel loader.
+/// PE32+ IMAGE_TLS_DIRECTORY64: StartAddressOfRawData@0,
+/// EndAddressOfRawData@8, AddressOfIndex@16, Characteristics@24.
+/// PE32 form: u32 fields @0/@4/@8, Characteristics@12.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsInfo {
+    pub template_va: u64,
+    pub size: u32,
+    pub align: u32,
+    pub index_va: u64,
+}
+
+/// Parse the TLS data directory for a mapped image. Returns
+/// `None` when the image has no TLS directory (the common case
+/// for the M2 shim DLLs).
+pub fn tls_info_ex<M: VaMem>(
+    mem: &mut M,
+    image_base: u64,
+    tls_dir: DataDirectory,
+    is_64: bool,
+) -> KernelResult<Option<TlsInfo>> {
+    if tls_dir.rva == 0 {
+        return Ok(None);
+    }
+    let dir_va = image_base + tls_dir.rva as u64;
+    // Characteristics is the LAST field: +32 (PE32+), +16 (PE32).
+    // (+24/+12 are AddressOfCallBacks, not Characteristics.)
+    let (start, end, index_va, characteristics) = if is_64 {
+        (
+            read_u64_va(mem, dir_va)?,
+            read_u64_va(mem, dir_va + 8)?,
+            read_u64_va(mem, dir_va + 16)?,
+            read_u32_va(mem, dir_va + 32)?,
+        )
+    } else {
+        (
+            read_u32_va(mem, dir_va)? as u64,
+            read_u32_va(mem, dir_va + 4)? as u64,
+            read_u32_va(mem, dir_va + 8)? as u64,
+            read_u32_va(mem, dir_va + 16)?,
+        )
+    };
+    if end <= start || index_va == 0 {
+        return Err(NtStatus::INVALID_IMAGE_FORMAT);
+    }
+    // Characteristics low word is the alignment; 0 means the
+    // default (8) — common for rustc-produced TLS directories.
+    let align = characteristics & 0x00FF_FFFF;
+    let align = if align == 0 { 8 } else { align };
+    if !align.is_power_of_two() {
+        return Err(NtStatus::INVALID_IMAGE_FORMAT);
+    }
+    Ok(Some(TlsInfo {
+        template_va: start,
+        size: (end - start) as u32,
+        align,
+        index_va,
+    }))
+}
+
 pub fn build_call_trampoline(
     out: &mut [u8],
     calls: &[(u64, u64, u64)],
@@ -996,7 +1060,7 @@ mod tests {
         assert_eq!(info.image_base, 0x0040_0000);
         assert_eq!(info.entry_rva, 0x1000);
         assert_eq!(info.subsystem, 2);
-        let plan = load_plan(&info).unwrap();
+        let plan = super::load_plan(&info).unwrap();
         assert_eq!(plan.segment_count, 1);
         assert!(plan.segments[0].flags.is_executable());
         // Mismatched (machine, magic) pairs fail closed.
@@ -1169,7 +1233,7 @@ mod tests {
         assert_eq!(info.entry_rva, 0x001C_1E70);
         assert_eq!(info.section_count, 13);
         assert_eq!(info.subsystem, 2);
-        let plan = load_plan(&info).expect("gta3 W^X plan");
+        let plan = super::load_plan(&info).expect("gta3 W^X plan");
         assert_eq!(plan.segment_count, 13);
         // Materialize the image at its preferred base.
         let mut data = Vec::new();
@@ -1673,7 +1737,7 @@ mod tests {
         assert_eq!(info.entry_rva, 0x00458DB8);
         assert_eq!(info.section_count, 8);
         assert_eq!(info.subsystem, 2); // GUI
-        let plan = load_plan(&info).expect("gta-sa W^X plan");
+        let plan = super::load_plan(&info).expect("gta-sa W^X plan");
         assert_eq!(plan.segment_count, 8);
         let mut img = materialize(&bytes, &info);
         let mut seen: Vec<(String, String)> = Vec::new();
@@ -2005,5 +2069,19 @@ mod tests {
             resolved
         );
         assert_eq!(resolved.len(), 221, "SA import scoreboard regressed");
+    }
+}
+
+#[cfg(test)]
+mod debug_real_exe {
+    #[test]
+    fn parse_and_plan_user_std_test() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../user_std_test/target/x86_64-pc-windows-gnu/release/user_std_test.exe");
+        let data = std::fs::read(path).expect("read user_std_test.exe");
+        let info = super::parse_pe(&data).expect("parse_pe user_std_test");
+        assert!(info.is_64);
+        let plan = super::load_plan(&info).expect("load_plan user_std_test");
+        assert!(plan.segment_count >= 5);
+        assert_eq!(plan.image_base, 0x140000000);
     }
 }

@@ -625,9 +625,6 @@ pub fn set_demand_pager_hook(hook: Option<DemandPagerHook>) {
 /// `frame` points at the 15 pushed GPRs; layout documented above.
 #[no_mangle]
 extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool {
-    serial::init_com1();
-    serial::write_str("\nHAL EXCEPTION vector=");
-    serial::write_u64_dec(vector);
     // Frame qword indices: 0..14 regs, 15 vector, 16 error?(if any), then RIP.
     let has_err = vector_has_error_code(vector);
     nt_exc_error_pushed.store(
@@ -641,8 +638,32 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
         let rip = *frame.add(if has_err { 17 } else { 16 });
         (err, rip)
     };
+    // M1/S6 fast path: silent demand-paging for user non-present #PFs.
+    if vector == 14 && error_code & 4 != 0 && error_code & 1 == 0 {
+        let cr2 = read_cr2();
+        let pager = unsafe { DEMAND_PAGER_HOOK };
+        if let Some(p) = pager {
+            if p(cr2, error_code) {
+                return true;
+            }
+        }
+    }
+    serial::init_com1();
+    serial::write_str("\nHAL EXCEPTION vector=");
+    serial::write_u64_dec(vector);
     serial::write_str(" rip=");
     serial::write_u64_hex(rip);
+    // Debug: FS_BASE/GS_BASE at fault time (M2 shell #GP triage).
+    unsafe {
+        let (mut lo, mut hi): (u32, u32);
+        core::arch::asm!("mov ecx, 0xC0000100", "rdmsr", out("eax") lo, out("edx") hi, options(nomem, nostack));
+        serial::write_str(" fs_base=");
+        serial::write_u64_hex((hi as u64) << 32 | lo as u64);
+        core::arch::asm!("mov ecx, 0xC0000101", "rdmsr", out("eax") lo, out("edx") hi, options(nomem, nostack));
+        serial::write_str(" gs_base=");
+        serial::write_u64_hex((hi as u64) << 32 | lo as u64);
+        serial::write_str("\n");
+    }
     if has_err {
         serial::write_str(" error=");
         serial::write_u64_hex(error_code);

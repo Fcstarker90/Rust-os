@@ -10,6 +10,7 @@
 //! read-write-execute section is rejected, never mapped.
 
 #![no_std]
+extern crate alloc;
 
 #[cfg(test)]
 extern crate std;
@@ -17,6 +18,7 @@ extern crate std;
 pub mod pe;
 pub mod synthetic;
 pub mod synthetic32;
+pub mod shim;
 
 /// Memory access over a *loaded* image by VA (kernel: page-table
 /// walk + identity phys; tests: flat buffer).
@@ -28,7 +30,8 @@ pub trait VaMem {
 pub use pe::{
     apply_relocations, build_call_trampoline, find_export, find_export_ordinal, load_plan,
     parse_pe, resolve_imports, resolve_imports_ex, rva_to_offset, section_protection,
-    tls_callbacks, tls_callbacks_ex, ImportRef, LoadPlan, LoadSegment, PeInfo,
+    tls_callbacks, tls_callbacks_ex, tls_info_ex, DataDirectory, ImportRef, LoadPlan, LoadSegment,
+    PeInfo, TlsInfo,
 };
 
 /// Subsystem name (scaffold marker kept from Phase 0).

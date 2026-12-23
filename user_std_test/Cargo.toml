@@ -1,0 +1,8 @@
+[package]
+name = "user_std_test"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+# Built with RUSTFLAGS="-C target-feature=+crt-static" (see STATE.md M2):
+# the host has no MSVC link.exe, so x86_64-pc-windows-gnu is used.
