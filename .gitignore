@@ -15,3 +15,5 @@ __pycache__/
 /.ref/
 /usertest/target/
 /user_std_test/target/
+/user_gpui_smoke/target/
+/apps/*/target/

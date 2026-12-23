@@ -17,9 +17,9 @@ license-clean snippets with attribution recorded here.
 | Repository | License | Copyright | Use in Rust-os |
 |---|---|---|---|
 | `gelenmedya/rustyfiles` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: HyperGlass / Fluent tokens, dock/Start/Explorer geometry, Quick Look + dual-pane UX. |
-| `gelenmedya/hypertask` | MIT | Copyright (c) 2026 denfry | Design reference: snapshot-collector telemetry, heat-tinted busy cells, status-bar pass-time indicator. |
+| `gelenmedya/hypertask` | MIT | Copyright (c) 2026 denfry | **Built (M4)**: `apps/hypertask` compiles the real upstream `src/format.rs` + `src/procs/heat.rs` directly and runs in ring-3 via `gpui_ntos` + `NtQuerySystemInformation`. Design reference: snapshot-collector telemetry, heat-tinted busy cells, status-bar pass-time indicator. |
 | `gelenmedya/inalterm` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: terminal chrome, ConPTY status strip, agent-friendly layout. |
-| `gelenmedya/hypersnip` | MIT | Copyright (c) 2026 gelenmedya | Design reference: snip selection overlay + toolbar modes (Region/Window/Screen). |
+| `gelenmedya/hypersnip` | MIT | Copyright (c) 2026 gelenmedya | **Built (M4)**: `apps/hypersnip` compiles real upstream capture/encode modules against `gpui_ntos` + `NtGdiCaptureScreen`, writing real PNGs to `C:\SNIP_M4.PNG`. Design reference: snip selection overlay + toolbar modes (Region/Window/Screen). |
 | `gelenmedya/hyperdownload` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: download queue tabs, range-based segmented engine model. |
 | `gelenmedya/gpui-pre-windows` | Apache-2.0 | Copyright 2022–2025 Zed Industries, Inc. (upstream `gpui-pre-windows` 0.3.11), fork by rustyfiles | Architecture reference only: GPU/CPU hot-swap renderer (`hybrid` module), platform window/input traits. |
 
@@ -45,6 +45,15 @@ available at the respective repository URLs above.
 - Hand-authored Fluent-style colored SVGs in
   `shell_ui/assets/svg/colored/` (Rust-os originals, GPL-3.0-only
   with the repository).
+
+## Built user-space apps (M3/M4)
+
+- **gpui_ntos** (`crates/gpui_ntos`, Rust-os original, Apache-2.0) — pure-Rust
+  CPU GPUI platform/`Scene` rasterizer matching the `gpui-pre-windows`
+  `hybrid::RendererMode` surface; no upstream GPUI code is vendored.
+- **swash** 0.2.11 (MIT OR Apache-2.0) — pure-Rust TrueType shaping/rasterization
+  for `gpui_ntos` text (no DirectWrite).
+- **image** 0.25 (MIT OR Apache-2.0) — PNG/JPEG/WebP encode for `hypersnip_ntos`.
 
 ## Rendering crates
 

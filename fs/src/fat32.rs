@@ -358,13 +358,13 @@ fn encode_name_83(display: &str, out: &mut [u8; 11]) -> KernelResult<()> {
         return Err(NtStatus::INVALID_PARAMETER);
     }
     for (i, &c) in base.as_bytes().iter().enumerate() {
-        if !c.is_ascii_alphanumeric() {
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'~' || c == b'$') {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         out[i] = c.to_ascii_uppercase();
     }
     for (i, &c) in ext.as_bytes().iter().enumerate() {
-        if !c.is_ascii_alphanumeric() {
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'~' || c == b'$') {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         out[8 + i] = c.to_ascii_uppercase();

@@ -1,0 +1,16 @@
+[package]
+name = "hypertask_ntos"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+gpui_ntos = { path = "../../crates/gpui_ntos" }
+gpui_kit = { path = "../../crates/gpui_kit_bridge" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false

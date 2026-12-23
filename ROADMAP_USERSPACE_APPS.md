@@ -94,8 +94,8 @@ and is **not** the Phase C/D target; Path 1 is.
 | LFN, metadata, watchers, archives (S11) | rustyfiles | FAT32 8.3 only; LFN pending |
 | Real PE loader + `ProcessParameters` + std (S13) | all | ✅ **Done (M2, 2026-12-23, `M2-PASS`)** — 7 synthetic PE32+ shim DLLs, real Win64 `PEB`/`TEB`/`RTL_USER_PROCESS_PARAMETERS`/TLS, real Rust `std` PE32+ binary verified in QEMU |
 | TCP windowing, TLS/HTTP, AFD (S15) | hyperdownload, inalterm | VirtIO-Net + DHCP + UDP only |
-| `NtQuerySystemInformation(SystemProcessInformation)` + `#[repr(C)]` structs | hypertask | **Next (M3)** — ABI_MAP addition queued |
-| Shared-memory compositor surface + capture syscall | gpui, hypersnip | **Next (M3)** — user-space surface syscalls queued |
+| `NtQuerySystemInformation(SystemProcessInformation)` + `#[repr(C)]` structs | hypertask | ✅ **Done (M3, 2026-12-23)** — SSDT 61 classes 0/2/5, real tick/page accounting, `STATUS_INFO_LENGTH_MISMATCH` negotiation (see `ABI_MAP.md` §3.18) |
+| Shared-memory compositor surface + capture syscall | gpui, hypersnip | ✅ **Done (M3/M4, 2026-12-23)** — SSDT 65–72 `NtGdi*` surfaces/input/capture; real HyperTask + HyperSnip run concurrently (`M4-PASS`) |
 
 ## 5. Recommended bring-up order
 
@@ -105,12 +105,13 @@ and is **not** the Phase C/D target; Path 1 is.
    `std::thread` + `Mutex`/`Condvar` + `thread_local!` + SSE + `.join()`,
    monotonic `Instant`, `std::fs::read_to_string(C:\HELLO.TXT)`, clean
    `ExitProcess(0)` + leak-free teardown.
-2. 🚧 **Next (M3)** — `gpui-pre-windows` CPU-mode single-window smoke test via
-   the `gpui-ntos` backend (shared-memory surfaces + input + timers +
-   `NtQuerySystemInformation`).
-3. **HyperSnip + HyperTask** — smallest OS surfaces; prove
-   screen capture, `NtQuerySystemInformation`, background
-   threads, and CPU rendering in user space.
+2. ✅ **Done (M3, 2026-12-23, `M3-PASS`)** — `gpui-ntos` pure-Rust CPU backend
+   (`crates/gpui_ntos`: `swash` Inter/JetBrains Mono text, SDF/shadow/sprite
+   `Scene` rasterizer, `hybrid::RendererMode`) + shared-memory surfaces,
+   input, timers, `NtQuerySystemInformation`; proven by `user_gpui_smoke.exe`.
+3. ✅ **Done (M4, 2026-12-23, `M4-PASS`)** — real HyperSnip + HyperTask compiled
+   from `.ref/` against `gpui_ntos`, run concurrently in ring 3; HyperSnip
+   captured the live HyperTask window to `C:\SNIP_M4.PNG`.
 4. **rustyfiles** — Explorer + Dock + Start replace the kernel
    Slint bring-up shell.
 5. **inalterm** — once ConPTY/pipes land.
@@ -119,11 +120,12 @@ and is **not** the Phase C/D target; Path 1 is.
 
 ## 6. ABI additions queued for Phase D
 
-- `SYSTEM_PROCESS_INFORMATION` (`#[repr(C)]`, SSDT `NtQuerySystemInformation`)
-  — register in `ABI_MAP.md` when implemented.
-- Surface syscalls (`NtCreateSurface`, `NtPresentSurface`) and a
-  screen-capture syscall for user-space snip.
+- ✅ `SYSTEM_PROCESS_INFORMATION` + SSDT 61 `NtQuerySystemInformation` —
+  implemented (M3), registered in `ABI_MAP.md` §3.18.
+- ✅ Surface syscalls (SSDT 65–72 `NtGdi*`) + screen capture (SSDT 71) —
+  implemented (M3), registered in `ABI_MAP.md`.
 - ConPTY pipe pair + `NtReadFile`/`NtWriteFile` on pipe handles.
 
-M1 (`M1-PASS`) and M2 (`M2-PASS`) are now complete and boot-verified;
-M3 (`gpui-ntos` + surfaces + `NtQuerySystemInformation`) is next (see `STATE.md`).
+M1 (`M1-PASS`), M2 (`M2-PASS`), M3 (`M3-PASS`), and M4 (`M4-PASS`) are
+complete and boot-verified; M5 (real `rustyfiles` replacing the frozen Slint
+shell) is next (see `STATE.md`).

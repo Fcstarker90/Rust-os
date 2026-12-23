@@ -1,0 +1,16 @@
+[package]
+name = "hypersnip_ntos"
+version = "0.1.9"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+gpui_ntos = { path = "../../crates/gpui_ntos" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false

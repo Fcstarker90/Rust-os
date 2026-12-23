@@ -239,6 +239,15 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
     # --- staging plan (tree + geometry) before touching the image ---
     game_children = None
     _sel_skipped = 0
+    # Account for M4 user-space PE32+ apps staged at C: root + 2 MiB free slack.
+    repo_root_sz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    m4_paths = [
+        os.path.join(repo_root_sz, "apps", "hypertask", "target", "x86_64-pc-windows-gnu", "release", "hypertask_ntos.exe"),
+        os.path.join(repo_root_sz, "apps", "hypersnip", "target", "x86_64-pc-windows-gnu", "release", "hypersnip_ntos.exe"),
+        os.path.join(repo_root_sz, "apps", "user_busy_worker", "target", "x86_64-pc-windows-gnu", "release", "user_busy_worker.exe"),
+    ]
+    _bspc_est = spc if spc is not None else (8 if gta3_dir else 1)
+    m4_clusters = sum(-(-os.path.getsize(p) // (_bspc_est * SECTOR)) for p in m4_paths if os.path.isfile(p)) + 256
     if gta3_dir:
         # Always prune by priority to the volume budget (default cap
         # 256 MiB — the largest volume this OVMF boots reliably).
@@ -246,12 +255,12 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         _btotal = (size_mib or 256) * 2048
         _bfs = fat_size(_btotal)
         _budget = _btotal - (RESERVED + NFATS * _bfs)
-        _budget_clusters = _budget // _bspc - 16  # slack for dirs/root
+        _budget_clusters = _budget // _bspc - 16 - m4_clusters  # slack for dirs/root + M4 apps
         game_children, _sel_skipped, _tb = select_tree(gta3_dir, _bspc, _budget_clusters)
     if spc is None:
         spc = 8 if gta3_dir else 1
     bmp_clusters = -(-len(BLOOM_BMP) // (spc * SECTOR))
-    needed = 2 + bmp_clusters + (1 if go_marker else 0)
+    needed = 2 + bmp_clusters + (1 if go_marker else 0) + m4_clusters
     if game_children is not None:
         wrapped = [(name83("DESKTOP", ""), True, gta3_dir,
                     [(name83("GTA3", ""), True, gta3_dir, game_children)])]
@@ -408,6 +417,19 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         e3 = dir_entry(name83("GTA3GO", "TXT"), fc, 3)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e3
         dir_slot += 1
+    # Stage M4 user-space PE32+ apps (8.3 names at C: root) when built.
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    m4_bins = [
+        ("HYPRTASK", "EXE", os.path.join(repo_root, "apps", "hypertask", "target", "x86_64-pc-windows-gnu", "release", "hypertask_ntos.exe")),
+        ("HYPRSNIP", "EXE", os.path.join(repo_root, "apps", "hypersnip", "target", "x86_64-pc-windows-gnu", "release", "hypersnip_ntos.exe")),
+        ("BUSYWORK", "EXE", os.path.join(repo_root, "apps", "user_busy_worker", "target", "x86_64-pc-windows-gnu", "release", "user_busy_worker.exe")),
+    ]
+    for stem, ext, host_p in m4_bins:
+        if os.path.isfile(host_p):
+            fc = alloc_file(host_p)
+            ent = dir_entry(name83(stem, ext), fc, os.path.getsize(host_p))
+            img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+            dir_slot += 1
     if game_children is not None:
         desktop_first = alloc_dir(
             [(name83("GTA3", ""), True, gta3_dir, game_children)], 0)

@@ -59,13 +59,27 @@ pub const D3DRS_ALPHATESTENABLE: u32 = 15;
 pub const D3DRS_SRCBLEND: u32 = 19;
 pub const D3DRS_DESTBLEND: u32 = 20;
 pub const D3DRS_CULLMODE: u32 = 22;
+pub const D3DRS_ZFUNC: u32 = 23;
 pub const D3DRS_ALPHAREF: u32 = 24;
+pub const D3DRS_ALPHAFUNC: u32 = 25;
 pub const D3DRS_ALPHABLENDENABLE: u32 = 27;
+pub const D3DRS_FOGENABLE: u32 = 28;
+pub const D3DRS_FOGCOLOR: u32 = 34;
 pub const D3DRS_TEXTUREFACTOR: u32 = 60;
 /// D3DRS_LIGHTING: enable per-vertex lighting (default off).
 pub const D3DRS_LIGHTING: u32 = 130;
 /// D3DRS_AMBIENT: ambient light color (0xAARRGGBB, default black).
 pub const D3DRS_AMBIENT: u32 = 139;
+
+/// D3DCMPFUNC values.
+pub const D3DCMP_NEVER: u32 = 1;
+pub const D3DCMP_LESS: u32 = 2;
+pub const D3DCMP_EQUAL: u32 = 3;
+pub const D3DCMP_LESSEQUAL: u32 = 4;
+pub const D3DCMP_GREATER: u32 = 5;
+pub const D3DCMP_NOTEQUAL: u32 = 6;
+pub const D3DCMP_GREATEREQUAL: u32 = 7;
+pub const D3DCMP_ALWAYS: u32 = 8;
 
 /// D3DCULL values.
 pub const D3DCULL_NONE: u32 = 1;
@@ -533,9 +547,13 @@ pub struct D3d8State {
     cur_tex: usize,
     z_enable: bool,
     z_write: bool,
+    z_func: u32,
     alpha_blend: bool,
     alpha_test: bool,
     alpha_ref: u8,
+    alpha_func: u32,
+    fog_enable: bool,
+    fog_color: u32,
     src_blend: u32,
     dst_blend: u32,
     cull_mode: u32,
@@ -583,9 +601,13 @@ impl D3d8State {
             cur_tex: 0,
             z_enable: true,
             z_write: true,
+            z_func: D3DCMP_LESSEQUAL,
             alpha_blend: false,
             alpha_test: false,
             alpha_ref: 0,
+            alpha_func: D3DCMP_GREATEREQUAL,
+            fog_enable: false,
+            fog_color: 0x0080_90A0,
             src_blend: D3DBLEND_SRCALPHA,
             dst_blend: D3DBLEND_INVSRCALPHA,
             cull_mode: D3DCULL_NONE,
@@ -1137,15 +1159,230 @@ impl D3d8State {
         match state {
             D3DRS_ZENABLE => self.z_enable = value != 0,
             D3DRS_ZWRITEENABLE => self.z_write = value != 0,
+            D3DRS_ZFUNC => self.z_func = value,
             D3DRS_ALPHATESTENABLE => self.alpha_test = value != 0,
             D3DRS_ALPHAREF => self.alpha_ref = (value & 0xFF) as u8,
+            D3DRS_ALPHAFUNC => self.alpha_func = value,
             D3DRS_ALPHABLENDENABLE => self.alpha_blend = value != 0,
+            D3DRS_FOGENABLE => self.fog_enable = value != 0,
+            D3DRS_FOGCOLOR => self.fog_color = value,
             D3DRS_SRCBLEND => self.src_blend = value,
             D3DRS_DESTBLEND => self.dst_blend = value,
             D3DRS_CULLMODE => self.cull_mode = value,
             D3DRS_LIGHTING => self.lighting_enabled = value != 0,
             D3DRS_AMBIENT => self.ambient = value,
             _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_pass(func: u32, a: u32, b: u32) -> bool {
+        match func {
+            D3DCMP_NEVER => false,
+            D3DCMP_LESS => a < b,
+            D3DCMP_EQUAL => a == b,
+            D3DCMP_LESSEQUAL => a <= b,
+            D3DCMP_GREATER => a > b,
+            D3DCMP_NOTEQUAL => a != b,
+            D3DCMP_GREATEREQUAL => a >= b,
+            _ => true,
+        }
+    }
+
+    /// Fetch a non-RHW 3D vertex into homogeneous clip space for near-plane clipping.
+    fn fetch_clip_vertex(
+        &self,
+        vdata: &[u8],
+        stride: usize,
+        index: usize,
+        lay: FvfLayout,
+    ) -> Option<([i64; 4], i64, i64, u32, [i64; 3])> {
+        let base = index.checked_mul(stride)?;
+        if base + 12 > vdata.len() || !lay.has_pos {
+            return None;
+        }
+        let color = match lay.diffuse_off {
+            Some(o) if base + o + 4 <= vdata.len() => u32_at(vdata, base + o),
+            _ => 0xFFFF_FFFF,
+        };
+        let (u, v) = match lay.uv_off {
+            Some(o) if base + o + 8 <= vdata.len() => {
+                (f32_at_q16(vdata, base + o), f32_at_q16(vdata, base + o + 4))
+            }
+            _ => (0, 0),
+        };
+        let normal = match lay.normal_off {
+            Some(o) if base + o + 12 <= vdata.len() => [
+                f32_at_q16(vdata, base + o),
+                f32_at_q16(vdata, base + o + 4),
+                f32_at_q16(vdata, base + o + 8),
+            ],
+            _ => [0, 0, Q16_ONE],
+        };
+        let x = f32_at_q16(vdata, base);
+        let y = f32_at_q16(vdata, base + 4);
+        let z = f32_at_q16(vdata, base + 8);
+        let clip = self.mvp.transform_pos(x, y, z);
+        Some((clip, u, v, color, normal))
+    }
+
+    fn project_clip_vertex(
+        &self,
+        clip: [i64; 4],
+        u: i64,
+        v: i64,
+        color: u32,
+        normal: [i64; 3],
+    ) -> Option<ScreenVert> {
+        if clip[3] <= (Q16_ONE >> 7) {
+            return None;
+        }
+        let half_w = self.vp_w << 15;
+        let half_h = self.vp_h << 15;
+        let sx = (self.vp_x << 16)
+            + half_w
+            + ((clip[0] as i128 * half_w as i128) / clip[3] as i128) as i64;
+        let sy = (self.vp_y << 16) + half_h
+            - ((clip[1] as i128 * half_h as i128) / clip[3] as i128) as i64;
+        let sz = (((clip[2] as i128 * 65535) / clip[3] as i128) as i64).clamp(0, 65535);
+        let lim_x = (WIDTH as i64) << 20;
+        let lim_y = (HEIGHT as i64) << 20;
+        if sx < -lim_x
+            || sx > lim_x + (self.vp_w << 16)
+            || sy < -lim_y
+            || sy > lim_y + (self.vp_h << 16)
+        {
+            return None;
+        }
+        let invw = (((1i128 << 32) / clip[3] as i128).clamp(1, 1 << 26)) as i64;
+        let uc = u.clamp(-(1 << 26), 1 << 26);
+        let vc = v.clamp(-(1 << 26), 1 << 26);
+        Some(ScreenVert {
+            x: sx,
+            y: sy,
+            z: sz,
+            u,
+            v,
+            iu: (uc as i128 * invw as i128 >> 16) as i64,
+            iv: (vc as i128 * invw as i128 >> 16) as i64,
+            invw,
+            color,
+            nx: normal[0],
+            ny: normal[1],
+            nz: normal[2],
+        })
+    }
+
+    /// Clip a 3D triangle against the D3D8 near plane (`clip.z >= 0` and
+    /// `clip.w >= NEAR_W`) in homogeneous clip space before perspective divide,
+    /// emitting 0, 1, or 2 screen triangles. Eliminates missing road/wall holes
+    /// and near-plane exploded triangle spikes when driving close to geometry.
+    fn clip_and_raster_3d(
+        &mut self,
+        color_buf: &mut [u32],
+        z_buf: &mut [u16],
+        tex_pool: &[u32],
+        vdata: &[u8],
+        stride: usize,
+        lay: FvfLayout,
+        i0: usize,
+        i1: usize,
+        i2: usize,
+    ) {
+        let (Some(cv0), Some(cv1), Some(cv2)) = (
+            self.fetch_clip_vertex(vdata, stride, i0, lay),
+            self.fetch_clip_vertex(vdata, stride, i1, lay),
+            self.fetch_clip_vertex(vdata, stride, i2, lay),
+        ) else {
+            return;
+        };
+        const NEAR_W: i64 = Q16_ONE >> 6; // ~0.0156
+        // Quick accept: all 3 vertices strictly in front of near plane and inside far plane.
+        let in0 = cv0.0[3] >= NEAR_W && cv0.0[2] >= 0;
+        let in1 = cv1.0[3] >= NEAR_W && cv1.0[2] >= 0;
+        let in2 = cv2.0[3] >= NEAR_W && cv2.0[2] >= 0;
+        if !in0 && !in1 && !in2 {
+            return;
+        }
+        // Quick far-plane reject if all 3 vertices have z > w.
+        if cv0.0[2] > cv0.0[3] && cv1.0[2] > cv1.0[3] && cv2.0[2] > cv2.0[3] {
+            return;
+        }
+        if in0 && in1 && in2 {
+            if let (Some(s0), Some(s1), Some(s2)) = (
+                self.project_clip_vertex(cv0.0, cv0.1, cv0.2, cv0.3, cv0.4),
+                self.project_clip_vertex(cv1.0, cv1.1, cv1.2, cv1.3, cv1.4),
+                self.project_clip_vertex(cv2.0, cv2.1, cv2.2, cv2.3, cv2.4),
+            ) {
+                self.raster_tri(color_buf, z_buf, tex_pool, s0, s1, s2, false);
+            }
+            return;
+        }
+        // Sutherland-Hodgman clip against z >= 0 (D3D near plane) using Q16 t.
+        type CV = ([i64; 4], i64, i64, u32, [i64; 3]);
+        let lerp_cv = |a: CV, b: CV, da: i64, db: i64| -> CV {
+            let denom = (da - db) as i128;
+            let t = if denom == 0 {
+                0i64
+            } else {
+                (((da as i128) << 16) / denom).clamp(0, Q16_ONE as i128) as i64
+            };
+            let lp = |p: i64, q: i64| p + (((q - p) as i128 * t as i128) >> 16) as i64;
+            let lc = |c0: u32, c1: u32| -> u32 {
+                let mut out = 0u32;
+                for sh in [0, 8, 16, 24] {
+                    let a0 = ((c0 >> sh) & 0xFF) as i64;
+                    let a1 = ((c1 >> sh) & 0xFF) as i64;
+                    let v = (a0 + (((a1 - a0) * t) >> 16)).clamp(0, 255) as u32;
+                    out |= v << sh;
+                }
+                out
+            };
+            (
+                [
+                    lp(a.0[0], b.0[0]),
+                    lp(a.0[1], b.0[1]),
+                    lp(a.0[2], b.0[2]).max(0),
+                    lp(a.0[3], b.0[3]).max(NEAR_W),
+                ],
+                lp(a.1, b.1),
+                lp(a.2, b.2),
+                lc(a.3, b.3),
+                [lp(a.4[0], b.4[0]), lp(a.4[1], b.4[1]), lp(a.4[2], b.4[2])],
+            )
+        };
+        let input = [cv0, cv1, cv2];
+        let mut poly = [cv0; 4];
+        let mut n = 0usize;
+        for i in 0..3 {
+            let cur = input[i];
+            let nxt = input[(i + 1) % 3];
+            let d_cur = cur.0[2].min(cur.0[3] - NEAR_W);
+            let d_nxt = nxt.0[2].min(nxt.0[3] - NEAR_W);
+            let cur_in = d_cur >= 0;
+            let nxt_in = d_nxt >= 0;
+            if cur_in && n < 4 {
+                poly[n] = cur;
+                n += 1;
+            }
+            if cur_in != nxt_in && n < 4 {
+                poly[n] = lerp_cv(cur, nxt, d_cur, d_nxt);
+                n += 1;
+            }
+        }
+        if n < 3 {
+            return;
+        }
+        let Some(p0) = self.project_clip_vertex(poly[0].0, poly[0].1, poly[0].2, poly[0].3, poly[0].4) else {
+            return;
+        };
+        for k in 1..(n - 1) {
+            if let (Some(p1), Some(p2)) = (
+                self.project_clip_vertex(poly[k].0, poly[k].1, poly[k].2, poly[k].3, poly[k].4),
+                self.project_clip_vertex(poly[k + 1].0, poly[k + 1].1, poly[k + 1].2, poly[k + 1].3, poly[k + 1].4),
+            ) {
+                self.raster_tri(color_buf, z_buf, tex_pool, p0, p1, p2, false);
+            }
         }
     }
 
@@ -1301,12 +1538,16 @@ impl D3d8State {
                 D3DPT_TRIANGLEFAN => (s, s + p + 1, s + p + 2),
                 _ => return,
             };
-            if let (Some(v0), Some(v1), Some(v2)) = (
-                self.fetch_vertex(vdata, stride, i0, lay),
-                self.fetch_vertex(vdata, stride, i1, lay),
-                self.fetch_vertex(vdata, stride, i2, lay),
-            ) {
-                self.raster_tri(color_buf, z_buf, tex_pool, v0, v1, v2, lay.is_rhw);
+            if lay.is_rhw {
+                if let (Some(v0), Some(v1), Some(v2)) = (
+                    self.fetch_vertex(vdata, stride, i0, lay),
+                    self.fetch_vertex(vdata, stride, i1, lay),
+                    self.fetch_vertex(vdata, stride, i2, lay),
+                ) {
+                    self.raster_tri(color_buf, z_buf, tex_pool, v0, v1, v2, true);
+                }
+            } else {
+                self.clip_and_raster_3d(color_buf, z_buf, tex_pool, vdata, stride, lay, i0, i1, i2);
             }
         }
     }
@@ -1374,12 +1615,16 @@ impl D3d8State {
             if i0 == i1 || i1 == i2 || i0 == i2 {
                 continue;
             }
-            if let (Some(v0), Some(v1), Some(v2)) = (
-                self.fetch_vertex(vdata, stride, i0, lay),
-                self.fetch_vertex(vdata, stride, i1, lay),
-                self.fetch_vertex(vdata, stride, i2, lay),
-            ) {
-                self.raster_tri(color_buf, z_buf, tex_pool, v0, v1, v2, lay.is_rhw);
+            if lay.is_rhw {
+                if let (Some(v0), Some(v1), Some(v2)) = (
+                    self.fetch_vertex(vdata, stride, i0, lay),
+                    self.fetch_vertex(vdata, stride, i1, lay),
+                    self.fetch_vertex(vdata, stride, i2, lay),
+                ) {
+                    self.raster_tri(color_buf, z_buf, tex_pool, v0, v1, v2, true);
+                }
+            } else {
+                self.clip_and_raster_3d(color_buf, z_buf, tex_pool, vdata, stride, lay, i0, i1, i2);
             }
         }
     }
@@ -1596,21 +1841,22 @@ impl D3d8State {
                 let d = (nx as i128 * ldx as i128
                     + ny as i128 * ldy as i128
                     + nz as i128 * ldz as i128)
-                    >> 32;
+                    >> 16;
                 d.clamp(0, Q16_ONE as i128) as i64
             };
             let ia = dot(a.nx, a.ny, a.nz);
             let ib = dot(b.nx, b.ny, b.nz);
             let ic = dot(c.nx, c.ny, c.nz);
+            // v = [A, R, G, B]: preserve alpha v[0], modulate RGB v[1..4].
             let lit = |v: &[u32; 4], int: i64| -> [u32; 4] {
                 [
-                    ((v[0] as i64 * (ambient[0] + int * light_rgb[0] / Q16_ONE as i64)) / 255)
+                    v[0],
+                    ((v[1] as i64 * (ambient[0] + int * light_rgb[0] / Q16_ONE)) / 255)
                         .clamp(0, 255) as u32,
-                    ((v[1] as i64 * (ambient[1] + int * light_rgb[1] / Q16_ONE as i64)) / 255)
+                    ((v[2] as i64 * (ambient[1] + int * light_rgb[1] / Q16_ONE)) / 255)
                         .clamp(0, 255) as u32,
-                    ((v[2] as i64 * (ambient[2] + int * light_rgb[2] / Q16_ONE as i64)) / 255)
+                    ((v[3] as i64 * (ambient[2] + int * light_rgb[2] / Q16_ONE)) / 255)
                         .clamp(0, 255) as u32,
-                    v[3],
                 ]
             };
             (lit(&ca, ia), lit(&cb, ib), lit(&cc, ic))
@@ -1735,7 +1981,7 @@ impl D3d8State {
                     } else {
                         0
                     };
-                    if !use_z || z16 <= z_buf[idx] {
+                    if !use_z || Self::cmp_pass(self.z_func, z16 as u32, z_buf[idx] as u32) {
                         let (mut sa, mut sr, mut sg, mut sb) = if flat_color {
                             (la[0], la[1], la[2], la[3])
                         } else {
@@ -1751,7 +1997,8 @@ impl D3d8State {
                                 (u_cur, v_cur)
                             } else {
                                 let iw = iw_cur.max(1);
-                                ((u_cur << 16) / iw, (v_cur << 16) / iw)
+                                let inv_iw = (1i64 << 32) / iw;
+                                ((u_cur * inv_iw) >> 16, (v_cur * inv_iw) >> 16)
                             };
                             let tx = (((uu & 0xFFFF) * tw) >> 16) as usize;
                             let ty = (((vv & 0xFFFF) * th) >> 16) as usize;
@@ -1761,21 +2008,45 @@ impl D3d8State {
                             sg = div255(sg * ((texel >> 8) & 0xFF));
                             sb = div255(sb * (texel & 0xFF));
                         }
-                        if !self.alpha_test || sa >= self.alpha_ref as u32 {
+                        if !self.alpha_test || Self::cmp_pass(self.alpha_func, sa, self.alpha_ref as u32) {
                             let out_rgb = if self.alpha_blend {
                                 let dst = color_buf[idx];
                                 let dr = (dst >> 16) & 0xFF;
                                 let dg = (dst >> 8) & 0xFF;
                                 let db = dst & 0xFF;
-                                let (sf, df) = match (self.src_blend, self.dst_blend) {
-                                    (D3DBLEND_ONE, D3DBLEND_ONE) => (255, 255),
-                                    (D3DBLEND_SRCALPHA, D3DBLEND_ONE) => (sa, 255),
-                                    (D3DBLEND_ZERO, D3DBLEND_SRCCOLOR) => (0, sr),
-                                    _ => (sa, 255 - sa),
+                                let (rr, gg, bb) = match (self.src_blend, self.dst_blend) {
+                                    (D3DBLEND_ONE, D3DBLEND_ONE) => (
+                                        (sr + dr).min(255),
+                                        (sg + dg).min(255),
+                                        (sb + db).min(255),
+                                    ),
+                                    (D3DBLEND_SRCALPHA, D3DBLEND_ONE) => (
+                                        (div255(sr * sa) + dr).min(255),
+                                        (div255(sg * sa) + dg).min(255),
+                                        (div255(sb * sa) + db).min(255),
+                                    ),
+                                    (D3DBLEND_ZERO, D3DBLEND_SRCCOLOR)
+                                    | (D3DBLEND_DESTCOLOR, D3DBLEND_ZERO) => (
+                                        div255(sr * dr),
+                                        div255(sg * dg),
+                                        div255(sb * db),
+                                    ),
+                                    (D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR) => (
+                                        (div255(sr * dr) * 2).min(255),
+                                        (div255(sg * dg) * 2).min(255),
+                                        (div255(sb * db) * 2).min(255),
+                                    ),
+                                    (D3DBLEND_ONE, D3DBLEND_INVSRCALPHA) => (
+                                        (sr + div255(dr * (255 - sa))).min(255),
+                                        (sg + div255(dg * (255 - sa))).min(255),
+                                        (sb + div255(db * (255 - sa))).min(255),
+                                    ),
+                                    _ => (
+                                        div255(sr * sa + dr * (255 - sa)).min(255),
+                                        div255(sg * sa + dg * (255 - sa)).min(255),
+                                        div255(sb * sa + db * (255 - sa)).min(255),
+                                    ),
                                 };
-                                let rr = div255(sr * sf + dr * df).min(255);
-                                let gg = div255(sg * sf + dg * df).min(255);
-                                let bb = div255(sb * sf + db * df).min(255);
                                 (rr << 16) | (gg << 8) | bb
                             } else {
                                 (sr << 16) | (sg << 8) | sb
@@ -1918,8 +2189,8 @@ impl D3d8State {
                 }
             }
         }
-        // Precompute x-mapping once per present.
-        let mut x_map = [0u16; 1280];
+        // Precompute x-mapping once per present (supports up to 1920px wide GOP).
+        let mut x_map = [0u16; 1920];
         let max_dw = dst_w.min(x_map.len());
         for dx in 0..max_dw {
             x_map[dx] = ((dx * WIDTH) / dst_w) as u16;

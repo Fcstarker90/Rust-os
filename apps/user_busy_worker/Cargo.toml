@@ -1,0 +1,11 @@
+[package]
+name = "user_busy_worker"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false

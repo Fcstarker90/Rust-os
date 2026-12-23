@@ -48,4 +48,20 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", src2.display());
+    // M3: stage user_gpui_smoke.exe (real std + gpui_ntos PE32+ binary).
+    let src3 = root.join(
+        "user_gpui_smoke/target/x86_64-pc-windows-gnu/release/user_gpui_smoke.exe",
+    );
+    let dst3 = Path::new(&out).join("user_gpui_smoke.exe");
+    if src3.exists() {
+        std::fs::copy(&src3, &dst3).expect("stage user_gpui_smoke.exe");
+        println!("cargo:warning=M3: staged user_gpui_smoke.exe from {}", src3.display());
+    } else {
+        std::fs::write(&dst3, b"").expect("write user_gpui_smoke placeholder");
+        println!(
+            "cargo:warning=M3: user_gpui_smoke.exe not built ({}); M3 harness will skip",
+            src3.display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", src3.display());
 }

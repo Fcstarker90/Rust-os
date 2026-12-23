@@ -24,38 +24,48 @@ fn main() {
     // 2. std::thread + Mutex + Condvar + thread_local! + SSE.
     let state = Arc::new((Mutex::new(0u32), Condvar::new()));
     let mut hs = Vec::new();
-    for _t in 0..2 {
+    let start = Instant::now();
+    for t in 0..2u64 {
         let st = Arc::clone(&state);
         hs.push(thread::spawn(move || {
             let mut x = 0.0f64;
             for _ in 0..1000 {
                 x = (x * 1.0001) + 0.5;
             }
-            TLS_COUNT.with(|c| c.set(c.get() + 1));
+            TLS_COUNT.with(|c| c.set(100 + t));
+            let tls_val = TLS_COUNT.with(|c| c.get());
             let (lock, cvar) = &*st;
             let mut n = lock.lock().unwrap();
             *n += 1;
             cvar.notify_all();
-            x
+            (x, tls_val)
         }));
     }
-    let start = Instant::now();
     let mut sums = 0.0f64;
+    let mut tls_vals = Vec::new();
     for h in hs {
-        sums += h.join().unwrap();
+        let (x, tv) = h.join().unwrap();
+        sums += x;
+        tls_vals.push(tv);
     }
     let elapsed = start.elapsed();
+    assert_eq!(tls_vals, vec![100, 101], "per-thread TLS isolation");
     println!(
-        "threads joined sums={:.3} state={} elapsed={:?}",
+        "threads joined sums={:.3} state={} tls={:?} elapsed={:?}",
         sums,
         state.0.lock().unwrap(),
+        tls_vals,
         elapsed
     );
 
-    // 3. std::time monotonic progression.
-    thread::sleep(Duration::from_millis(1));
+    // 3. std::time monotonic progression + real non-zero elapsed.
+    thread::sleep(Duration::from_millis(2));
     let after = Instant::now();
-    println!("instant monotonic={}", after.duration_since(start) > elapsed);
+    println!(
+        "instant monotonic={} nonzero={}",
+        after.duration_since(start) > elapsed,
+        elapsed.as_nanos() > 0
+    );
 
     // 4. std::fs: read C:\HELLO.TXT.
     match std::fs::read_to_string(r"C:\HELLO.TXT") {

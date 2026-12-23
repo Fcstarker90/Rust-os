@@ -406,29 +406,327 @@ get_module_file_name_w:               ; (hModule, lpFilename, nSize)
 .done:
     ret
 
-get_module_handle:                    ; (lpModuleName) -> ImageBase if NULL
+get_module_handle_a:                  ; (lpModuleNameA) -> base VA
     test rcx, rcx
-    jnz .none
+    jnz .check_a
     mov rax, [gs:0x60]
     mov rax, [rax + 0x10]             ; PEB.ImageBaseAddress
+    ret
+.check_a:
+    ; Advance past any directory prefix ('\' or '/').
+    mov r8, rcx
+.scan_a:
+    mov al, [rcx]
+    test al, al
+    jz .got_a
+    cmp al, '\'
+    je .mark_a
+    cmp al, '/'
+    je .mark_a
+    inc rcx
+    jmp .scan_a
+.mark_a:
+    inc rcx
+    mov r8, rcx
+    jmp .scan_a
+.got_a:
+    ; Read first 4 ASCII chars lowercased into edx.
+    xor edx, edx
+    xor r9d, r9d
+.pack_a:
+    cmp r9d, 4
+    jae .match_a
+    movzx eax, byte [r8 + r9]
+    test al, al
+    jz .match_a
+    or al, 0x20
+    shl r9d, 3
+    mov ecx, r9d
+    shr r9d, 3
+    shl eax, cl
+    or edx, eax
+    inc r9d
+    jmp .pack_a
+.match_a:
+    cmp edx, 0x6C64746E               ; "ntdl"
+    je .ntdll
+    cmp edx, 0x6E72656B               ; "kern"
+    je .k32
+    cmp edx, 0x74726375               ; "ucrt"
+    je .ucrt
+    cmp edx, 0x79726362               ; "bcry"
+    je .bcrypt
+    cmp edx, 0x72657375               ; "user"
+    je .userenv
+    cmp edx, 0x5F327377               ; "ws2_"
+    je .ws2
+    cmp edx, 0x2D697061               ; "api-"
+    jne .none
+    movzx eax, byte [r8 + 16]
+    or al, 0x20
+    cmp al, 's'                       ; api-ms-win-core-synch-...
+    je .synch
+    jmp .ucrt
+.ntdll:
+    mov rax, 0x00007FF600000000
+    ret
+.k32:
+    mov rax, 0x00007FF610000000
+    ret
+.ucrt:
+    mov rax, 0x00007FF620000000
+    ret
+.bcrypt:
+    mov rax, 0x00007FF630000000
+    ret
+.userenv:
+    mov rax, 0x00007FF640000000
+    ret
+.ws2:
+    mov rax, 0x00007FF650000000
+    ret
+.synch:
+    mov rax, 0x00007FF660000000
     ret
 .none:
     xor eax, eax
     ret
 
-get_module_handle_ex:                 ; (flags, lpModuleName, &hModule)
-    test rdx, rdx
-    jnz .none
+get_module_handle_w:                  ; (lpModuleNameW) -> base VA
+    test rcx, rcx
+    jnz .check_w
     mov rax, [gs:0x60]
-    mov rax, [rax + 0x10]             ; PEB.ImageBaseAddress
+    mov rax, [rax + 0x10]
+    ret
+.check_w:
+    mov r8, rcx
+.scan_w:
+    mov ax, [rcx]
+    test ax, ax
+    jz .got_w
+    cmp ax, '\'
+    je .mark_w
+    cmp ax, '/'
+    je .mark_w
+    add rcx, 2
+    jmp .scan_w
+.mark_w:
+    add rcx, 2
+    mov r8, rcx
+    jmp .scan_w
+.got_w:
+    xor edx, edx
+    xor r9d, r9d
+.pack_w:
+    cmp r9d, 4
+    jae .match_w
+    movzx eax, word [r8 + r9 * 2]
+    test ax, ax
+    jz .match_w
+    or al, 0x20
+    mov ecx, r9d
+    shl ecx, 3
+    shl eax, cl
+    or edx, eax
+    inc r9d
+    jmp .pack_w
+.match_w:
+    cmp edx, 0x6C64746E               ; "ntdl"
+    je .ntdll_w
+    cmp edx, 0x6E72656B               ; "kern"
+    je .k32_w
+    cmp edx, 0x74726375               ; "ucrt"
+    je .ucrt_w
+    cmp edx, 0x79726362               ; "bcry"
+    je .bcrypt_w
+    cmp edx, 0x72657375               ; "user"
+    je .userenv_w
+    cmp edx, 0x5F327377               ; "ws2_"
+    je .ws2_w
+    cmp edx, 0x2D697061               ; "api-"
+    jne .none_w
+    movzx eax, word [r8 + 32]
+    or al, 0x20
+    cmp al, 's'
+    je .synch_w
+    jmp .ucrt_w
+.ntdll_w:
+    mov rax, 0x00007FF600000000
+    ret
+.k32_w:
+    mov rax, 0x00007FF610000000
+    ret
+.ucrt_w:
+    mov rax, 0x00007FF620000000
+    ret
+.bcrypt_w:
+    mov rax, 0x00007FF630000000
+    ret
+.userenv_w:
+    mov rax, 0x00007FF640000000
+    ret
+.ws2_w:
+    mov rax, 0x00007FF650000000
+    ret
+.synch_w:
+    mov rax, 0x00007FF660000000
+    ret
+.none_w:
+    xor eax, eax
+    ret
+
+get_module_handle_ex:                 ; (flags, lpModuleNameW, &hModule)
+    test rdx, rdx
+    jnz .by_name
+    mov rax, [gs:0x60]
+    mov rax, [rax + 0x10]
+    jmp .store
+.by_name:
+    ; If GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4), return ImageBase.
+    test ecx, 4
+    jz .lookup
+    mov rax, [gs:0x60]
+    mov rax, [rax + 0x10]
+    jmp .store
+.lookup:
+    push r8
+    mov rcx, rdx
+    sub rsp, 0x20
+    ; Inline lookup via get_module_handle_w logic:
+    mov r8, rcx
+.scan_e:
+    mov ax, [rcx]
+    test ax, ax
+    jz .got_e
+    cmp ax, '\'
+    je .mark_e
+    cmp ax, '/'
+    je .mark_e
+    add rcx, 2
+    jmp .scan_e
+.mark_e:
+    add rcx, 2
+    mov r8, rcx
+    jmp .scan_e
+.got_e:
+    xor edx, edx
+    xor r9d, r9d
+.pack_e:
+    cmp r9d, 4
+    jae .match_e
+    movzx eax, word [r8 + r9 * 2]
+    test ax, ax
+    jz .match_e
+    or al, 0x20
+    mov ecx, r9d
+    shl ecx, 3
+    shl eax, cl
+    or edx, eax
+    inc r9d
+    jmp .pack_e
+.match_e:
+    xor eax, eax
+    cmp edx, 0x6C64746E
+    jne .e2
+    mov rax, 0x00007FF600000000
+    jmp .edone
+.e2:
+    cmp edx, 0x6E72656B
+    jne .e3
+    mov rax, 0x00007FF610000000
+    jmp .edone
+.e3:
+    cmp edx, 0x74726375
+    jne .edone
+    mov rax, 0x00007FF620000000
+.edone:
+    add rsp, 0x20
+    pop r8
+    test rax, rax
+    jz .none_e
+.store:
     test r8, r8
-    jz .ret
+    jz .ret_e
     mov [r8], rax
-.ret:
+.ret_e:
     mov eax, 1
     ret
-.none:
+.none_e:
     xor eax, eax
+    ret
+
+create_process_w:                     ; (appW, cmdW, ..., lpProcInfo@rsp+0x50) -> BOOL
+    sub rsp, 0x160
+    mov rax, [rsp + 0x160 + 0x50]     ; lpProcessInformation
+    mov [rsp + 0x150], rax
+    ; Choose appW if non-null, else cmdW.
+    mov r11, rcx
+    test r11, r11
+    jnz .have_app
+    mov r11, rdx
+.have_app:
+    test r11, r11
+    jz .cp_fail
+    ; Convert UTF-16LE path to ASCII at [rsp+0x40..0xC0].
+    lea r9, [rsp + 0x40]
+    xor eax, eax
+.cp_path:
+    cmp eax, 120
+    jae .cp_pend
+    movzx ecx, word [r11 + rax * 2]
+    test cx, cx
+    jz .cp_pend
+    mov [r9 + rax], cl
+    inc eax
+    jmp .cp_path
+.cp_pend:
+    mov byte [r9 + rax], 0
+    ; Convert cmdW if non-null at [rsp+0xC0..0x140].
+    lea r10, [rsp + 0xC0]
+    mov byte [r10], 0
+    test rdx, rdx
+    jz .cp_call
+    xor eax, eax
+.cp_cmd:
+    cmp eax, 120
+    jae .cp_cend
+    movzx ecx, word [rdx + rax * 2]
+    test cx, cx
+    jz .cp_cend
+    mov [r10 + rax], cl
+    inc eax
+    jmp .cp_cmd
+.cp_cend:
+    mov byte [r10 + rax], 0
+.cp_call:
+    mov qword [rsp + 0x30], 0         ; out hProcess
+    mov dword [rsp + 0x38], 0         ; out pid
+    lea r10, [rsp + 0x40]             ; arg0 = path
+    lea rdx, [rsp + 0xC0]             ; arg1 = cmd
+    xor r8d, r8d                      ; arg2 = flags
+    lea r9, [rsp + 0x30]              ; arg3 = &hProcess
+    lea rax, [rsp + 0x38]
+    mov [rsp + 0x20], rax             ; arg4 = &pid
+    mov eax, 58                       ; SSDT 58 NtCreateUserProcess
+    syscall
+    test eax, eax
+    jnz .cp_fail
+    mov r11, [rsp + 0x150]
+    test r11, r11
+    jz .cp_ok
+    mov rax, [rsp + 0x30]
+    mov [r11 + 0], rax                ; hProcess
+    mov [r11 + 8], rax                ; hThread
+    mov eax, [rsp + 0x38]
+    mov [r11 + 16], eax               ; dwProcessId
+    mov [r11 + 20], eax               ; dwThreadId
+.cp_ok:
+    mov eax, 1
+    add rsp, 0x160
+    ret
+.cp_fail:
+    xor eax, eax
+    add rsp, 0x160
     ret
 
 get_process_heap:
@@ -519,8 +817,7 @@ heap_free:                            ; (heap, flags, lpMem) via SSDT 3
     sub rsp, 0x30
     lea rax, [r8 - 16]
     mov [rsp + 0x10], rax             ; base cell
-    mov rcx, [rax]
-    mov [rsp + 0x18], rcx             ; size cell = header
+    mov qword [rsp + 0x18], 0         ; MEM_RELEASE requires RegionSize = 0
     mov r10, -1                       ; arg0 = CURRENT_PROCESS
     lea rdx, [rsp + 0x10]             ; arg1 = &base
     lea r8, [rsp + 0x18]              ; arg2 = &size
@@ -587,8 +884,7 @@ heap_realloc:                         ; (heap, flags, lpMem, newSize)
     mov rax, [rsp + 0x40]
     lea rdx, [rax - 16]
     mov [rsp + 0x10], rdx
-    mov rcx, [rdx]
-    mov [rsp + 0x18], rcx
+    mov qword [rsp + 0x18], 0
     mov r10, -1
     lea rdx, [rsp + 0x10]
     lea r8, [rsp + 0x18]
@@ -715,23 +1011,12 @@ set_last_error:
     mov [gs:0x68], ecx
     ret
 
-sleep_poll:                           ; (ms) poll SSDT 9 until elapsed
-    push rbx
-    push r12
-    mov rbx, rcx
-    xor r10d, r10d
-    mov eax, 9
+sleep_poll:                           ; (ms) -> NtDelayExecution(0, ms) SSDT 56
+    mov edx, ecx                      ; arg1 = delay_ms (u32 zero-ext)
+    xor r10d, r10d                    ; arg0 = alertable = 0
+    mov eax, 56
     syscall
-    mov r12, rax
-.loop:
-    xor r10d, r10d
-    mov eax, 9
-    syscall
-    sub rax, r12
-    cmp rax, rbx
-    jb .loop
-    pop r12
-    pop rbx
+    xor eax, eax                      ; SleepEx returns 0
     ret
 
 switch_to_thread:
@@ -925,6 +1210,27 @@ write_console_w:                      ; (h, lpBuffer, nChars, &charsWritten, res
     pop rbx
     ret
 
+write_file_ex:                        ; (handle, buf, n, overlapped, completion)
+    sub rsp, 0x50
+    mov qword [rsp + 0x00], 0
+    mov qword [rsp + 0x08], 0
+    lea rax, [rsp + 0x00]
+    mov [rsp + 0x20], rax
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    mov qword [rsp + 0x38], 0
+    mov r10, rcx
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 1
+    syscall
+    test eax, eax
+    sete al
+    movzx eax, al
+    add rsp, 0x50
+    ret
+
 write_file:                           ; (handle, buf, n, &bytesWritten, overlapped)
     sub rsp, 0x50
     mov [rsp + 0x10], r9              ; &lpBytesWritten
@@ -957,8 +1263,23 @@ write_file:                           ; (handle, buf, n, &bytesWritten, overlapp
     add rsp, 0x50
     ret
 
-get_file_attributes_w:                ; -> INVALID_FILE_ATTRIBUTES
-    mov eax, -1
+get_file_attributes_w:                ; (lpFileName) -> SSDT 64
+    sub rsp, 0x100
+    WIDE_TO_ANSI
+    test rax, rax
+    js .fail
+    lea r10, [rsp + 0x80]
+    lea rdx, [rsp + 0x10]             ; 16B out (attr@0, size@8)
+    mov eax, 64
+    syscall
+    test eax, eax
+    jnz .fail
+    mov eax, [rsp + 0x10]
+    add rsp, 0x100
+    ret
+.fail:
+    mov eax, -1                       ; INVALID_FILE_ATTRIBUTES
+    add rsp, 0x100
     ret
 
 ret_minus_one:
@@ -1086,8 +1407,230 @@ delete_critical_section:
     mov qword [rcx + 24], 0
     ret
 
-wait_for_multiple_objects_failed:
-    mov eax, 0xFFFFFFFF               ; WAIT_FAILED (honest)
+wait_for_multiple_objects_failed:     ; (count, handles*, waitAll, timeoutMs) -> SSDT 57
+    mov r10, rcx
+    mov eax, 57
+    syscall
+    ret
+
+; --- M3 process / sysinfo / compositor shims -----------------------
+open_process:                         ; (desiredAccess, inherit, pid) -> SSDT 59
+    sub rsp, 0x30
+    mov qword [rsp + 0x10], 0
+    mov r10d, ecx                     ; arg0 = desiredAccess
+    mov edx, r8d                      ; arg1 = pid
+    lea r8, [rsp + 0x10]              ; arg2 = &out_handle
+    mov eax, 59
+    syscall
+    test eax, eax
+    jnz .fail
+    mov rax, [rsp + 0x10]
+    add rsp, 0x30
+    ret
+.fail:
+    xor eax, eax
+    add rsp, 0x30
+    ret
+
+get_exit_code_process:                ; (hProc, &lpExitCode) -> SSDT 60 class 0
+    sub rsp, 0x60
+    mov [rsp + 0x08], rdx             ; &lpExitCode
+    mov qword [rsp + 0x20], 0         ; arg4 = ret_len* = NULL
+    mov r10, rcx                      ; arg0 = handle
+    xor edx, edx                      ; arg1 = class 0 (ProcessBasicInformation)
+    lea r8, [rsp + 0x28]              ; arg2 = 48B scratch
+    mov r9d, 48                       ; arg3 = len
+    mov eax, 60
+    syscall
+    test eax, eax
+    jnz .fail
+    mov rdx, [rsp + 0x08]
+    test rdx, rdx
+    jz .ok
+    mov eax, [rsp + 0x28]             ; ExitStatus@0
+    mov [rdx], eax
+.ok:
+    mov eax, 1
+    add rsp, 0x60
+    ret
+.fail:
+    xor eax, eax
+    add rsp, 0x60
+    ret
+
+get_process_times:                    ; (hProc, &create, &exit, &kernel, &user) -> SSDT 60 class 4
+    sub rsp, 0x70
+    mov [rsp + 0x00], rdx             ; &create
+    mov [rsp + 0x08], r8              ; &exit
+    mov [rsp + 0x10], r9              ; &kernel
+    mov rax, [rsp + 0x98]             ; 5th arg (&user)
+    mov [rsp + 0x18], rax
+    mov qword [rsp + 0x20], 0         ; arg4 = ret_len*
+    mov r10, rcx                      ; arg0 = handle
+    mov edx, 4                        ; arg1 = class 4 (ProcessTimes)
+    lea r8, [rsp + 0x40]              ; arg2 = 32B scratch
+    mov r9d, 32                       ; arg3 = len
+    mov eax, 60
+    syscall
+    test eax, eax
+    jnz .fail
+    mov rcx, [rsp + 0x00]
+    test rcx, rcx
+    jz .c2
+    mov rax, [rsp + 0x40]
+    mov [rcx], rax
+.c2:
+    mov rcx, [rsp + 0x08]
+    test rcx, rcx
+    jz .c3
+    mov rax, [rsp + 0x48]
+    mov [rcx], rax
+.c3:
+    mov rcx, [rsp + 0x10]
+    test rcx, rcx
+    jz .c4
+    mov rax, [rsp + 0x50]
+    mov [rcx], rax
+.c4:
+    mov rcx, [rsp + 0x18]
+    test rcx, rcx
+    jz .ok
+    mov rax, [rsp + 0x58]
+    mov [rcx], rax
+.ok:
+    mov eax, 1
+    add rsp, 0x70
+    ret
+.fail:
+    xor eax, eax
+    add rsp, 0x70
+    ret
+
+query_full_process_image_name_w:      ; (hProc, flags, buf, &size) -> SSDT 60 class 27
+    sub rsp, 0x110
+    mov [rsp + 0x08], r8              ; dst wide buf
+    mov [rsp + 0x10], r9              ; &size (DWORD chars)
+    mov qword [rsp + 0x20], 0         ; arg4 = ret_len*
+    mov r10, rcx                      ; arg0 = handle
+    mov edx, 27                       ; arg1 = ProcessImageFileName
+    lea r8, [rsp + 0x40]              ; arg2 = 192B scratch (UNICODE_STRING + UTF-16LE)
+    mov r9d, 192
+    mov eax, 60
+    syscall
+    test eax, eax
+    jnz .fail
+    movzx ecx, word [rsp + 0x40]      ; byte length
+    shr ecx, 1                        ; char count
+    mov rdx, [rsp + 0x10]
+    mov r8d, [rdx]                    ; caller cap (chars)
+    cmp ecx, r8d
+    jae .fail
+    mov r9, [rsp + 0x08]              ; dst
+    lea r10, [rsp + 0x50]             ; src UTF-16LE (scratch + 16)
+    xor eax, eax
+.cp:
+    cmp eax, ecx
+    jae .nul
+    movzx r11d, word [r10 + rax * 2]
+    mov [r9 + rax * 2], r11w
+    inc eax
+    jmp .cp
+.nul:
+    mov word [r9 + rax * 2], 0
+    mov [rdx], ecx
+    mov eax, 1
+    add rsp, 0x110
+    ret
+.fail:
+    xor eax, eax
+    add rsp, 0x110
+    ret
+
+set_priority_class:                   ; (hProc, dwPriorityClass) -> SSDT 62 class 18
+    sub rsp, 0x30
+    mov [rsp + 0x10], edx
+    mov r10, rcx
+    mov edx, 18
+    lea r8, [rsp + 0x10]
+    mov r9d, 4
+    mov eax, 62
+    syscall
+    test eax, eax
+    sete al
+    movzx eax, al
+    add rsp, 0x30
+    ret
+
+get_tick_count:                       ; () -> u32 ms (SSDT 9)
+    xor r10d, r10d
+    mov eax, 9
+    syscall
+    ret
+
+get_tick_count64:                     ; () -> u64 ms (SSDT 9 with out_ptr)
+    sub rsp, 0x20
+    mov qword [rsp + 0x10], 0
+    lea r10, [rsp + 0x10]
+    mov eax, 9
+    syscall
+    mov rax, [rsp + 0x10]
+    add rsp, 0x20
+    ret
+
+nt_query_info_process:                ; (h, class, buf, len, retLen*) -> SSDT 60
+    sub rsp, 0x38
+    mov rax, [rsp + 0x60]             ; orig [rsp+0x28] = retLen*
+    mov [rsp + 0x20], rax
+    mov r10, rcx
+    mov eax, 60
+    syscall
+    add rsp, 0x38
+    ret
+
+nt_gdi_create_surface:                ; (w, h, x, y, flags, outInfo*) -> SSDT 65
+    sub rsp, 0x38
+    mov rax, [rsp + 0x60]             ; orig [rsp+0x28] = flags
+    mov [rsp + 0x20], rax
+    mov rax, [rsp + 0x68]             ; orig [rsp+0x30] = outInfo*
+    mov [rsp + 0x28], rax
+    mov r10, rcx
+    mov eax, 65
+    syscall
+    add rsp, 0x38
+    ret
+
+nt_gdi_present_surface:               ; (h, dx, dy, dw, dh) -> SSDT 67
+    sub rsp, 0x38
+    mov rax, [rsp + 0x60]             ; orig [rsp+0x28] = dh
+    mov [rsp + 0x20], rax
+    mov r10, rcx
+    mov eax, 67
+    syscall
+    add rsp, 0x38
+    ret
+
+nt_gdi_move_resize_surface:           ; (h, x, y, w, h2, outInfo*) -> SSDT 68
+    sub rsp, 0x38
+    mov rax, [rsp + 0x60]             ; orig [rsp+0x28] = h2
+    mov [rsp + 0x20], rax
+    mov rax, [rsp + 0x68]             ; orig [rsp+0x30] = outInfo*
+    mov [rsp + 0x28], rax
+    mov r10, rcx
+    mov eax, 68
+    syscall
+    add rsp, 0x38
+    ret
+
+nt_gdi_capture_screen:                ; (x, y, w, h, dst*, dstLen) -> SSDT 71
+    sub rsp, 0x38
+    mov rax, [rsp + 0x60]             ; orig [rsp+0x28] = dst*
+    mov [rsp + 0x20], rax
+    mov rax, [rsp + 0x68]             ; orig [rsp+0x30] = dstLen
+    mov [rsp + 0x28], rax
+    mov r10, rcx
+    mov eax, 71
+    syscall
+    add rsp, 0x38
     ret
 
 ; --- ucrtbase ------------------------------------------------------
@@ -1180,8 +1723,7 @@ free_crt:                             ; (ptr) header scheme via SSDT 3
     sub rsp, 0x30
     lea rax, [rcx - 16]
     mov [rsp + 0x10], rax
-    mov rcx, [rax]
-    mov [rsp + 0x18], rcx
+    mov qword [rsp + 0x18], 0
     mov r10, -1
     lea rdx, [rsp + 0x10]
     lea r8, [rsp + 0x18]
@@ -1400,4 +1942,442 @@ process_prng:                         ; (buffer=rcx, cbBuffer=rdx) -> BOOL
     jmp .bcopy
 .done:
     mov eax, 1
+    ret
+
+; --- UCRT math (x87 / SSE2, Win64 ABI: xmm0/xmm1 -> xmm0) ----------
+
+math_hypot:                           ; double _hypot(double x, double y)
+    mulsd xmm0, xmm0
+    mulsd xmm1, xmm1
+    addsd xmm0, xmm1
+    sqrtsd xmm0, xmm0
+    ret
+
+math_sqrtf:                           ; float sqrtf(float x)
+    sqrtss xmm0, xmm0
+    ret
+
+math_sqrt:                            ; double sqrt(double x)
+    sqrtsd xmm0, xmm0
+    ret
+
+math_floorf:                          ; float floorf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF
+    or ax, 0x0400                     ; round toward -inf
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld dword [rsp]
+    frndint
+    fstp dword [rsp]
+    fldcw [rsp + 8]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_floor:                           ; double floor(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF
+    or ax, 0x0400
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld qword [rsp]
+    frndint
+    fstp qword [rsp]
+    fldcw [rsp + 8]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_ceilf:                           ; float ceilf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF
+    or ax, 0x0800                     ; round toward +inf
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld dword [rsp]
+    frndint
+    fstp dword [rsp]
+    fldcw [rsp + 8]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_ceil:                            ; double ceil(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF
+    or ax, 0x0800
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld qword [rsp]
+    frndint
+    fstp qword [rsp]
+    fldcw [rsp + 8]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_truncf:                          ; float truncf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    or ax, 0x0C00                     ; round toward zero
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld dword [rsp]
+    frndint
+    fstp dword [rsp]
+    fldcw [rsp + 8]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_roundf:                          ; float roundf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF                    ; round to nearest
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld dword [rsp]
+    frndint
+    fstp dword [rsp]
+    fldcw [rsp + 8]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_round:                           ; double round(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fnstcw [rsp + 8]
+    mov ax, [rsp + 8]
+    and ax, 0xF3FF
+    mov [rsp + 12], ax
+    fldcw [rsp + 12]
+    fld qword [rsp]
+    frndint
+    fstp qword [rsp]
+    fldcw [rsp + 8]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_sinf:                            ; float sinf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld dword [rsp]
+    fsin
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_sin:                             ; double sin(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fld qword [rsp]
+    fsin
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_cosf:                            ; float cosf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld dword [rsp]
+    fcos
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_cos:                             ; double cos(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fld qword [rsp]
+    fcos
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_tanf:                            ; float tanf(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld dword [rsp]
+    fptan
+    fstp st0
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_tan:                             ; double tan(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fld qword [rsp]
+    fptan
+    fstp st0
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_atan2f:                          ; float atan2f(float y, float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    movss [rsp + 4], xmm1
+    fld dword [rsp]
+    fld dword [rsp + 4]
+    fpatan
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_atan2:                           ; double atan2(double y, double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    movsd [rsp + 8], xmm1
+    fld qword [rsp]
+    fld qword [rsp + 8]
+    fpatan
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_acosf:                           ; float acosf(float x) = atan2(sqrt(1-x*x), x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld1
+    fld dword [rsp]
+    fmul st0, st0
+    fsubp st1, st0
+    fldz
+    fcomip st0, st1
+    jbe .ok
+    fstp st0
+    fldz
+.ok:
+    fsqrt
+    fld dword [rsp]
+    fpatan
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_fma:                             ; double fma(double a, double b, double c)
+    mulsd xmm0, xmm1
+    addsd xmm0, xmm2
+    ret
+
+math_fmodf:                           ; float fmodf(float x, float y)
+    sub rsp, 24
+    movss [rsp], xmm0
+    movss [rsp + 4], xmm1
+    fld dword [rsp + 4]
+    fld dword [rsp]
+.rem:
+    fprem
+    fnstsw ax
+    test ah, 4
+    jnz .rem
+    fstp dword [rsp]
+    fstp st0
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_fmod:                            ; double fmod(double x, double y)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    movsd [rsp + 8], xmm1
+    fld qword [rsp + 8]
+    fld qword [rsp]
+.rem:
+    fprem
+    fnstsw ax
+    test ah, 4
+    jnz .rem
+    fstp qword [rsp]
+    fstp st0
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_expf:                            ; float expf(float x) = 2^(x * log2(e))
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld dword [rsp]
+    fldl2e
+    fmulp st1, st0
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch st1
+    f2xm1
+    fld1
+    faddp st1, st0
+    fscale
+    fstp st1
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_exp:                             ; double exp(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fld qword [rsp]
+    fldl2e
+    fmulp st1, st0
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch st1
+    f2xm1
+    fld1
+    faddp st1, st0
+    fscale
+    fstp st1
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_powf:                            ; float powf(float x, float y)
+    sub rsp, 24
+    movss [rsp], xmm0
+    movss [rsp + 4], xmm1
+    mov eax, [rsp + 4]
+    and eax, 0x7FFFFFFF
+    jz .ret_one                       ; y == 0 -> 1.0
+    mov eax, [rsp]
+    and eax, 0x7FFFFFFF
+    jz .ret_zero                      ; x == 0 -> 0.0
+    fld dword [rsp + 4]
+    fld dword [rsp]
+    fabs
+    fyl2x
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch st1
+    f2xm1
+    fld1
+    faddp st1, st0
+    fscale
+    fstp st1
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+.ret_one:
+    mov dword [rsp], 0x3F800000
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+.ret_zero:
+    xorps xmm0, xmm0
+    add rsp, 24
+    ret
+
+math_pow:                             ; double pow(double x, double y)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    movsd [rsp + 8], xmm1
+    mov rax, [rsp + 8]
+    shl rax, 1
+    jz .ret_one
+    mov rax, [rsp]
+    shl rax, 1
+    jz .ret_zero
+    fld qword [rsp + 8]
+    fld qword [rsp]
+    fabs
+    fyl2x
+    fld st0
+    frndint
+    fsub st1, st0
+    fxch st1
+    f2xm1
+    fld1
+    faddp st1, st0
+    fscale
+    fstp st1
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+.ret_one:
+    mov rax, 0x3FF0000000000000
+    mov [rsp], rax
+    movsd xmm0, [rsp]
+    add rsp, 24
+    ret
+.ret_zero:
+    xorpd xmm0, xmm0
+    add rsp, 24
+    ret
+
+math_logf:                            ; float logf(float x) = ln(2) * log2(x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fldln2
+    fld dword [rsp]
+    fyl2x
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_log2f:                           ; float log2f(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fld1
+    fld dword [rsp]
+    fyl2x
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_log10f:                          ; float log10f(float x)
+    sub rsp, 24
+    movss [rsp], xmm0
+    fldlg2
+    fld dword [rsp]
+    fyl2x
+    fstp dword [rsp]
+    movss xmm0, [rsp]
+    add rsp, 24
+    ret
+
+math_log:                             ; double log(double x)
+    sub rsp, 24
+    movsd [rsp], xmm0
+    fldln2
+    fld qword [rsp]
+    fyl2x
+    fstp qword [rsp]
+    movsd xmm0, [rsp]
+    add rsp, 24
     ret

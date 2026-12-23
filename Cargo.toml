@@ -4,9 +4,10 @@
 resolver = "2"
 # tools/icon_raster is a standalone asset-prep tool (resvg), not a
 # workspace member: keep it out of `cargo test` / CI workspace builds.
-exclude = ["tools/icon_raster"]
+exclude = ["tools/icon_raster", "user_gpui_smoke", "user_std_test", "usertest"]
 members = [
     "crates/bootinfo",
+    "crates/gpui_ntos",
     "crates/ntabi",
     "crates/ntgfx",
     "crates/ntfont",
@@ -41,6 +42,7 @@ members = [
 # with explicit `--target` (see AGENTS.md).
 default-members = [
     "crates/bootinfo",
+    "crates/gpui_ntos",
     "crates/ntabi",
     "crates/ntgfx",
     "crates/ntfont",

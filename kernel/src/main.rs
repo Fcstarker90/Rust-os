@@ -21,6 +21,7 @@
 extern crate alloc;
 
 mod kheap;
+mod m3;
 
 use bootinfo::{validate_boot_info, BootInfo};
 use core::panic::PanicInfo;
@@ -91,8 +92,8 @@ static mut PDPT_HIGHER: PageTable = PageTable([0; 512]);
 static mut PDPT_DIRECT: PageTable = PageTable([0; 512]);
 static mut PD_DIRECT_ALL: [PageTable; 4] = [PageTable([0; 512]); 4];
 static mut PD_HIGHER: PageTable = PageTable([0; 512]);
-/// 8 PD slots × 512 × 4 KiB = 32 MiB early higher-half mapping capacity.
-static mut PT_HIGHER: [PageTable; 16] = [PageTable([0; 512]); 16];
+/// 32 PD slots × 512 × 4 KiB = 64 MiB early higher-half mapping capacity.
+static mut PT_HIGHER: [PageTable; 32] = [PageTable([0; 512]); 32];
 
 /// Write one byte to the QEMU/Bochs debug console (I/O port 0xE9).
 ///
@@ -218,8 +219,8 @@ pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> ! {
         halt_early(b'3'); // '3' = kernel not loaded by delta plan
     }
     let needed_pages = (image_size + 4095) / 4096;
-    if needed_pages > 16 * 512 {
-        halt_early(b'4'); // '4' = image exceeds early-table capacity (32 MiB)
+    if needed_pages > 32 * 512 {
+        halt_early(b'4'); // '4' = image exceeds early-table capacity (64 MiB)
     }
 
     // Static table addresses as integers (no dereference of VA).
@@ -473,6 +474,8 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m2();
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
+                init_m3_gpui_smoke();
+                init_m4_apps();
                 init_m12(info.kernel_load_base);
                 run_gta3_compat(false);
             }
@@ -1181,6 +1184,10 @@ fn arm_user_resume(id: u32) {
 /// where the scheduler has no runnable switchable threads.
 extern "C" fn kernel_tick_hook() {
     let now = TICK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    m3::account_tick(
+        CURRENT_USER_ID.load(core::sync::atomic::Ordering::Relaxed),
+        hal::cpu::read_cr3(),
+    );
     // M13.6: fire the watcher wakeup once at the phase threshold
     // (event signal + scheduler wake; both IRQ-safe queue ops, no
     // sleeping locks, no allocation).
@@ -1376,6 +1383,10 @@ fn init_ke_ps(lapic_base: u64) {
         // (timer only) has a gate + EOI path; all other LVTs/pins masked.
         core::arch::asm!("sti", options(nomem, nostack));
         serial::write_str("KE: LAPIC timer armed, interrupts enabled\n");
+        m3::calibrate_tsc(serial_tick);
+        serial::write_str("M3: TSC calibrated per_ms=");
+        serial::write_u64_dec(m3::tsc_per_ms());
+        serial::write_str("\n");
 
         // S7 minimal preemption: build the worker, publish its
         // context, then arm. The next timer tick switches into it
@@ -1575,27 +1586,108 @@ impl nt::UserMemory for IdentityUserMem {
 /// Kernel-side syscall services (single-CPU boot globals; the entry
 /// stub runs with interrupts masked by FMASK, and direct-dispatch
 /// smoke runs at PASSIVE — both contexts serialize on the one CPU).
-/// Per-process user-memory backend (M10): copies walk the active
-/// process page table via `KernelVaMem` (translate → identity phys).
+/// Per-process user-memory backend (M10 / M3 multi-process): walks the
+/// currently active CPU CR3 (when a user process is running) so concurrent
+/// ring-3 processes with isolated page tables always access their own VA space.
 struct ProcessUserMem;
+
+#[inline]
+fn current_user_cr3() -> u64 {
+    let active = ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire);
+    if active == 0 {
+        return 0;
+    }
+    hal::cpu::read_cr3()
+}
+
+/// Per-process VM region tables and frame logs for processes spawned via
+/// `NtCreateUserProcess` (SSDT 58), indexed by `m3::PROCESS_TABLE` slot.
+static mut PROC_VM_REGIONS: [Option<alloc::boxed::Box<nt::VmRegionTable>>; m3::MAX_PROCS] =
+    [const { None }; m3::MAX_PROCS];
+static mut PROC_FRAME_LOGS: [Option<alloc::boxed::Box<FrameLog>>; m3::MAX_PROCS] =
+    [const { None }; m3::MAX_PROCS];
+
+/// Find the `PROCESS_TABLE` slot matching `cr3` (for multi-process isolation).
+unsafe fn find_proc_slot_by_cr3(cr3: u64) -> Option<usize> {
+    if cr3 == 0 {
+        return None;
+    }
+    unsafe {
+        let table = &*core::ptr::addr_of!(m3::PROCESS_TABLE);
+        for (i, p) in table.iter().enumerate() {
+            if p.active && !p.exited && p.cr3 == cr3 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Return the `VmRegionTable` for the currently active process CR3.
+unsafe fn active_vm_regions_mut() -> &'static mut nt::VmRegionTable {
+    unsafe {
+        let cr3 = current_user_cr3();
+        if let Some(slot) = find_proc_slot_by_cr3(cr3) {
+            if let Some(ref mut boxed) = (*core::ptr::addr_of_mut!(PROC_VM_REGIONS))[slot] {
+                return &mut **boxed;
+            }
+        }
+        &mut *core::ptr::addr_of_mut!(VM_REGIONS)
+    }
+}
 
 impl nt::UserMemory for ProcessUserMem {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> ntabi::KernelResult<()> {
         use ldr::VaMem as _;
-        let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire);
+        let root = current_user_cr3();
         let mut mem = KernelVaMem {
             mapper: mm::Mapper::new(root),
         };
-        mem.read(addr, buf)
+        if let Err(s) = mem.read(addr, buf) {
+            if !buf.is_empty() && ensure_user_range_paged(root, addr, buf.len() as u64) {
+                return mem.read(addr, buf);
+            }
+            return Err(s);
+        }
+        Ok(())
     }
     fn write(&mut self, addr: u64, data: &[u8]) -> ntabi::KernelResult<()> {
         use ldr::VaMem as _;
-        let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire);
+        let root = current_user_cr3();
         let mut mem = KernelVaMem {
             mapper: mm::Mapper::new(root),
         };
-        mem.write(addr, data)
+        if let Err(s) = mem.write(addr, data) {
+            if !data.is_empty() && ensure_user_range_paged(root, addr, data.len() as u64) {
+                return mem.write(addr, data);
+            }
+            return Err(s);
+        }
+        Ok(())
     }
+}
+
+/// Fault in any committed-but-unmapped demand-paged user pages covering
+/// `[addr, addr + len)` so kernel syscalls (`NtReadFile`, `NtGdiCaptureScreen`,
+/// `NtQuerySystemInformation`, etc.) can copy into freshly `Vec`-allocated
+/// buffers without returning spurious `STATUS_ACCESS_VIOLATION`.
+fn ensure_user_range_paged(root: u64, addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mapper = mm::Mapper::new(root);
+    let mut page = addr & !0xFFF;
+    let mut any = false;
+    while page < end {
+        if mapper.translate(&mut IdentityPhysMem, page).is_none() {
+            if !demand_pager_hook(page, 0) {
+                return false;
+            }
+            any = true;
+        }
+        page = page.saturating_add(4096);
+    }
+    any
 }
 
 static ACTIVE_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -2202,7 +2294,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // allocates a zeroed frame and maps it on first touch.
         // MEM_RELEASE unmaps via the page table and returns frames.
         unsafe {
-            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let regions = active_vm_regions_mut();
             let base_in = if req.base == 0 { None } else { Some(req.base) };
             let (base, size) = match regions.alloc(base_in, req.size, req.alloc_type, req.protect) {
                 Ok(v) => v,
@@ -2231,14 +2323,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // to FRAME_ALLOCATOR. Uncommitted loader reservations are
         // reclaimed by their own FrameLog teardown, never double-freed.
         unsafe {
-            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let regions = active_vm_regions_mut();
             let info = regions.find_reservation(base);
             match regions.free(base, size, free_type) {
                 Ok(()) => {
                     if free_type & nt::vm::alloc_type::MEM_RELEASE != 0 {
                         if let Some((reg_size, _, true)) = info {
                             let pages = (reg_size + 4095) / 4096;
-                            let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+                            let root = current_user_cr3();
                             let mapper = mm::Mapper::new(root);
                             let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
                             for page in 0..pages {
@@ -2258,8 +2350,71 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn terminate_process(&mut self, process_handle: u64, exit_status: i32) -> ntabi::NtStatus {
+        if process_handle == 0x7F00 || process_handle == 0x7F04 {
+            return ntabi::NtStatus::ACCESS_DENIED;
+        }
+        if let Some(pslot) = m3::proc_handle_to_slot(process_handle) {
+            // Terminating another process by handle (e.g. HyperTask End Task).
+            // SAFETY: single-CPU syscall context.
+            unsafe {
+                let proc = &mut (*core::ptr::addr_of_mut!(m3::PROCESS_TABLE))[pslot];
+                if !proc.active || proc.exited {
+                    return ntabi::NtStatus::INVALID_HANDLE;
+                }
+                let target_pid = proc.pid;
+                let target_tid = proc.main_tid;
+                proc.exited = true;
+                proc.exit_code = exit_status as u32;
+                proc.active = false;
+                if target_tid != 0 {
+                    let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                    let _ = sched.terminate(ke::ThreadId(target_tid));
+                    if (512..=519).contains(&target_tid) {
+                        let tidx = (target_tid - 512) as usize;
+                        (*core::ptr::addr_of_mut!(M2_THREADS))[tidx] = None;
+                        (*core::ptr::addr_of_mut!(M2_EXITED))[tidx] = true;
+                    }
+                }
+                // Auto-destroy any compositor surfaces owned by target_pid.
+                let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                for slot in 0..win32k::surface::MAX_SURFACES {
+                    if comp.slots[slot].active && comp.slots[slot].owner_pid == target_pid {
+                        let h = win32k::surface::SurfaceCompositor::slot_to_handle(slot);
+                        let _ = self.gdi_destroy_surface(h);
+                    }
+                }
+                // Reclaim child VM region table and physical frames (overflow=0).
+                (*core::ptr::addr_of_mut!(PROC_VM_REGIONS))[pslot] = None;
+                if let Some(flog) = (*core::ptr::addr_of_mut!(PROC_FRAME_LOGS))[pslot].take() {
+                    let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+                    let mut freed = 0u64;
+                    for i in 0..flog.count {
+                        let (p, c) = flog.ranges[i];
+                        if alloc.free_frames(p, c).is_ok() {
+                            freed += c;
+                        }
+                    }
+                    serial::write_str("M3: reaped child pid=");
+                    serial::write_u64_dec(target_pid as u64);
+                    serial::write_str(" frames_freed=");
+                    serial::write_u64_dec(freed);
+                    serial::write_str(" overflow=");
+                    serial::write_u64_dec(flog.overflow as u64);
+                    serial::write_str("\n");
+                }
+            }
+            return ntabi::NtStatus::SUCCESS;
+        }
         if process_handle != CURRENT_PROCESS {
             return ntabi::NtStatus::ACCESS_DENIED;
+        }
+        let exiting_pid = unsafe {
+            find_proc_slot_by_cr3(hal::cpu::read_cr3())
+                .map(|s| (*core::ptr::addr_of!(m3::PROCESS_TABLE))[s].pid)
+                .unwrap_or_else(|| m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32)
+        };
+        if exiting_pid >= m3::PID_BASE {
+            m3::mark_process_exited(exiting_pid, exit_status as u32);
         }
         let _ = exit_status;
         PROCESS_TERMINATED.store(true, core::sync::atomic::Ordering::Release);
@@ -2501,14 +2656,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let granted = se::acl::access_mask::GENERIC_READ
                 | se::acl::access_mask::GENERIC_WRITE
                 | se::acl::access_mask::GENERIC_EXECUTE;
-            let handle = if ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            let res = if ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire) != 0 {
                 let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
-                table.open(mgr, slot, granted)?
+                table.open(mgr, slot, granted)
             } else {
                 let table = &mut *core::ptr::addr_of_mut!(SYSTEM_HANDLE_TABLE);
-                table.open(mgr, slot, granted)?
+                table.open(mgr, slot, granted)
             };
-            Ok(handle as u64)
+            // Drop the creator reference; on Ok the handle owns the
+            // sole remaining reference, and on Err the slot is freed.
+            let _ = mgr.release_ref(slot);
+            Ok(res? as u64)
         }
     }
 
@@ -2706,6 +2864,8 @@ impl nt::ssdt::SysServices for KernelSysServices {
             objs[idx] = Some(thread);
             if let Some(t) = &mut objs[idx] {
                 t.pin_fpu_state();
+                t.context.cr3 = root;
+                t.context.fs_base = teb_va;
             }
             slots[idx] = CompatSlot {
                 used: true,
@@ -2899,6 +3059,16 @@ impl nt::ssdt::SysServices for KernelSysServices {
             *out_prev = sems[idx].0;
             let new = sems[idx].0.saturating_add(count).min(sems[idx].1);
             sems[idx].0 = new;
+            // Cooperatively yield to a runnable compat peer (e.g. GTA3's
+            // CdStreamThread) so async streaming requests execute promptly
+            // even when the main thread polls rather than blocking on WFSO.
+            let cur = *core::ptr::addr_of!(COMPAT_CUR);
+            if cur == 0 {
+                if let Some(peer) = compat_next_runnable(cur) {
+                    *core::ptr::addr_of_mut!(COMPAT_WAITER) = cur;
+                    compat_switch_to(peer);
+                }
+            }
             true
         }
     }
@@ -3175,7 +3345,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let Some(idx) = slot else {
                 return ntabi::NtStatus::INSUFFICIENT_RESOURCES;
             };
-            let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+            let root = current_user_cr3();
             if root == 0 || M2_PEB_VA.load(core::sync::atomic::Ordering::Relaxed) == 0 {
                 return ntabi::NtStatus::NOT_SUPPORTED;
             }
@@ -3211,7 +3381,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let start_slot = &mut (*core::ptr::addr_of_mut!(M2_THREAD_STARTS))[idx];
             *start_slot = UserStartInfo {
                 entry_va: start_va,
-                stack_top_va: (stack_base + stack_sz) & !0xF,
+                stack_top_va: (stack_base + stack_sz - 0x40) & !0xF,
                 cr3: root,
                 teb_va,
                 arg,
@@ -3615,7 +3785,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // Walk the mapped module's PE headers by hand (parse_pe
         // needs the whole file; here only the header pages and
         // then find_export over the live process mappings).
-        let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire);
+        let root = current_user_cr3();
         if root == 0 {
             return Err(ntabi::NtStatus::NOT_SUPPORTED);
         }
@@ -3667,10 +3837,945 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn tick_count_ms(&mut self) -> u64 {
-        // LAPIC tick basis ≈100 Hz (10 ms/tick, STATE.md) → ms.
-        TICK_COUNT
-            .load(core::sync::atomic::Ordering::Relaxed)
-            .wrapping_mul(10)
+        m3::tick_count_ms_hires(TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn qpc_counter_us(&mut self) -> u64 {
+        m3::qpc_microseconds()
+    }
+
+    fn delay_execution(&mut self, _alertable: bool, delay_ms: u64) -> ntabi::NtStatus {
+        let start_us = m3::qpc_microseconds();
+        let target_us = start_us.saturating_add(delay_ms.saturating_mul(1000));
+        // SAFETY: syscall context; cooperative yield to peers or hlt with IF=1.
+        unsafe {
+            while m3::qpc_microseconds() < target_us {
+                if !switch_to_ready_peer() {
+                    m3::syscall_idle_hlt();
+                }
+            }
+        }
+        ntabi::NtStatus::SUCCESS
+    }
+
+    fn wait_for_multiple_objects(
+        &mut self,
+        handles: &[u64],
+        wait_all: bool,
+        timeout_ms: u32,
+    ) -> u32 {
+        let deadline_us = if timeout_ms == u32::MAX {
+            u64::MAX
+        } else {
+            m3::qpc_microseconds().saturating_add((timeout_ms as u64).saturating_mul(1000))
+        };
+        // SAFETY: statics; syscall context.
+        unsafe {
+            loop {
+                let mut signaled_count = 0usize;
+                for (idx, &h) in handles.iter().enumerate() {
+                    let is_sig = if (0x6000..0x6080).contains(&h) && h % 16 == 0 {
+                        let slot = ((h - 0x6000) / 16) as usize;
+                        (*core::ptr::addr_of!(M2_THREADS))[slot].is_none()
+                            || (*core::ptr::addr_of!(M2_EXITED))[slot]
+                    } else if let Some(pslot) = m3::proc_handle_to_slot(h) {
+                        let p = &(*core::ptr::addr_of!(m3::PROCESS_TABLE))[pslot];
+                        !p.active || p.exited
+                    } else if h == 0x5001 {
+                        (*core::ptr::addr_of!(M1_EVENT)).is_signaled()
+                    } else {
+                        false
+                    };
+                    if is_sig {
+                        if !wait_all {
+                            return idx as u32; // WAIT_OBJECT_0 + idx
+                        }
+                        signaled_count += 1;
+                    }
+                }
+                if wait_all && signaled_count == handles.len() {
+                    return 0; // WAIT_OBJECT_0
+                }
+                if m3::qpc_microseconds() >= deadline_us {
+                    return 0x102; // WAIT_TIMEOUT
+                }
+                if !switch_to_ready_peer() {
+                    m3::syscall_idle_hlt();
+                }
+            }
+        }
+    }
+
+    fn create_user_process(
+        &mut self,
+        path_bytes: &[u8],
+        _cmd_bytes: &[u8],
+        _flags: u32,
+    ) -> ntabi::KernelResult<(u64, u32)> {
+        use alloc::boxed::Box;
+        use alloc::vec::Vec;
+        use ldr::VaMem as _;
+        let path_str = core::str::from_utf8(path_bytes)
+            .map_err(|_| ntabi::NtStatus::INVALID_PARAMETER)?;
+        // Strip leading "C:\" / "\" for FAT32 lookup.
+        let clean = path_str
+            .trim_start_matches("C:\\")
+            .trim_start_matches("c:\\")
+            .trim_start_matches('\\')
+            .trim_start_matches('/');
+        if clean.is_empty() {
+            return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
+        }
+        // Read PE32+ executable bytes from FAT32 volume.
+        let exe_bytes = with_file_volume(&mut |vol, dev| {
+            let st = vol.stat(dev, clean)?;
+            let mut buf = alloc::vec![0u8; st.size as usize];
+            let n = vol.read_file(dev, clean, &mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        })?;
+        if exe_bytes.len() < 0x100 || &exe_bytes[..2] != b"MZ" {
+            return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+        }
+        let proc_name = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
+
+        // SAFETY: single-CPU syscall context; allocates isolated CR3,
+        // per-process VmRegionTable + FrameLog, and M2_THREADS slot.
+        unsafe {
+            let mut tidx_opt = None;
+            for i in 0..8usize {
+                if (*core::ptr::addr_of!(M2_THREADS))[i].is_none() {
+                    tidx_opt = Some(i);
+                    break;
+                }
+            }
+            let tidx = tidx_opt.ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+            let tid = 512 + tidx as u32;
+
+            let mut flog = Box::new(FrameLog::new());
+            let mut regions = Box::new(nt::VmRegionTable::production());
+            let root = alloc_logged_frame(&mut flog)?;
+            let kernel_pml4_phys = hal::cpu::read_cr3();
+            for i in 256..512u64 {
+                let entry = core::ptr::read_volatile(
+                    phys_to_va(kernel_pml4_phys + i * 8) as *const u64,
+                );
+                core::ptr::write_volatile(phys_to_va(root + i * 8) as *mut u64, entry);
+            }
+
+            let shim_mem = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(SHIM_BUF) as *mut u8,
+                core::mem::size_of::<ShimBuffer>(),
+            );
+            let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
+                Err(ntabi::NtStatus::NOT_IMPLEMENTED)
+            };
+            let mut images: [(u64, ldr::PeInfo); 7] = [(0, core::mem::zeroed()); 7];
+            let specs: [(&str, u64, fn() -> Vec<ldr::shim::ExportSpec>); 7] = [
+                ("ntdll", ldr::shim::NTDLL_BASE, ldr::shim::ntdll_exports),
+                ("kernel32", ldr::shim::KERNEL32_BASE, ldr::shim::kernel32_exports),
+                ("ucrtbase", ldr::shim::UCRT_BASE, ldr::shim::ucrtbase_exports),
+                ("bcryptprimitives", ldr::shim::BCRYPT_BASE, ldr::shim::bcryptprimitives_exports),
+                ("userenv", ldr::shim::USERENV_BASE, ldr::shim::userenv_exports),
+                ("ws2_32", ldr::shim::WS2_BASE, ldr::shim::ws2_32_exports),
+                ("synch", ldr::shim::SYNCH_BASE, ldr::shim::synch_exports),
+            ];
+            for (slot_i, (_name, base, build)) in specs.iter().enumerate() {
+                let n = ldr::shim::build_shim_dll(shim_mem, *base, &build())?;
+                let img = load_image_into_with_regions(
+                    root,
+                    &shim_mem[..n],
+                    &mut no_imports,
+                    &mut flog,
+                    &mut regions,
+                    false,
+                )?;
+                images[slot_i] = (img.base, img.info);
+            }
+            let mut resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
+                let name = match imp {
+                    ldr::ImportRef::Name(ref buf, len) => core::str::from_utf8(&buf[..len])
+                        .map_err(|_| ntabi::NtStatus::INVALID_IMAGE_FORMAT)?,
+                    ldr::ImportRef::Ordinal(_) => return Err(ntabi::NtStatus::NOT_IMPLEMENTED),
+                };
+                let lower = dll.to_ascii_lowercase();
+                let slot = if lower == "ntdll.dll" {
+                    0
+                } else if lower == "kernel32.dll" {
+                    1
+                } else if lower == "ucrtbase.dll" || lower.starts_with("api-ms-win-crt-") {
+                    2
+                } else if lower == "bcryptprimitives.dll" {
+                    3
+                } else if lower == "userenv.dll" {
+                    4
+                } else if lower == "ws2_32.dll" {
+                    5
+                } else if lower.starts_with("api-ms-win-core-synch") {
+                    6
+                } else {
+                    return Err(ntabi::NtStatus::NOT_IMPLEMENTED);
+                };
+                let (base, info) = images[slot];
+                let mut mem = KernelVaMem {
+                    mapper: mm::Mapper::new(root),
+                };
+                ldr::find_export(
+                    &mut mem,
+                    base,
+                    info.directories[ldr::pe::img::DIRECTORY_EXPORT],
+                    name,
+                )?
+                .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+            };
+            let exe_img = load_image_into_with_regions(
+                root,
+                &exe_bytes,
+                &mut resolver,
+                &mut flog,
+                &mut regions,
+                false,
+            )?;
+
+            // Stack + PEB + TEB + params + strings + argv
+            let (stack_base, _) = regions.alloc(
+                None,
+                0x10000,
+                nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT,
+                nt::vm::protect::PAGE_READWRITE,
+            )?;
+            for p in 0..16u64 {
+                map_new_rw_page(root, stack_base + p * 4096, &mut flog);
+            }
+            let (peb_va, _) = regions.alloc(
+                None,
+                0x7000,
+                nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT,
+                nt::vm::protect::PAGE_READWRITE,
+            )?;
+            for p in 0..7u64 {
+                map_new_rw_page(root, peb_va + p * 4096, &mut flog);
+            }
+            let params_va = peb_va + 0x1000;
+            let str_va = peb_va + 0x2000;
+            let argv_va = peb_va + 0x3000;
+            let env_va = peb_va + 0x4000;
+            let teb_va = peb_va + 0x5000;
+            let tls_va = peb_va + 0x6000;
+
+            let parent_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+            let (pslot, pid) = m3::register_process(
+                proc_name,
+                parent_pid,
+                root,
+                peb_va,
+                filetime_from_parts(2026, 12, 23, 12, 0, 0),
+                tid,
+                flog.count as u64,
+            )
+            .ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+
+            let mut va_mem = KernelVaMem {
+                mapper: mm::Mapper::new(root),
+            };
+            let _ = va_mem.write(peb_va + 0x00, &1u32.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x10, &exe_img.base.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x18, &(peb_va + 0x100).to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0xE8, &1u32.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0xEC, &1u32.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0xF0, &(peb_va + 0x30).to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x4F0, &1u32.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x4F8, &argv_va.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0x508, &env_va.to_le_bytes());
+            let mut nm_nul = [0u8; 64];
+            let nlen = proc_name.len().min(63);
+            nm_nul[..nlen].copy_from_slice(&proc_name.as_bytes()[..nlen]);
+            let _ = va_mem.write(str_va + 0x100, &nm_nul[..nlen + 1]);
+            let _ = va_mem.write(argv_va, &(str_va + 0x100).to_le_bytes());
+            // Wide strings for RTL_USER_PROCESS_PARAMETERS
+            let put_w = |off: u64, s: &str, mem: &mut KernelVaMem| -> u16 {
+                let mut buf = Vec::with_capacity(s.len() * 2 + 2);
+                for u in s.encode_utf16() {
+                    buf.extend_from_slice(&u.to_le_bytes());
+                }
+                let blen = buf.len() as u16;
+                buf.extend_from_slice(&0u16.to_le_bytes());
+                let _ = mem.write(str_va + off, &buf);
+                blen
+            };
+            let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
+            let img_len = put_w(0x10, proc_name, &mut va_mem);
+            // RTL_USER_PROCESS_PARAMETERS (inherit live Serial0 std handle)
+            let sh = M2_STD_HANDLE.load(core::sync::atomic::Ordering::Relaxed);
+            let _ = va_mem.write(params_va + 0x00, &0xF8u32.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x04, &0x1000u32.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x20, &sh.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x28, &sh.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x30, &sh.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x38, &cwd_len.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x3A, &(cwd_len + 2).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x40, &(str_va + 0x00).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x60, &img_len.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x62, &(img_len + 2).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x68, &(str_va + 0x10).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x70, &img_len.to_le_bytes());
+            let _ = va_mem.write(params_va + 0x72, &(img_len + 2).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x78, &(str_va + 0x10).to_le_bytes());
+            let _ = va_mem.write(params_va + 0x80, &env_va.to_le_bytes());
+            // Static .tls block for this child thread (TLS array @ tls_va, data @ tls_va + 0x80)
+            let tls_data_va = tls_va + 0x80;
+            let _ = va_mem.write(tls_va, &tls_data_va.to_le_bytes());
+            if let Some((raw_start, raw_len, _zero_fill, idx)) = exe_img.tls {
+                let _ = va_mem.write(tls_va + (idx as u64) * 8, &tls_data_va.to_le_bytes());
+                let tlen = (raw_len as usize).min(0xF00);
+                if tlen > 0 {
+                    let mut tmp = alloc::vec![0u8; tlen];
+                    if va_mem.read(raw_start, &mut tmp).is_ok() {
+                        let _ = va_mem.write(tls_data_va, &tmp);
+                    }
+                }
+            }
+            // TEB (real Windows x64 offsets)
+            let _ = va_mem.write(teb_va + 0x08, &(stack_base + 0x10000).to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x10, &stack_base.to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x30, &teb_va.to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x40, &(pid as u64).to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x48, &(tid as u64).to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x58, &tls_va.to_le_bytes());
+            let _ = va_mem.write(teb_va + 0x60, &peb_va.to_le_bytes());
+
+            let start_slot = &mut (*core::ptr::addr_of_mut!(M2_THREAD_STARTS))[tidx];
+            *start_slot = UserStartInfo {
+                entry_va: exe_img.entry_va,
+                stack_top_va: (stack_base + 0x10000 - 0x40) & !0xF,
+                cr3: root,
+                teb_va,
+                arg: 0,
+            };
+            let process = &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
+            let kstack = core::slice::from_raw_parts_mut(
+                (*core::ptr::addr_of_mut!(M2_THREAD_STACKS))[tidx].0.as_mut_ptr(),
+                16 * 1024,
+            );
+            let thread = ps::Thread::create_kernel_thread(
+                ke::ThreadId(tid),
+                process,
+                16,
+                user_entry_trampoline as *const core::ffi::c_void as u64,
+                start_slot as *const UserStartInfo as u64,
+                kstack,
+            )?;
+            (*core::ptr::addr_of_mut!(PROC_VM_REGIONS))[pslot] = Some(regions);
+            (*core::ptr::addr_of_mut!(PROC_FRAME_LOGS))[pslot] = Some(flog);
+            let slot_ref = &mut (*core::ptr::addr_of_mut!(M2_THREADS))[tidx];
+            *slot_ref = Some(thread);
+            let tref = slot_ref.as_mut().unwrap();
+            tref.pin_fpu_state();
+            tref.context.cr3 = root;
+            tref.context.fs_base = teb_va;
+            tref.context.gs_base = teb_va;
+            tref.context.kernel_gs_base = nt::entry::cpu_area_va();
+            tref.context.syscall_stack_top =
+                core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(M2_SYSCALL_STACKS))[tidx]) as u64
+                    + 16 * 1024;
+            (*core::ptr::addr_of_mut!(M2_SUSPEND_COUNT))[tidx] = 0;
+            (*core::ptr::addr_of_mut!(M2_EXITED))[tidx] = false;
+            (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
+            let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+            let _ = sched.add_thread(ke::ThreadId(tid), 16, true);
+            serial::write_str("M3: spawned child process ");
+            serial::write_str(proc_name);
+            serial::write_str(" pid=");
+            serial::write_u64_dec(pid as u64);
+            serial::write_str(" tid=");
+            serial::write_u64_dec(tid as u64);
+            serial::write_str("\n");
+            Ok((m3::proc_slot_to_handle(pslot), pid))
+        }
+    }
+
+    fn open_process(&mut self, desired_access: u32, pid: u32) -> ntabi::KernelResult<u64> {
+        // Critical kernel processes (PID 0/4): refuse PROCESS_TERMINATE (0x1).
+        if pid == 0 || pid == 4 {
+            if desired_access & 0x0001 != 0 {
+                return Err(ntabi::NtStatus::ACCESS_DENIED);
+            }
+            return Ok(if pid == 0 { 0x7F00 } else { 0x7F04 });
+        }
+        let slot = m3::find_process_by_pid(pid).ok_or(ntabi::NtStatus::INVALID_PARAMETER)?;
+        Ok(m3::proc_slot_to_handle(slot))
+    }
+
+    fn query_information_process(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        buf_ptr: u64,
+        buf_len: u32,
+        ret_len_ptr: u64,
+    ) -> ntabi::NtStatus {
+        let entry: m3::ProcEntry = if handle == CURRENT_PROCESS {
+            let pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+            match m3::find_process_by_pid(pid) {
+                Some(s) => unsafe { (*core::ptr::addr_of!(m3::PROCESS_TABLE))[s] },
+                None => return ntabi::NtStatus::INVALID_HANDLE,
+            }
+        } else if handle == 0x7F00 || handle == 0x7F04 {
+            let mut e = m3::ProcEntry::empty();
+            e.pid = if handle == 0x7F00 { 0 } else { 4 };
+            let nm = if e.pid == 0 { b"System Idle Process".as_slice() } else { b"System".as_slice() };
+            e.name[..nm.len()].copy_from_slice(nm);
+            e.name_len = nm.len();
+            e
+        } else if let Some(s) = m3::proc_handle_to_slot(handle) {
+            unsafe { (*core::ptr::addr_of!(m3::PROCESS_TABLE))[s] }
+        } else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+
+        match info_class {
+            0 => {
+                // ProcessBasicInformation (48 bytes): ExitStatus@0, PebBase@8, Pid@32, ParentPid@40.
+                let need = 48u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let mut pack = [0u8; 48];
+                pack[0..4].copy_from_slice(&entry.exit_code.to_le_bytes());
+                pack[8..16].copy_from_slice(&entry.peb_va.to_le_bytes());
+                pack[32..40].copy_from_slice(&(entry.pid as u64).to_le_bytes());
+                pack[40..48].copy_from_slice(&(entry.parent_pid as u64).to_le_bytes());
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            4 => {
+                // ProcessTimes (32 bytes): Create@0, Exit@8, Kernel@16, User@24 (FILETIME 100-ns).
+                let need = 32u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let mut pack = [0u8; 32];
+                pack[0..8].copy_from_slice(&entry.create_time_ft.to_le_bytes());
+                pack[16..24].copy_from_slice(&(entry.kernel_ticks.saturating_mul(100_000)).to_le_bytes());
+                pack[24..32].copy_from_slice(&(entry.user_ticks.saturating_mul(100_000)).to_le_bytes());
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            27 => {
+                // ProcessImageFileName: UNICODE_STRING (16B) + UTF-16LE "C:\APPS\<name>\0".
+                let mut full = [0u8; 80];
+                let prefix = b"C:\\";
+                full[..3].copy_from_slice(prefix);
+                let n = entry.name_len.min(70);
+                full[3..3 + n].copy_from_slice(&entry.name[..n]);
+                let chars = 3 + n;
+                let str_bytes = (chars * 2) as u16;
+                let need = (16 + (chars + 1) * 2) as u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let mut pack = [0u8; 192];
+                pack[0..2].copy_from_slice(&str_bytes.to_le_bytes());
+                pack[2..4].copy_from_slice(&(str_bytes + 2).to_le_bytes());
+                pack[8..16].copy_from_slice(&(buf_ptr + 16).to_le_bytes());
+                for i in 0..chars {
+                    pack[16 + i * 2] = full[i];
+                    pack[16 + i * 2 + 1] = 0;
+                }
+                pack[16 + chars * 2] = 0;
+                pack[16 + chars * 2 + 1] = 0;
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack[..need as usize]) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            _ => ntabi::NtStatus::NOT_IMPLEMENTED,
+        }
+    }
+
+    fn query_system_information(
+        &mut self,
+        info_class: u32,
+        buf_ptr: u64,
+        buf_len: u32,
+        ret_len_ptr: u64,
+    ) -> ntabi::NtStatus {
+        let (free_frames, total_frames) = unsafe {
+            let st = (*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+            (st.free_frames, st.total_frames)
+        };
+        match info_class {
+            0 => {
+                // SystemBasicInformation (64 B)
+                let need = 64u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let pack = m3::format_system_basic_info(total_frames);
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            2 => {
+                // SystemPerformanceInformation (344 B)
+                let need = 344u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let pack = m3::format_system_perf_info(free_frames, total_frames);
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            5 => {
+                // SystemProcessInformation (linked 256 B entries + UTF-16LE names)
+                let (y, mo, d, h, mi, sec) = self.local_time_parts();
+                let boot_ft = filetime_from_parts(y, mo, d, h, mi, sec);
+                let mut scratch = alloc::vec![0u8; 8192];
+                match m3::format_system_process_info(
+                    buf_ptr,
+                    &mut scratch,
+                    free_frames,
+                    total_frames,
+                    boot_ft,
+                ) {
+                    Ok(used) => {
+                        if ret_len_ptr != 0 {
+                            let _ = nt::probe::write_user_value(
+                                self.user_mem(),
+                                ret_len_ptr,
+                                used as u32,
+                            );
+                        }
+                        if (buf_len as usize) < used {
+                            return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                        }
+                        match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &scratch[..used]) {
+                            Ok(()) => ntabi::NtStatus::SUCCESS,
+                            Err(s) => s,
+                        }
+                    }
+                    Err(need) => {
+                        if ret_len_ptr != 0 {
+                            let _ = nt::probe::write_user_value(
+                                self.user_mem(),
+                                ret_len_ptr,
+                                need as u32,
+                            );
+                        }
+                        ntabi::NtStatus::INFO_LENGTH_MISMATCH
+                    }
+                }
+            }
+            _ => ntabi::NtStatus::NOT_IMPLEMENTED,
+        }
+    }
+
+    fn set_information_process(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        buf_ptr: u64,
+        buf_len: u32,
+    ) -> ntabi::NtStatus {
+        if info_class != 18 || buf_len < 4 {
+            return ntabi::NtStatus::NOT_IMPLEMENTED;
+        }
+        let prio: u32 = match nt::probe::read_user_value(self.user_mem(), buf_ptr) {
+            Ok(v) => v,
+            Err(s) => return s,
+        };
+        let slot = if handle == CURRENT_PROCESS {
+            let pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+            m3::find_process_by_pid(pid)
+        } else {
+            m3::proc_handle_to_slot(handle)
+        };
+        let Some(s) = slot else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            (*core::ptr::addr_of_mut!(m3::PROCESS_TABLE))[s].priority_class = prio;
+        }
+        ntabi::NtStatus::SUCCESS
+    }
+
+    fn query_directory_file(
+        &mut self,
+        dir_path: &[u8],
+        index: u32,
+        out_name: &mut [u8; 64],
+    ) -> ntabi::KernelResult<(u32, u64, usize)> {
+        let mut raw = [0u8; 96];
+        let dir_str = if dir_path.is_empty() || dir_path == b"C:\\" || dir_path == b"\\" || dir_path == b"/" {
+            ""
+        } else if let Some(n) = display_path(dir_path, &mut raw) {
+            core::str::from_utf8(&raw[..n]).unwrap_or("")
+        } else {
+            ""
+        };
+        let (entries, count) = with_file_volume(&mut |vol, dev| vol.list_dir(dev, dir_str))?;
+        let idx = index as usize;
+        if idx >= count {
+            return Err(ntabi::NtStatus::NO_MORE_FILES);
+        }
+        let e = &entries[idx];
+        let n = e.name_len.min(64);
+        out_name[..n].copy_from_slice(&e.name[..n]);
+        let attr = if e.is_dir { 0x10u32 } else { 0x80u32 }; // FILE_ATTRIBUTE_DIRECTORY / NORMAL
+        Ok((attr, e.size as u64, n))
+    }
+
+    fn query_file_attributes(&mut self, path: &[u8]) -> ntabi::KernelResult<(u32, u64)> {
+        let mut raw = [0u8; 96];
+        let nlen = display_path(path, &mut raw).ok_or(ntabi::NtStatus::INVALID_PARAMETER)?;
+        let name = core::str::from_utf8(&raw[..nlen]).map_err(|_| ntabi::NtStatus::INVALID_PARAMETER)?;
+        let st = with_file_volume(&mut |vol, dev| vol.stat(dev, name))?;
+        let attr = if st.is_dir { 0x10u32 } else { 0x80u32 };
+        Ok((attr, st.size as u64))
+    }
+
+    fn gdi_create_surface(
+        &mut self,
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        flags: u32,
+        out_info_ptr: u64,
+    ) -> ntabi::NtStatus {
+        if width == 0 || height == 0 || width > 1920 || height > 1080 || out_info_ptr == 0 {
+            return ntabi::NtStatus::INVALID_PARAMETER;
+        }
+        let root = current_user_cr3();
+        if root == 0 {
+            return ntabi::NtStatus::NOT_SUPPORTED;
+        }
+        let bytes = (width as u64).saturating_mul(height as u64).saturating_mul(4);
+        let pages = (bytes + 4095) / 4096;
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            let Some(slot) = comp.alloc_slot() else {
+                return ntabi::NtStatus::INSUFFICIENT_RESOURCES;
+            };
+            let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+            let phys_base = match alloc.alloc_frames(pages) {
+                Ok(p) => p,
+                Err(s) => {
+                    comp.slots[slot].active = false;
+                    return s;
+                }
+            };
+            core::ptr::write_bytes(phys_to_va(phys_base) as *mut u8, 0, (pages * 4096) as usize);
+            let regions = active_vm_regions_mut();
+            let (user_va, _) = match regions.alloc(
+                None,
+                pages * 4096,
+                nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT,
+                nt::vm::protect::PAGE_READWRITE,
+            ) {
+                Ok(v) => v,
+                Err(s) => {
+                    let _ = alloc.free_frames(phys_base, pages);
+                    comp.slots[slot].active = false;
+                    return s;
+                }
+            };
+            let mapper = mm::Mapper::new(root);
+            let mut flog = FrameLog::new();
+            let mut source = || alloc_logged_frame(&mut flog);
+            for p in 0..pages {
+                if mapper
+                    .map(
+                        &mut IdentityPhysMem,
+                        &mut source,
+                        user_va + p * 4096,
+                        phys_base + p * 4096,
+                        mm::PageFlags::user_data(),
+                    )
+                    .is_err()
+                {
+                    let _ = alloc.free_frames(phys_base, pages);
+                    comp.slots[slot].active = false;
+                    return ntabi::NtStatus::NO_MEMORY;
+                }
+                invlpg_va(user_va + p * 4096);
+            }
+            let s = &mut comp.slots[slot];
+            s.owner_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+            s.x = x;
+            s.y = y;
+            s.width = width;
+            s.height = height;
+            s.stride = width * 4;
+            s.flags = flags;
+            s.user_va = user_va;
+            s.phys_base = phys_base;
+            s.page_count = pages;
+            let info = win32k::surface::NtosSurfaceInfo {
+                handle: win32k::surface::SurfaceCompositor::slot_to_handle(slot),
+                user_va,
+                stride: width * 4,
+                width,
+                height,
+                flags,
+            };
+            let bytes_out: [u8; 32] = core::mem::transmute(info);
+            match nt::probe::copy_to_user(self.user_mem(), out_info_ptr, &bytes_out) {
+                Ok(()) => ntabi::NtStatus::SUCCESS,
+                Err(st) => st,
+            }
+        }
+    }
+
+    fn gdi_destroy_surface(&mut self, handle: u64) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            let s = &mut comp.slots[slot];
+            if !s.active {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            let (ox, oy, ow, oh, phys, pages, uva) =
+                (s.x, s.y, s.width, s.height, s.phys_base, s.page_count, s.user_va);
+            *s = win32k::surface::SurfaceMeta::empty();
+            if comp.focused == Some(slot) {
+                comp.focused = None;
+            }
+            if phys != 0 && pages != 0 {
+                let root = current_user_cr3();
+                if root != 0 && uva != 0 {
+                    let mapper = mm::Mapper::new(root);
+                    for p in 0..pages {
+                        let _ = mapper.unmap(&mut IdentityPhysMem, uva + p * 4096);
+                        invlpg_va(uva + p * 4096);
+                    }
+                }
+                let _ = (*core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).free_frames(phys, pages);
+            }
+            m3::composite_and_present_dirty(phys_to_va, ox, oy, ow, oh);
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn gdi_present_surface(
+        &mut self,
+        handle: u64,
+        dx: i32,
+        dy: i32,
+        dw: u32,
+        dh: u32,
+    ) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let comp = &*core::ptr::addr_of!(m3::SURFACE_COMP);
+            let s = &comp.slots[slot];
+            if !s.active {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            let rw = if dw == 0 { s.width } else { dw.min(s.width) };
+            let rh = if dh == 0 { s.height } else { dh.min(s.height) };
+            m3::composite_and_present_dirty(phys_to_va, s.x + dx, s.y + dy, rw, rh);
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn gdi_move_resize_surface(
+        &mut self,
+        handle: u64,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        out_info_ptr: u64,
+    ) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            let s = &mut comp.slots[slot];
+            if !s.active {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            let (old_x, old_y, old_w, old_h) = (s.x, s.y, s.width, s.height);
+            s.x = x;
+            s.y = y;
+            if w > 0 && h > 0 && (w != old_w || h != old_h) && w <= 1920 && h <= 1080 {
+                // Keep existing buffer if new size fits, else reallocate via destroy+create semantics.
+                let new_pages = ((w as u64 * h as u64 * 4) + 4095) / 4096;
+                if new_pages <= s.page_count {
+                    s.width = w;
+                    s.height = h;
+                    s.stride = w * 4;
+                }
+            }
+            let info = win32k::surface::NtosSurfaceInfo {
+                handle,
+                user_va: s.user_va,
+                stride: s.stride,
+                width: s.width,
+                height: s.height,
+                flags: s.flags,
+            };
+            let (nx, ny, nw, nh) = (s.x, s.y, s.width, s.height);
+            m3::composite_and_present_dirty(phys_to_va, old_x, old_y, old_w, old_h);
+            m3::composite_and_present_dirty(phys_to_va, nx, ny, nw, nh);
+            if out_info_ptr != 0 {
+                let bytes_out: [u8; 32] = core::mem::transmute(info);
+                if let Err(st) = nt::probe::copy_to_user(self.user_mem(), out_info_ptr, &bytes_out) {
+                    return st;
+                }
+            }
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn gdi_set_window_zorder(&mut self, handle: u64, cmd: u32) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            if !comp.slots[slot].active {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            match cmd {
+                0 => {
+                    comp.slots[slot].visible = true;
+                    comp.raise_to_top(slot);
+                }
+                1 => comp.slots[slot].visible = false,
+                2 => comp.slots[slot].visible = true,
+                _ => return ntabi::NtStatus::INVALID_PARAMETER,
+            }
+            let s = comp.slots[slot];
+            m3::composite_and_present_dirty(phys_to_va, s.x, s.y, s.width, s.height);
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn gdi_poll_input_event(
+        &mut self,
+        handle: u64,
+        timeout_ms: u32,
+        out_event_ptr: u64,
+    ) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        if out_event_ptr == 0 {
+            return ntabi::NtStatus::INVALID_PARAMETER;
+        }
+        let deadline_us = if timeout_ms == u32::MAX {
+            u64::MAX
+        } else {
+            m3::qpc_microseconds().saturating_add((timeout_ms as u64).saturating_mul(1000))
+        };
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            loop {
+                let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                if !comp.slots[slot].active {
+                    return ntabi::NtStatus::INVALID_HANDLE;
+                }
+                if let Some(ev) = comp.slots[slot].queue.pop() {
+                    let bytes: [u8; 32] = core::mem::transmute(ev);
+                    return match nt::probe::copy_to_user(self.user_mem(), out_event_ptr, &bytes) {
+                        Ok(()) => ntabi::NtStatus::SUCCESS,
+                        Err(s) => s,
+                    };
+                }
+                if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
+                    return ntabi::NtStatus::TIMEOUT;
+                }
+                if !switch_to_ready_peer() {
+                    m3::syscall_idle_hlt();
+                }
+            }
+        }
+    }
+
+    fn gdi_capture_screen(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        dst_ptr: u64,
+        dst_len: u32,
+    ) -> ntabi::NtStatus {
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if w == 0 || h == 0 || w > 1920 || h > 1080 || (dst_len as usize) < need {
+            return ntabi::NtStatus::INVALID_PARAMETER;
+        }
+        if let Err(s) = nt::probe::probe_range(dst_ptr, need as u64, 1) {
+            return s;
+        }
+        let mut row_buf = alloc::vec![0u8; (w as usize) * 4];
+        for row in 0..h {
+            let n = m3::capture_screen_region(x, y + row as i32, w, 1, &mut row_buf);
+            if n == 0 {
+                return ntabi::NtStatus::UNSUCCESSFUL;
+            }
+            if let Err(s) = nt::probe::copy_to_user(
+                self.user_mem(),
+                dst_ptr + (row as u64) * (w as u64) * 4,
+                &row_buf,
+            ) {
+                return s;
+            }
+        }
+        ntabi::NtStatus::SUCCESS
+    }
+
+    fn gdi_inject_input_event(&mut self, handle: u64, event_bytes: &[u8; 32]) -> ntabi::NtStatus {
+        let Some(slot) = win32k::surface::SurfaceCompositor::handle_to_slot(handle) else {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        };
+        // SAFETY: repr(C) 32-byte plain-data struct; single-CPU syscall context.
+        unsafe {
+            let ev: win32k::surface::NtosInputEvent = core::mem::transmute(*event_bytes);
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            if !comp.slots[slot].active {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            comp.slots[slot].queue.push(ev);
+            ntabi::NtStatus::SUCCESS
+        }
     }
 
     fn local_time_parts(&mut self) -> (u16, u16, u16, u16, u16, u16) {
@@ -4421,6 +5526,7 @@ static mut M2_SYSCALL_STACKS: [SyscallStack; 8] = [const { SyscallStack([0; 16 *
 static mut M2_MAIN_SYSCALL_STACK: SyscallStack = SyscallStack([0; 16 * 1024]);
 /// PEB VA of the M2 process (0 when no M2 process is live).
 static M2_PEB_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static M2_STD_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(4);
 /// VA of kernel32!ExitThread in the M2 process (pushed as return
 /// address for CreateThread workers so returning from start(param)
 /// terminates the thread cleanly).
@@ -4720,7 +5826,11 @@ extern "C" fn demand_pager_hook(address: u64, _error_code: u64) -> bool {
     // SAFETY: VM_REGIONS/FRAME_ALLOCATOR statics; #PF handler is
     // the only concurrent accessor on this single CPU.
     unsafe {
-        let regions = &*core::ptr::addr_of!(VM_REGIONS);
+        let root = current_user_cr3();
+        if root == 0 {
+            return false;
+        }
+        let regions = active_vm_regions_mut();
         let Some((base, size, protect, committed)) = regions.find_containing(page) else {
             return false;
         };
@@ -4728,7 +5838,6 @@ extern "C" fn demand_pager_hook(address: u64, _error_code: u64) -> bool {
             return false;
         }
         // Already mapped (spurious)? Nothing to do.
-        let root = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
         let mapper = mm::Mapper::new(root);
         if mapper.translate(&mut IdentityPhysMem, page).is_some() {
             return true;
@@ -4745,6 +5854,18 @@ extern "C" fn demand_pager_hook(address: u64, _error_code: u64) -> bool {
         {
             let _ = (*core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).free_frame(phys);
             return false;
+        }
+        if let Some(pslot) = find_proc_slot_by_cr3(root) {
+            if let Some(ref mut pflog) = (*core::ptr::addr_of_mut!(PROC_FRAME_LOGS))[pslot] {
+                pflog.push(phys, 1);
+                for i in 0..flog.count {
+                    pflog.push(flog.ranges[i].0, flog.ranges[i].1);
+                }
+            }
+            let pid = (*core::ptr::addr_of!(m3::PROCESS_TABLE))[pslot].pid;
+            m3::account_page_fault(pid);
+        } else {
+            m3::account_page_fault(m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32);
         }
         invlpg_va(page);
         true
@@ -4942,16 +6063,25 @@ unsafe fn load_image_into(
     flog: &mut FrameLog,
     allow_32bit: bool,
 ) -> ntabi::KernelResult<LoadedImage> {
+    let regions = unsafe { &mut *core::ptr::addr_of_mut!(VM_REGIONS) };
+    unsafe { load_image_into_with_regions(root, bytes, resolver, flog, regions, allow_32bit) }
+}
+
+unsafe fn load_image_into_with_regions(
+    root: u64,
+    bytes: &[u8],
+    resolver: &mut dyn FnMut(&str, ldr::ImportRef) -> ntabi::KernelResult<u64>,
+    flog: &mut FrameLog,
+    regions: &mut nt::VmRegionTable,
+    allow_32bit: bool,
+) -> ntabi::KernelResult<LoadedImage> {
     let image_base = match ldr::parse_pe(bytes) {
         Ok(info) => info.image_base,
         Err(s) => return Err(s),
     };
-    let result = unsafe { load_image_into_inner(root, bytes, resolver, flog, allow_32bit) };
+    let result = unsafe { load_image_into_inner(root, bytes, resolver, flog, regions, allow_32bit) };
     if result.is_err() {
-        unsafe {
-            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
-            let _ = regions.free(image_base, 0, nt::vm::alloc_type::MEM_RELEASE);
-        }
+        let _ = regions.free(image_base, 0, nt::vm::alloc_type::MEM_RELEASE);
     }
     result
 }
@@ -4961,17 +6091,12 @@ unsafe fn load_image_into_inner(
     bytes: &[u8],
     resolver: &mut dyn FnMut(&str, ldr::ImportRef) -> ntabi::KernelResult<u64>,
     flog: &mut FrameLog,
+    regions: &mut nt::VmRegionTable,
     allow_32bit: bool,
 ) -> ntabi::KernelResult<LoadedImage> {
     use ldr::VaMem as _;
     let info = ldr::parse_pe(bytes)?;
     if !info.is_64 && !allow_32bit {
-        // 32-bit (i386) image: this kernel executes ring-3 code in
-        // 64-bit mode only (no WoW64 thunk layer). Reject cleanly
-        // with a serial diagnostic instead of mapping + jumping
-        // into 32-bit code, which would fault the session. The
-        // WoW64 spike passes allow_32bit=true and enters via the
-        // compatibility-mode trampoline instead.
         serial::write_str("LDR: PE32 i386 image rejected (no WoW64): machine=0x");
         serial::write_u64_hex(info.machine as u64);
         serial::write_str(" entry_rva=0x");
@@ -4980,9 +6105,8 @@ unsafe fn load_image_into_inner(
         return Err(ntabi::NtStatus::NOT_SUPPORTED);
     }
     let plan = ldr::load_plan(&info)?;
-    // SAFETY: statics ours (single-CPU boot context).
+    // SAFETY: statics ours (single-CPU boot/syscall context).
     unsafe {
-        let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
         let (base, _sz) = regions.alloc(
             Some(plan.image_base),
             plan.image_size,
@@ -5952,7 +7076,7 @@ fn run_gta3_compat(force: bool) {
             ($idx:expr, $build:expr) => {{
                 let mem = core::slice::from_raw_parts_mut(
                     core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
-                    8192,
+                    core::mem::size_of::<PeBuffer>(),
                 );
                 $build(mem);
                 let img = load_image_into(root, &*mem, &mut no_imports, &mut flog, true)
@@ -6209,6 +7333,7 @@ fn run_gta3_compat(force: bool) {
         let user_thread = slot.as_mut().unwrap();
         user_thread.pin_fpu_state();
         user_thread.context.cr3 = root;
+        user_thread.context.fs_base = teb_va;
         let user_ctx = &mut user_thread.context as *mut ke::context::KernelContext;
         (*core::ptr::addr_of_mut!(MAIN_CONTEXT)).cr3 = hal::cpu::read_cr3();
         nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
@@ -7091,14 +8216,48 @@ unsafe fn m2_cleanup_early(flog: &mut FrameLog, images: &[(u64, ldr::PeInfo)], s
 /// Skips honestly when the exe was not staged. Never panics on
 /// load failure (serial diagnostic + return to boot sequence).
 fn init_m2() {
-    use alloc::vec::Vec;
-    use ldr::VaMem as _;
     const EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/user_std_test.exe"));
     if EXE.len() < 0x100 || &EXE[..2] != b"MZ" {
         serial::write_str("M2: user_std_test.exe not staged; skipping (build user_std_test first)\n");
         return;
     }
-    serial::write_str("M2: real std PE32+ binary start\n");
+    run_std_pe32plus_image("M2", "user_std_test.exe", EXE);
+}
+
+fn init_m3_gpui_smoke() {
+    const EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/user_gpui_smoke.exe"));
+    if EXE.len() < 0x100 || &EXE[..2] != b"MZ" {
+        serial::write_str("M3: user_gpui_smoke.exe not staged; skipping (build user_gpui_smoke first)\n");
+        return;
+    }
+    run_std_pe32plus_image("M3", "user_gpui_smoke.exe", EXE);
+}
+
+fn init_m4_apps() {
+    let exe_bytes = with_file_volume(&mut |vol, dev| {
+        let st = vol.stat(dev, "HYPRTASK.EXE")?;
+        let mut buf = alloc::vec![0u8; st.size as usize];
+        let n = vol.read_file(dev, "HYPRTASK.EXE", &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    });
+    match exe_bytes {
+        Ok(bytes) if bytes.len() >= 0x100 && &bytes[..2] == b"MZ" => {
+            run_std_pe32plus_image("M4", "HYPRTASK.EXE", &bytes);
+        }
+        _ => {
+            serial::write_str("M4: HYPRTASK.EXE not staged on C:; skipping M4 apps\n");
+        }
+    }
+}
+
+fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
+    use alloc::vec::Vec;
+    use ldr::VaMem as _;
+    serial::write_str(tag);
+    serial::write_str(": real std PE32+ binary start (");
+    serial::write_str(proc_name);
+    serial::write_str(")\n");
     // SAFETY: single-CPU boot path; statics published here.
     unsafe {
         reset_tls_registry();
@@ -7112,6 +8271,7 @@ fn init_m2() {
         let looked = manager.lookup("\\Device\\Serial0").expect("Serial0 lookup");
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let std_handle = table.open_path(manager, looked, granted).expect("std handle");
+        M2_STD_HANDLE.store(std_handle as u64, core::sync::atomic::Ordering::Release);
 
         // Fresh CR3: clone the kernel half, fresh user half.
         let mut flog = FrameLog::new();
@@ -7238,7 +8398,7 @@ fn init_m2() {
                 Err(s) => Err(s),
             }
         };
-        let exe_img = match load_image_into(root, EXE, &mut resolver, &mut flog, false) {
+        let exe_img = match load_image_into(root, exe_bytes, &mut resolver, &mut flog, false) {
             Ok(img) => img,
             Err(s) => {
                 serial::write_str("M2: load exe failed status=");
@@ -7381,7 +8541,7 @@ fn init_m2() {
         // --- Main user thread (101) + ring-3 entry ---
         let start = &mut *core::ptr::addr_of_mut!(USER_START);
         start.entry_va = exe_img.entry_va;
-        start.stack_top_va = (stack_base + 0x10000) & !0xF;
+        start.stack_top_va = (stack_base + 0x10000 - 0x40) & !0xF;
         start.cr3 = root;
         start.teb_va = teb_va;
         start.arg = 0;
@@ -7421,10 +8581,25 @@ fn init_m2() {
             let slot = hal::cpu::delivery_stack_value(top);
             unsafe { hal::cpu::set_tss_stacks(slot, slot, slot, [slot; 7]) };
         }
-        serial::write_str("M2: entering ring 3 (std main)\n");
+        let (_pslot, m2_pid) = m3::register_process(
+            proc_name,
+            4,
+            root,
+            peb_va,
+            filetime_from_parts(2026, 12, 23, 12, 0, 0),
+            101,
+            flog.count as u64,
+        )
+        .unwrap_or((0, 100));
+        m3::ACTIVE_PID.store(m2_pid as u64, core::sync::atomic::Ordering::Release);
+        serial::write_str(tag);
+        serial::write_str(": entering ring 3 (std main)\n");
         let user_ctx = &mut user_thread.context as *mut ke::context::KernelContext;
         ke::context::context_switch(core::ptr::addr_of_mut!(MAIN_CONTEXT), user_ctx);
-        serial::write_str("M2: returned to kernel after std process termination\n");
+        m3::mark_process_exited(m2_pid, 0);
+        m3::ACTIVE_PID.store(4, core::sync::atomic::Ordering::Release);
+        serial::write_str(tag);
+        serial::write_str(": returned to kernel after std process termination\n");
         // Teardown: scheduler slot, VM reservations, std handle,
         // frames, M2 statics.
         {
@@ -8724,6 +9899,7 @@ fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
                 0
             }
             op::PRESENT => {
+                let p0_us = m3::qpc_microseconds();
                 if let Some(fb_info) = *core::ptr::addr_of!(FB_INFO_STATIC) {
                     let total = fb_info.total_bytes() as usize;
                     let fb_slice = core::slice::from_raw_parts_mut(FB_VA_BASE as *mut u8, total);
@@ -8735,9 +9911,19 @@ fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
                         fb_info.pitch_bytes as usize,
                     );
                 }
+                let present_us = m3::qpc_microseconds().saturating_sub(p0_us);
                 ps2_drain_compat_polling();
                 let pc = st.present_count;
                 if pc == 1 || pc == 5 || pc == 20 || pc % 60 == 0 {
+                    static LAST_PERF_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                    static LAST_PERF_PC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    let now_us = m3::qpc_microseconds();
+                    let prev_us = LAST_PERF_US.swap(now_us, core::sync::atomic::Ordering::Relaxed);
+                    let prev_pc = LAST_PERF_PC.swap(pc, core::sync::atomic::Ordering::Relaxed);
+                    let df = pc.saturating_sub(prev_pc).max(1) as u64;
+                    let dt_us = now_us.saturating_sub(prev_us).max(1);
+                    let fps = if prev_us > 0 { (df * 1_000_000) / dt_us } else { 0 };
+                    let avg_ms = if prev_us > 0 { dt_us / (df * 1000) } else { 0 };
                     let mut b4 = [0u8; 4];
                     let rd_u32 = |addr: u64, buf: &mut [u8; 4]| -> u32 {
                         if copy_from_active_user(buf, addr) {
@@ -8753,6 +9939,12 @@ fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
                     let pg = rd_u32(0x8f59d8 + 0x548, &mut b4);
                     serial::write_str("D3D8SW: present=");
                     serial::write_u64_dec(pc as u64);
+                    serial::write_str(" fps=");
+                    serial::write_u64_dec(fps);
+                    serial::write_str(" avg_ms=");
+                    serial::write_u64_dec(avg_ms);
+                    serial::write_str(" pres_us=");
+                    serial::write_u64_dec(present_us);
                     serial::write_str(" gs=");
                     serial::write_u64_dec(gs_val as u64);
                     serial::write_str(" ticks=");
@@ -8769,6 +9961,11 @@ fn d3d8_sw_dispatch(args: [u64; 8]) -> i32 {
                     serial::write_u64_dec(st.draw_count as u64);
                     serial::write_str(" tris=");
                     serial::write_u64_dec(st.tri_count as u64);
+                    if gs_val == 9 && (pc == 180 || pc == 240 || pc == 300) {
+                        let cs_run = rd_u32(0x95ccf5, &mut b4) & 0xFF;
+                        serial::write_str(" cs=");
+                        serial::write_u64_dec(cs_run as u64);
+                    }
                     serial::write_str("\n");
                 }
                 0
@@ -9522,6 +10719,13 @@ fn init_m11(boot: &BootInfo, lapic_base: u64, ioapic_base: Option<u64>, kernel_l
                         // in the 2026-12-22 GUI session serial log).
                         FB_DIM_W.store(fb_info.width, core::sync::atomic::Ordering::Relaxed);
                         FB_DIM_H.store(fb_info.height, core::sync::atomic::Ordering::Relaxed);
+                        m3::bind_compositor_buffers(
+                            core::ptr::addr_of_mut!(BACKBUFFER) as *mut u32,
+                            fb_mem_ptr as *mut u32,
+                            fb_info.pitch_bytes as usize,
+                            fb_info.width as usize,
+                            fb_info.height as usize,
+                        );
                         match win32k::GopSink::new(fb_info, fb_mem) {
                             Ok(mut sink) => {
                                 if !M11_DEBUG {

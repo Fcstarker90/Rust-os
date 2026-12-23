@@ -52,6 +52,9 @@ impl Default for NtStatus {
 // extend only via ABI_MAP.md, never by inventing a code.
 impl NtStatus {
     pub const SUCCESS: Self = Self(0x0000_0000);
+    pub const TIMEOUT: Self = Self(0x0000_0102);
+    pub const INFO_LENGTH_MISMATCH: Self = Self(0xC000_0004);
+    pub const NO_MORE_FILES: Self = Self(0x8000_0006);
     pub const INVALID_PARAMETER: Self = Self(0xC000_000D);
     pub const UNSUCCESSFUL: Self = Self(0xC000_0001);
     pub const NOT_IMPLEMENTED: Self = Self(0xC000_0002);

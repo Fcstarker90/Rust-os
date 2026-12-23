@@ -12,7 +12,7 @@ use crate::probe::{copy_from_user, copy_to_user, probe_range, read_user_value};
 use ntabi::{KernelResult, NtStatus};
 
 /// Maximum SSDT slots.
-pub const SSDT_SIZE: usize = 64;
+pub const SSDT_SIZE: usize = 96;
 
 /// Frozen syscall numbers (ABI_MAP.md §1).
 pub mod number {
@@ -81,6 +81,33 @@ pub mod number {
     pub const RESUME_THREAD: u64 = 54;
     /// M2: suspend an M2 user thread (handle) -> prev count.
     pub const SUSPEND_THREAD: u64 = 55;
+    /// M3: sleep/delay execution in ms (alertable, delay_ms) -> NtStatus.
+    pub const DELAY_EXECUTION: u64 = 56;
+    /// M3: wait on up to 16 handles (count, handles*, wait_all, timeout_ms) -> u32 wait result.
+    pub const WAIT_FOR_MULTIPLE_OBJECTS: u64 = 57;
+    /// M3: spawn a new isolated PE32+ user process (path*, cmdline*, flags, out_handle*, out_pid*).
+    pub const CREATE_USER_PROCESS: u64 = 58;
+    /// M3: open a process handle by PID (desired_access, pid, out_handle*).
+    pub const OPEN_PROCESS: u64 = 59;
+    /// M3: query process info (handle, class, buf*, buf_len, ret_len*).
+    pub const QUERY_INFORMATION_PROCESS: u64 = 60;
+    /// M3: query system info (class, buf*, buf_len, ret_len*).
+    pub const QUERY_SYSTEM_INFORMATION: u64 = 61;
+    /// M3: set process info / priority class (handle, class, buf*, buf_len).
+    pub const SET_INFORMATION_PROCESS: u64 = 62;
+    /// M3: enumerate FAT32 directory entry at index (dir_ansi*, index, out_buf*, out_len).
+    pub const QUERY_DIRECTORY_FILE: u64 = 63;
+    /// M3: stat FAT32 path attributes + size (path_ansi*, out_buf16*).
+    pub const QUERY_FILE_ATTRIBUTES: u64 = 64;
+    /// M3: DWM compositor surface lifecycle & input/capture (SSDT 65..=72).
+    pub const GDI_CREATE_SURFACE: u64 = 65;
+    pub const GDI_DESTROY_SURFACE: u64 = 66;
+    pub const GDI_PRESENT_SURFACE: u64 = 67;
+    pub const GDI_MOVE_RESIZE_SURFACE: u64 = 68;
+    pub const GDI_SET_WINDOW_ZORDER: u64 = 69;
+    pub const GDI_POLL_INPUT_EVENT: u64 = 70;
+    pub const GDI_CAPTURE_SCREEN: u64 = 71;
+    pub const GDI_INJECT_INPUT_EVENT: u64 = 72;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -382,6 +409,144 @@ pub trait SysServices {
     fn compat_input(&mut self, _mode: u32, _buf_ptr: u64, _len: u32) -> i32 {
         0x8000_4001u32 as i32 // E_NOTIMPL
     }
+    /// High-resolution monotonic counter in microseconds (SSDT 14 backing,
+    /// QPC frequency = 1_000_000 Hz). Defaults to `tick_count_ms() * 1000`.
+    fn qpc_counter_us(&mut self) -> u64 {
+        self.tick_count_ms().saturating_mul(1000)
+    }
+    /// Sleep / delay execution for `delay_ms` milliseconds (SSDT 56).
+    fn delay_execution(&mut self, _alertable: bool, _delay_ms: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Wait on multiple handles (SSDT 57): returns Win32 wait result.
+    fn wait_for_multiple_objects(&mut self, _handles: &[u64], _wait_all: bool, _timeout_ms: u32) -> u32 {
+        0xFFFF_FFFF
+    }
+    /// Spawn a new PE32+ user process (SSDT 58): returns `(handle, pid)`.
+    fn create_user_process(
+        &mut self,
+        _image_path: &[u8],
+        _cmdline: &[u8],
+        _flags: u32,
+    ) -> KernelResult<(u64, u32)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Open an existing process by PID (SSDT 59).
+    fn open_process(&mut self, _desired_access: u32, _pid: u32) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Query process information (SSDT 60).
+    fn query_information_process(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _buf_ptr: u64,
+        _buf_len: u32,
+        _ret_len_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Query system information (SSDT 61).
+    fn query_system_information(
+        &mut self,
+        _info_class: u32,
+        _buf_ptr: u64,
+        _buf_len: u32,
+        _ret_len_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Set process information / priority class (SSDT 62).
+    fn set_information_process(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _buf_ptr: u64,
+        _buf_len: u32,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Enumerate directory entry at `index` (SSDT 63): returns `(attr, size, name_len)`.
+    fn query_directory_file(
+        &mut self,
+        _dir_path: &[u8],
+        _index: u32,
+        _out_name: &mut [u8; 64],
+    ) -> KernelResult<(u32, u64, usize)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Query file attributes and size for `path` (SSDT 64): returns `(attributes, size)`.
+    fn query_file_attributes(&mut self, _path: &[u8]) -> KernelResult<(u32, u64)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Create shared-memory compositor surface (SSDT 65).
+    fn gdi_create_surface(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _x: i32,
+        _y: i32,
+        _flags: u32,
+        _out_info_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Destroy compositor surface (SSDT 66).
+    fn gdi_destroy_surface(&mut self, _handle: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Present dirty rect of compositor surface (SSDT 67).
+    fn gdi_present_surface(
+        &mut self,
+        _handle: u64,
+        _dx: i32,
+        _dy: i32,
+        _dw: u32,
+        _dh: u32,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Move/resize compositor surface (SSDT 68).
+    fn gdi_move_resize_surface(
+        &mut self,
+        _handle: u64,
+        _x: i32,
+        _y: i32,
+        _w: u32,
+        _h: u32,
+        _out_info_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Change surface z-order/focus/visibility (SSDT 69).
+    fn gdi_set_window_zorder(&mut self, _handle: u64, _cmd: u32) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Poll or block for next input event on surface (SSDT 70).
+    fn gdi_poll_input_event(
+        &mut self,
+        _handle: u64,
+        _timeout_ms: u32,
+        _out_event_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Capture live composited screen region into user buffer (SSDT 71).
+    fn gdi_capture_screen(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _w: u32,
+        _h: u32,
+        _dst_ptr: u64,
+        _dst_len: u32,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Inject an input event into a surface's queue (SSDT 72).
+    fn gdi_inject_input_event(&mut self, _handle: u64, _event_bytes: &[u8; 32]) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
 }
 
 /// In/out parameters for `NtAllocateVirtualMemory` (copied once from
@@ -488,6 +653,23 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::GET_SYSTEM_TIME_AS_FILE_TIME, handle_get_system_time_as_file_time);
     table.register(number::RESUME_THREAD, handle_resume_thread);
     table.register(number::SUSPEND_THREAD, handle_suspend_thread);
+    table.register(number::DELAY_EXECUTION, handle_delay_execution);
+    table.register(number::WAIT_FOR_MULTIPLE_OBJECTS, handle_wait_for_multiple_objects);
+    table.register(number::CREATE_USER_PROCESS, handle_create_user_process);
+    table.register(number::OPEN_PROCESS, handle_open_process);
+    table.register(number::QUERY_INFORMATION_PROCESS, handle_query_information_process);
+    table.register(number::QUERY_SYSTEM_INFORMATION, handle_query_system_information);
+    table.register(number::SET_INFORMATION_PROCESS, handle_set_information_process);
+    table.register(number::QUERY_DIRECTORY_FILE, handle_query_directory_file);
+    table.register(number::QUERY_FILE_ATTRIBUTES, handle_query_file_attributes);
+    table.register(number::GDI_CREATE_SURFACE, handle_gdi_create_surface);
+    table.register(number::GDI_DESTROY_SURFACE, handle_gdi_destroy_surface);
+    table.register(number::GDI_PRESENT_SURFACE, handle_gdi_present_surface);
+    table.register(number::GDI_MOVE_RESIZE_SURFACE, handle_gdi_move_resize_surface);
+    table.register(number::GDI_SET_WINDOW_ZORDER, handle_gdi_set_window_zorder);
+    table.register(number::GDI_POLL_INPUT_EVENT, handle_gdi_poll_input_event);
+    table.register(number::GDI_CAPTURE_SCREEN, handle_gdi_capture_screen);
+    table.register(number::GDI_INJECT_INPUT_EVENT, handle_gdi_inject_input_event);
     table
 }
 
@@ -555,7 +737,10 @@ fn handle_create_file(request: &SysRequest, services: &mut dyn SysServices) -> N
         Ok(n) => n,
         Err(s) => return s,
     };
-    let write_access = request.arg(2) & 0x4000_0000 != 0;
+    // Accept GENERIC_WRITE (0x4000_0000), GENERIC_ALL (0x1000_0000),
+    // FILE_WRITE_DATA (0x0002), or FILE_APPEND_DATA (0x0004) — Rust std
+    // passes FILE_GENERIC_WRITE (0x0012_0116) on Windows.
+    let write_access = request.arg(2) & 0x5000_0006 != 0;
     match services.create_file(&path[..plen], request.arg(1) as u32, write_access) {
         Ok(handle) => {
             // HANDLE is 4 bytes for a 32-bit caller (thunk local slot);
@@ -630,22 +815,19 @@ fn handle_get_proc_address(request: &SysRequest, services: &mut dyn SysServices)
 }
 
 /// `NtQueryPerformanceCounter` (SSDT 14, internal):
-/// (counter*, frequency* nullable). Units are milliseconds
-/// (frequency 1000) — same monotonic source as SSDT 9.
+/// (counter*, frequency* nullable). Units are microseconds
+/// (frequency 1_000_000 Hz) from calibrated RDTSC/monotonic clock.
 fn handle_query_performance_counter(
     request: &SysRequest,
     services: &mut dyn SysServices,
 ) -> NtStatus {
-    let ms = services.tick_count_ms();
-    if let Err(s) = copy_to_user(services.user_mem(), request.arg(0), &ms.to_le_bytes()) {
+    let us = services.qpc_counter_us();
+    if let Err(s) = copy_to_user(services.user_mem(), request.arg(0), &us.to_le_bytes()) {
         return s;
     }
     if request.arg(1) != 0 {
-        // The 32-bit QPF thunk's frequency local is 4 bytes; the
-        // 64-bit thunk's is 8. (The counter above is a caller-owned
-        // LARGE_INTEGER — 8 bytes in both ABIs — so it stays u64.)
-        let freq64 = 1000u64.to_le_bytes();
-        let freq32 = 1000u32.to_le_bytes();
+        let freq64 = 1_000_000u64.to_le_bytes();
+        let freq32 = 1_000_000u32.to_le_bytes();
         let bytes: &[u8] = if request.wow64 { &freq32 } else { &freq64 };
         if let Err(s) = copy_to_user(services.user_mem(), request.arg(1), bytes) {
             return s;
@@ -1119,6 +1301,231 @@ fn handle_resume_thread(request: &SysRequest, services: &mut dyn SysServices) ->
 
 fn handle_suspend_thread(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     NtStatus::from_u32(services.suspend_thread(request.arg(0)))
+}
+
+fn handle_delay_execution(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.delay_execution(request.arg(0) != 0, request.arg(1))
+}
+
+fn handle_wait_for_multiple_objects(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let count = (request.arg(0) as usize).min(16);
+    if count == 0 {
+        return NtStatus::from_u32(0xFFFF_FFFF);
+    }
+    let mut handles = [0u64; 16];
+    let mut raw = [0u8; 16 * 8];
+    if copy_from_user(services.user_mem(), request.arg(1), &mut raw[..count * 8]).is_err() {
+        return NtStatus::from_u32(0xFFFF_FFFF);
+    }
+    for i in 0..count {
+        handles[i] = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    NtStatus::from_u32(services.wait_for_multiple_objects(
+        &handles[..count],
+        request.arg(2) != 0,
+        request.arg(3) as u32,
+    ))
+}
+
+fn handle_create_user_process(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut path = [0u8; 128];
+    let plen = match copy_ansi_cstr(services, request.arg(0), &mut path) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    let mut cmd = [0u8; 128];
+    let clen = if request.arg(1) != 0 {
+        match copy_ansi_cstr(services, request.arg(1), &mut cmd) {
+            Ok(n) => n,
+            Err(s) => return s,
+        }
+    } else {
+        0
+    };
+    match services.create_user_process(&path[..plen], &cmd[..clen], request.arg(2) as u32) {
+        Ok((handle, pid)) => {
+            if request.arg(3) != 0 {
+                if let Err(s) = copy_to_user(services.user_mem(), request.arg(3), &handle.to_le_bytes()) {
+                    return s;
+                }
+            }
+            if request.arg(4) != 0 {
+                if let Err(s) = crate::probe::write_user_value(services.user_mem(), request.arg(4), pid) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_open_process(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.open_process(request.arg(0) as u32, request.arg(1) as u32) {
+        Ok(handle) => match copy_to_user(services.user_mem(), request.arg(2), &handle.to_le_bytes()) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+fn handle_query_information_process(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.query_information_process(
+        request.arg(0),
+        request.arg(1) as u32,
+        request.arg(2),
+        request.arg(3) as u32,
+        request.arg(4),
+    )
+}
+
+fn handle_query_system_information(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.query_system_information(
+        request.arg(0) as u32,
+        request.arg(1),
+        request.arg(2) as u32,
+        request.arg(3),
+    )
+}
+
+fn handle_set_information_process(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.set_information_process(
+        request.arg(0),
+        request.arg(1) as u32,
+        request.arg(2),
+        request.arg(3) as u32,
+    )
+}
+
+fn handle_query_directory_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut dir = [0u8; 128];
+    let dlen = if request.arg(0) != 0 {
+        match copy_ansi_cstr(services, request.arg(0), &mut dir) {
+            Ok(n) => n,
+            Err(s) => return s,
+        }
+    } else {
+        0
+    };
+    let mut name = [0u8; 64];
+    match services.query_directory_file(&dir[..dlen], request.arg(1) as u32, &mut name) {
+        Ok((attr, size, nlen)) => {
+            // Pack: attr@0 u32, name_len@4 u32, size@8 u64, name@16 [u8;64] = 80 bytes.
+            let mut pack = [0u8; 80];
+            pack[0..4].copy_from_slice(&attr.to_le_bytes());
+            pack[4..8].copy_from_slice(&(nlen as u32).to_le_bytes());
+            pack[8..16].copy_from_slice(&size.to_le_bytes());
+            pack[16..16 + nlen.min(64)].copy_from_slice(&name[..nlen.min(64)]);
+            let want = (request.arg(3) as usize).min(80);
+            if want < 16 {
+                return NtStatus::BUFFER_TOO_SMALL;
+            }
+            match copy_to_user(services.user_mem(), request.arg(2), &pack[..want]) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_query_file_attributes(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut path = [0u8; 128];
+    let plen = match copy_ansi_cstr(services, request.arg(0), &mut path) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    match services.query_file_attributes(&path[..plen]) {
+        Ok((attr, size)) => {
+            let mut pack = [0u8; 16];
+            pack[0..4].copy_from_slice(&attr.to_le_bytes());
+            pack[8..16].copy_from_slice(&size.to_le_bytes());
+            match copy_to_user(services.user_mem(), request.arg(1), &pack) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_gdi_create_surface(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_create_surface(
+        request.arg(0) as u32,
+        request.arg(1) as u32,
+        request.arg(2) as i32,
+        request.arg(3) as i32,
+        request.arg(4) as u32,
+        request.arg(5),
+    )
+}
+
+fn handle_gdi_destroy_surface(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_destroy_surface(request.arg(0))
+}
+
+fn handle_gdi_present_surface(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_present_surface(
+        request.arg(0),
+        request.arg(1) as i32,
+        request.arg(2) as i32,
+        request.arg(3) as u32,
+        request.arg(4) as u32,
+    )
+}
+
+fn handle_gdi_move_resize_surface(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.gdi_move_resize_surface(
+        request.arg(0),
+        request.arg(1) as i32,
+        request.arg(2) as i32,
+        request.arg(3) as u32,
+        request.arg(4) as u32,
+        request.arg(5),
+    )
+}
+
+fn handle_gdi_set_window_zorder(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_set_window_zorder(request.arg(0), request.arg(1) as u32)
+}
+
+fn handle_gdi_poll_input_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_poll_input_event(request.arg(0), request.arg(1) as u32, request.arg(2))
+}
+
+fn handle_gdi_capture_screen(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.gdi_capture_screen(
+        request.arg(0) as i32,
+        request.arg(1) as i32,
+        request.arg(2) as u32,
+        request.arg(3) as u32,
+        request.arg(4),
+        request.arg(5) as u32,
+    )
+}
+
+fn handle_gdi_inject_input_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let mut ev = [0u8; 32];
+    if let Err(s) = copy_from_user(services.user_mem(), request.arg(1), &mut ev) {
+        return s;
+    }
+    services.gdi_inject_input_event(request.arg(0), &ev)
 }
 
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
@@ -1805,8 +2212,8 @@ mod tests {
             &mut svc,
         );
         assert_eq!(st, NtStatus::SUCCESS);
-        assert_eq!(rd64(&svc, 0x218), 12340);
-        assert_eq!(rd64(&svc, 0x220), 1000);
+        assert_eq!(rd64(&svc, 0x218), 12_340_000);
+        assert_eq!(rd64(&svc, 0x220), 1_000_000);
         // NtGetDiskFreeSpace packs 4x u32.
         let st = dispatch(
             &SYSCALLS,
@@ -1892,12 +2299,12 @@ mod tests {
         assert_eq!(st, NtStatus::SUCCESS);
         assert_eq!(
             u64::from_le_bytes(svc.mem[0x300..0x308].try_into().unwrap()),
-            12340,
+            12_340_000,
             "counter stays a full u64 LARGE_INTEGER"
         );
         assert_eq!(
             u32::from_le_bytes(svc.mem[0x310..0x314].try_into().unwrap()),
-            1000
+            1_000_000
         );
         assert_eq!(
             u32::from_le_bytes(svc.mem[0x314..0x318].try_into().unwrap()),
@@ -2027,7 +2434,7 @@ mod tests {
             NtStatus::INVALID_SYSTEM_SERVICE
         );
         assert_eq!(
-            dispatch(&SYSCALLS, &req(63, [0; 8]), &mut svc),
+            dispatch(&SYSCALLS, &req(95, [0; 8]), &mut svc),
             NtStatus::INVALID_SYSTEM_SERVICE
         );
     }

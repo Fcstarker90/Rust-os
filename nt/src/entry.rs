@@ -390,10 +390,10 @@ pub extern "C" fn nt_dispatch_entry(request: *const SysRequest) -> u32 {
         // rule for NtTerminateThread (SSDT 48) — the thread's service
         // has already terminated its scheduler slot and published the
         // next runnable peer (or the harness) as the resume target.
-        if (request_ref.number == crate::ssdt::number::TERMINATE_PROCESS
-            || request_ref.number == crate::ssdt::number::TERMINATE_THREAD)
-            && status.is_success()
-        {
+        let is_self_terminate = (request_ref.number == crate::ssdt::number::TERMINATE_PROCESS
+            && (request_ref.arg(0) == u64::MAX || request_ref.arg(0) == 0xFFFF_FFFF))
+            || request_ref.number == crate::ssdt::number::TERMINATE_THREAD;
+        if is_self_terminate && status.is_success() {
             let target_raw = *core::ptr::addr_of!(TERMINATE_RESUME_CTX);
             if target_raw != 0 {
                 let target = to_kernel_va(target_raw as u64) as *mut KernelContext;

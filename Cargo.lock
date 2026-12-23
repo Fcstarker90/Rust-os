@@ -1289,6 +1289,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_ntos"
+version = "0.1.0"
+dependencies = [
+ "swash",
+]
+
+[[package]]
 name = "hal"
 version = "0.1.0"
 dependencies = [

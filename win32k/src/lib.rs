@@ -34,6 +34,7 @@ pub mod rf_wallpaper;
 pub mod settings;
 pub mod shell;
 pub mod startmenu;
+pub mod surface;
 pub mod taskmgr;
 pub mod terminal;
 pub mod theme;
