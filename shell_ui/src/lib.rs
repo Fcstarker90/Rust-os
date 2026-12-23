@@ -133,8 +133,18 @@ impl Shell {
     pub fn set_exp_path(&self, s: &str) {
         self.app.set_exp_path(s.into());
     }
+    pub fn set_files2(&self, files: Vec<FileEntry>) {
+        self.app
+            .set_files2(slint::ModelRc::new(slint::VecModel::from(files)));
+    }
+    pub fn set_exp_path2(&self, s: &str) {
+        self.app.set_exp_path2(s.into());
+    }
     pub fn set_exp_status(&self, s: &str) {
         self.app.set_exp_status(s.into());
+    }
+    pub fn set_term_status(&self, s: &str) {
+        self.app.set_term_status(s.into());
     }
     pub fn set_term_output(&self, s: &str) {
         self.app.set_term_output(s.into());
@@ -216,8 +226,79 @@ impl Shell {
     pub fn set_settings_min(&self, m: bool) {
         self.app.set_settings_min(m);
     }
-    pub fn set_theme_light(&self, light: bool) {
-        self.app.set_light_theme(light);
+    pub fn set_downloads_open(&self, open: bool) {
+        self.app.set_downloads_open(open);
+    }
+    pub fn set_downloads_min(&self, m: bool) {
+        self.app.set_downloads_min(m);
+    }
+    /// ThemeConfig: preset 0 Obsidian Glass, 1 Fluent Dark,
+    /// 2 Frosted Light (light-theme is derived from this).
+    pub fn set_theme_preset(&self, preset: i32) {
+        self.app.set_theme_preset(preset);
+    }
+    pub fn set_accent_idx(&self, idx: i32) {
+        self.app.set_accent_idx(idx);
+    }
+    pub fn set_mica_idx(&self, idx: i32) {
+        self.app.set_mica_idx(idx);
+    }
+    pub fn set_dock_size(&self, size: i32) {
+        self.app.set_dock_size(size);
+    }
+    pub fn set_dock_style(&self, style: i32) {
+        self.app.set_dock_style(style);
+    }
+    pub fn set_clock_24h(&self, on: bool) {
+        self.app.set_clock_24h(on);
+    }
+    pub fn set_show_search(&self, on: bool) {
+        self.app.set_show_search(on);
+    }
+    pub fn set_wallpaper_idx(&self, idx: i32) {
+        self.app.set_wallpaper_idx(idx);
+    }
+    pub fn set_quicklook_open(&self, open: bool) {
+        self.app.set_quicklook_open(open);
+    }
+    pub fn set_quicklook_title(&self, s: &str) {
+        self.app.set_quicklook_title(s.into());
+    }
+    pub fn set_quicklook_text(&self, s: &str) {
+        self.app.set_quicklook_text(s.into());
+    }
+    pub fn set_quicklook_info(&self, s: &str) {
+        self.app.set_quicklook_info(s.into());
+    }
+    pub fn on_quicklook_req<F: Fn() + 'static>(&self, f: F) {
+        self.app.on_quicklook_req(move || f());
+    }
+    /// Push the latest kernel snapshot's process rows (real
+    /// scheduler state; CPU/Memory stay "N/A" until accounting
+    /// lands).
+    pub fn set_processes_model(&self, rows: Vec<ProcessRow>) {
+        self.app
+            .set_processes(slint::ModelRc::new(slint::VecModel::from(rows)));
+    }
+    pub fn set_mon_pass_text(&self, s: &str) {
+        self.app.set_mon_pass_text(s.into());
+    }
+    pub fn set_mon_stale(&self, stale: bool) {
+        self.app.set_mon_stale(stale);
+    }
+    fn heat_color(argb: u32) -> slint::Color {
+        slint::Color::from_argb_f32(
+            ((argb >> 24) & 0xFF) as f32 / 255.0,
+            ((argb >> 16) & 0xFF) as f32 / 255.0,
+            ((argb >> 8) & 0xFF) as f32 / 255.0,
+            (argb & 0xFF) as f32 / 255.0,
+        )
+    }
+    pub fn set_mon_heat_heap(&self, argb: u32) {
+        self.app.set_mon_heat_heap(Self::heat_color(argb));
+    }
+    pub fn set_mon_heat_frames(&self, argb: u32) {
+        self.app.set_mon_heat_frames(Self::heat_color(argb));
     }
 
     pub fn on_term_exec<F: Fn(slint::SharedString) + 'static>(&self, f: F) {

@@ -70,21 +70,25 @@ def gen_window_shadows() -> None:
         zero_outer_edge(Image.open(p)).save(p)
 
 
-def gen_pill_shadows() -> None:
-    """Pill 9-slice: 28px corners (radius-27 curve), 28px edges."""
-    master = frame_master(240, radius=27, inset=14, blur=4.0)
-    master.crop((0, 0, 28, 28)).save(SHADOWS / "shadow-pill-tl.png")
-    master.crop((240 - 28, 0, 240, 28)).save(SHADOWS / "shadow-pill-tr.png")
-    master.crop((0, 240 - 28, 28, 240)).save(SHADOWS / "shadow-pill-bl.png")
-    master.crop((240 - 28, 240 - 28, 240, 240)).save(
-        SHADOWS / "shadow-pill-br.png"
-    )
-    master.crop((90, 0, 110, 28)).save(SHADOWS / "shadow-pill-top.png")
-    master.crop((90, 240 - 28, 110, 240)).save(SHADOWS / "shadow-pill-bottom.png")
-    master.crop((0, 90, 28, 110)).save(SHADOWS / "shadow-pill-left.png")
-    master.crop((240 - 28, 90, 240, 110)).save(SHADOWS / "shadow-pill-right.png")
-    for name in ("tl", "tr", "bl", "br", "top", "bottom", "left", "right"):
-        p = SHADOWS / f"shadow-pill-{name}.png"
+def gen_pill_shadows(body_h: int, suffix: str = "") -> None:
+    """Pill 3-slice for a capsule of height `body_h`: left cap
+    (28 x body_h+28, full capsule height), 20px center strip
+    (straight falloff), right cap. The caps contain the complete
+    rounded-end falloff (radius 24, 14px vertical spread) so the
+    shadow hugs the capsule with zero seams. Slint draws cap at
+    (x-28, y-14), strip at (x, y-14) stretched horizontally, cap
+    at (x+w, y-14)."""
+    height = body_h + 28
+    master = Image.new("RGBA", (220, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(master)
+    # Capsule body: 14px shadow spread above/below, radius 24.
+    d.rounded_rectangle([14, 14, 205, 14 + body_h - 1], radius=24, fill=(0, 0, 0, PEAK))
+    master = master.filter(ImageFilter.GaussianBlur(radius=4.0))
+    master.crop((0, 0, 28, height)).save(SHADOWS / f"shadow-pill{suffix}-left.png")
+    master.crop((90, 0, 110, height)).save(SHADOWS / f"shadow-pill{suffix}-center.png")
+    master.crop((220 - 28, 0, 220, height)).save(SHADOWS / f"shadow-pill{suffix}-right.png")
+    for name in ("left", "center", "right"):
+        p = SHADOWS / f"shadow-pill{suffix}-{name}.png"
         zero_outer_edge(Image.open(p)).save(p)
 
 
@@ -121,6 +125,7 @@ def gen_glows() -> None:
 
 if __name__ == "__main__":
     gen_window_shadows()
-    gen_pill_shadows()
+    gen_pill_shadows(48)         # side islands
+    gen_pill_shadows(72, "-72")  # center dock island
     gen_glows()
     print("shadows + glows written to", SHADOWS, "and", ICONS)

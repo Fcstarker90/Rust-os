@@ -13,7 +13,7 @@ import struct
 import sys
 
 SECTOR = 512
-TOTAL_SECTORS = 131072          # 64 MiB
+TOTAL_SECTORS = 262144          # 128 MiB (release kernel grew past 64 MiB)
 PART_START = 2048
 PART_SECTORS = TOTAL_SECTORS - PART_START
 SPC = 4                          # sectors per cluster
@@ -54,8 +54,12 @@ def main(argv) -> int:
         print(__doc__)
         return 2
     out_path, boot_path, kernel_path = argv[1], argv[2], argv[3]
-    boot = open(boot_path, "rb").read()
-    kernel = open(kernel_path, "rb").read()
+    try:
+        boot = open(boot_path, "rb").read()
+        kernel = open(kernel_path, "rb").read()
+    except OSError as e:
+        print(f"error: cannot read input: {e}", file=sys.stderr)
+        return 1
 
     fat_sectors = fat_size_for(PART_SECTORS)
     img = bytearray(TOTAL_SECTORS * SECTOR)
@@ -156,8 +160,12 @@ def main(argv) -> int:
         s = fat_start + i * fat_sectors * SECTOR
         img[s:s + len(fat_bytes)] = fat_bytes
 
-    with open(out_path, "wb") as f:
-        f.write(img)
+    try:
+        with open(out_path, "wb") as f:
+            f.write(img)
+    except OSError as e:
+        print(f"error: cannot write {out_path}: {e}", file=sys.stderr)
+        return 1
     print(f"wrote {out_path}: {len(img)} bytes, boot={len(boot)} kernel={len(kernel)} "
           f"fat_sectors={fat_sectors} clusters_used={next_cluster - 2}")
     return 0

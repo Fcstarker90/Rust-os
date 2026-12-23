@@ -8437,6 +8437,44 @@ static mut NET_STACK: net::Stack<net::LoopbackLink> = net::Stack::new(
 );
 static mut NET_SOCKETS: net::SocketTable = net::SocketTable::new();
 
+/// HyperTask heat tint for a utilization percent (port of
+/// `hypertask/src/procs/heat.rs`): hue runs 48deg (pale yellow)
+/// to 10deg (red-orange) as load grows; floor 0.1, full at 25.
+/// Returns a Slint color (0xAARRGGBB) or the accent fallback
+/// when below the floor.
+fn heat_color(pct: u64) -> u32 {
+    if pct < 1 {
+        return 0xFF60CDFF;
+    }
+    let t = (pct as f32 / 25.0).clamp(0.0, 1.0);
+    let hue = (48.0 - 38.0 * t) / 360.0;
+    let lightness = 0.56f32;
+    let alpha = (0.16 + 0.50 * t).clamp(0.0, 1.0);
+    // HSL -> RGB (S = 0.95).
+    let sat = 0.95f32;
+    let c = (1.0 - (2.0 * lightness - 1.0).abs()) * sat;
+    let x = c * (1.0 - ((hue * 6.0) % 2.0 - 1.0).abs());
+    let m = lightness - c / 2.0;
+    let (r, g, b) = if hue < 1.0 / 6.0 {
+        (c, x, 0.0)
+    } else if hue < 2.0 / 6.0 {
+        (x, c, 0.0)
+    } else if hue < 3.0 / 6.0 {
+        (0.0, c, x)
+    } else if hue < 4.0 / 6.0 {
+        (0.0, x, c)
+    } else if hue < 5.0 / 6.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let a = (alpha * 255.0 + 0.5) as u32;
+    (((a << 24)
+        | (((r + m) * 255.0 + 0.5) as u32) << 16)
+        | (((g + m) * 255.0 + 0.5) as u32) << 8
+        | ((b + m) * 255.0 + 0.5) as u32)
+}
+
 /// Format `v` as decimal into `buf` (prefix at 0); returns len.
 fn fmt_dec_into(buf: &mut [u8], v: u64) -> usize {
     let mut tmp = [0u8; 20];
@@ -8631,6 +8669,9 @@ fn menu_shadow_rect(fb_w: i32, fb_h: i32) -> win32k::ClipRect {
 
 /// Formatted tray clock strings from the CMOS RTC:
 /// `(time "HH:MM", date "YYYY-MM-DD")` (empty when implausible).
+/// 12h vs 24h clock (ThemeConfig); default 24h.
+static CLOCK_24H: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 fn tray_clock_strings() -> ([u8; 16], usize, [u8; 10], usize) {
     let mut tb = [0u8; 16];
     let mut db = [0u8; 10];
@@ -8643,10 +8684,23 @@ fn tray_clock_strings() -> ([u8; 16], usize, [u8; 10], usize) {
                 n += 1;
                 n
             }
-            let mut tn = p2(&mut tb, 0, hh);
+            let mut h12 = hh % 12;
+            if h12 == 0 {
+                h12 = 12;
+            }
+            let is24 = CLOCK_24H.load(core::sync::atomic::Ordering::Relaxed);
+            let mut tn = p2(&mut tb, 0, if is24 { hh } else { h12 });
             tb[tn] = b':';
             tn += 1;
             tn = p2(&mut tb, tn, mm);
+            if !is24 {
+                if hh < 12 {
+                    tb[tn..tn + 2].copy_from_slice(b" AM");
+                } else {
+                    tb[tn..tn + 2].copy_from_slice(b" PM");
+                }
+                tn += 2;
+            }
             let mut dn = 0usize;
             for &(val, digits) in &[(yr, 4usize), (mo as i32, 2usize), (dy as i32, 2usize)] {
                 if dn > 0 {
@@ -9888,9 +9942,13 @@ static mut MICA_TINTED: [u32; MICA_W * MICA_H] = [0; MICA_W * MICA_H];
 static mut MICA_TINTED_SLINT: [u32; MICA_W * MICA_H] = [0; MICA_W * MICA_H];
 
 /// Build `MICA_TINTED_SLINT` from `MICA_CACHE` at 82% #202020.
+/// Slint Mica tint alpha (Low 140 / Medium 210 / High 235);
+/// re-baked once on ThemeConfig change, never per frame.
+static MICA_ALPHA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(210);
+
 fn render_mica_slint() {
-    const ALPHA: u32 = 210; // 82% dark tint / 18% wallpaper bleed
-    let inv = 255 - ALPHA;
+    let alpha = MICA_ALPHA.load(core::sync::atomic::Ordering::Relaxed);
+    let inv = 255 - alpha;
     // SAFETY: both statics are desktop-session-owned (single CPU);
     // indexes bounded by slice lengths; plain per-channel blend.
     unsafe {
@@ -9898,9 +9956,9 @@ fn render_mica_slint() {
         let dst = &mut *core::ptr::addr_of_mut!(MICA_TINTED_SLINT);
         for i in 0..dst.len() {
             let b = src[i];
-            let r = ((0x20 * ALPHA + ((b >> 16) & 0xFF) * inv + 127) / 255) << 16;
-            let g = ((0x20 * ALPHA + ((b >> 8) & 0xFF) * inv + 127) / 255) << 8;
-            let bl = (0x20 * ALPHA + (b & 0xFF) * inv + 127) / 255;
+            let r = ((0x20 * alpha + ((b >> 16) & 0xFF) * inv + 127) / 255) << 16;
+            let g = ((0x20 * alpha + ((b >> 8) & 0xFF) * inv + 127) / 255) << 8;
+            let bl = (0x20 * alpha + (b & 0xFF) * inv + 127) / 255;
             dst[i] = r | g | bl;
         }
     }
@@ -14679,6 +14737,43 @@ fn sync_explorer_to_shell(shell: &shell_ui::Shell, explorer: &win32k::explorer::
     shell.request_redraw();
 }
 
+/// Dual-pane second listing into `files2` / `exp-path2` (same
+/// entry formatting as the main bridge).
+fn sync_explorer2_to_shell(shell: &shell_ui::Shell, explorer: &win32k::explorer::ExplorerState) {
+    let mut files = alloc::vec::Vec::new();
+    for e in explorer.entries() {
+        let name = core::str::from_utf8(e.name()).unwrap_or("?");
+        let mut mod_buf = [0u8; 24];
+        let n = fmt_dos_datetime_into(&mut mod_buf, e.dos_date, e.dos_time);
+        let mut size_buf = [0u8; 24];
+        let sn = if e.is_dir {
+            size_buf[..5].copy_from_slice(b"<DIR>");
+            5
+        } else {
+            fmt_size_into(&mut size_buf, e.size as u64)
+        };
+        files.push(shell_ui::FileEntry {
+            name: name.into(),
+            modified: core::str::from_utf8(&mod_buf[..n]).unwrap_or("").into(),
+            type_text: win32k::explorer::entry_type_label(e).into(),
+            size_text: core::str::from_utf8(&size_buf[..sn]).unwrap_or("").into(),
+            folder: e.is_dir,
+        });
+    }
+    shell.set_files2(files);
+    let p = explorer.path();
+    let mut disp = [0u8; 64];
+    let mut n = 0usize;
+    if p.first() == Some(&b'\\') {
+        disp[..2].copy_from_slice(b"C:");
+        n = 2;
+    }
+    let take = p.len().min(64 - n);
+    disp[n..n + take].copy_from_slice(&p[..take]);
+    n += take;
+    shell.set_exp_path2(core::str::from_utf8(&disp[..n]).unwrap_or("C:\\"));
+}
+
 /// wallpaper-primed backbuffer and flush to GOP; the cursor keeps
 /// the proven save/restore patch path on top. Input comes from the
 /// same PS/2 drains the legacy desktop uses. Runs until the Start
@@ -14750,6 +14845,23 @@ fn init_desktop_slint() -> ! {
             halt_forever()
         }
     };
+    shell.on_term_exec(|cmd| {
+        let b = cmd.as_bytes();
+        let n = b.len().min(120);
+        unsafe {
+            PENDING_CMD_LEN = n + 5;
+            PENDING_CMD = Some([0; 128]);
+            PENDING_CMD.as_mut().unwrap()[..5].copy_from_slice(b"term:");
+            PENDING_CMD.as_mut().unwrap()[5..5 + n].copy_from_slice(&b[..n]);
+        }
+    });
+    shell.on_quicklook_req(|| {
+        unsafe {
+            PENDING_CMD_LEN = 9;
+            PENDING_CMD = Some([0; 128]);
+            PENDING_CMD.as_mut().unwrap()[..9].copy_from_slice(b"quicklook");
+        }
+    });
     shell.on_app_activated(|name| {
         serial::write_str("SLINT: app-activated '");
         serial::write_str(&name);
@@ -14820,6 +14932,8 @@ fn init_desktop_slint() -> ! {
     // and Notepad state (independent of the legacy `init_desktop` instance).
     let mut explorer = win32k::explorer::ExplorerState::new();
     let mut explorer_on_ram = false;
+    // Dual-pane second listing (parent directory, read-only nav).
+    let mut explorer2 = win32k::explorer::ExplorerState::new();
     let mut clines = [[0u8; 56]; 16];
     let mut clens = [0usize; 16];
     let mut ccount = 0usize;
@@ -14831,6 +14945,17 @@ fn init_desktop_slint() -> ! {
     load_explorer_listing(&mut explorer, b"\\", false);
     sync_explorer_to_shell(&shell, &explorer);
 
+    // Selected Explorer entry for Quick Look (reported by row
+    // clicks via "explorer-select:N").
+    let mut ql_selected: usize = 0;
+    // Snip capture state: active while the overlay is up,
+    // selecting while a drag defines the region.
+    let mut snip_active = false;
+    let mut snip_selecting = false;
+    let mut snip_anchor = (0i32, 0i32);
+    let mut snip_cur = (0i32, 0i32);
+    let mut snip_restore_needed = false;
+    let mut snip_count: u32 = 0;
     // Drop edges captured while the legacy desktop owned the
     // mouse (it reads MOUSE_BUTTONS directly and never consumes
     // the edge queue).
@@ -14843,6 +14968,7 @@ fn init_desktop_slint() -> ! {
     let mut patch_valid = false;
     let mut first_frame = false;
     let mut last_clock_tick: u64 = u64::MAX;
+    let mut last_telemetry: u64 = 0;
     // Cursor present-cost diagnostics: max frame cycles while moving,
     // logged every 300 moved frames and once on arrival
     // (`SLINT: cursor x=.. y=.. frame_cycles=..`) so center/edge/
@@ -14869,6 +14995,89 @@ fn init_desktop_slint() -> ! {
         // Movement stays coalesced: one pointer_moved at the latest
         // position, after the edges.
         while let Some(edge) = BUTTON_EDGES.pop() {
+            if snip_active {
+                if edge.buttons & 1 != 0 && prev_btns & 1 == 0 {
+                    snip_selecting = true;
+                    snip_anchor = (edge.x, edge.y);
+                    snip_cur = (edge.x, edge.y);
+                }
+                if edge.buttons & 1 == 0 && prev_btns & 1 != 0 && snip_selecting {
+                    snip_selecting = false;
+                    snip_cur = (edge.x, edge.y);
+                    // Capture the region from the live framebuffer
+                    // and save it as a real BMP on C:.
+                    let x0 = snip_anchor.0.min(snip_cur.0);
+                    let y0 = snip_anchor.1.min(snip_cur.1);
+                    let x1 = snip_anchor.0.max(snip_cur.0);
+                    let y1 = snip_anchor.1.max(snip_cur.1);
+                    if x1 - x0 >= 4 && y1 - y0 >= 4 {
+                        snip_count += 1;
+                        let mut name = [0u8; 16];
+                        let mut nn = 0usize;
+                        nn += fmt_dec_into(&mut name, snip_count as u64);
+                        // Build "SNIP_NNN.BMP" in a scratch buffer.
+                        let mut fname = [0u8; 16];
+                        fname[..5].copy_from_slice(b"SNIP_");
+                        fname[5..5 + nn].copy_from_slice(&name[..nn]);
+                        fname[5 + nn..5 + nn + 4].copy_from_slice(b".BMP");
+                        let flen = 5 + nn + 4;
+                        // SAFETY: fb_mem is the GOP framebuffer
+                        // mapping owned by this loop.
+                        unsafe {
+                            let fb = &*fb_mem;
+                            let w = (x1 - x0) as usize;
+                            let h = (y1 - y0) as usize;
+                            let row_bytes = w * 3;
+                            let file_bytes = 54usize + row_bytes * h;
+                            let mut bmp = alloc::vec![0u8; file_bytes];
+                            bmp[0] = b'B';
+                            bmp[1] = b'M';
+                            bmp[2..6].copy_from_slice(&(file_bytes as u32).to_le_bytes());
+                            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+                            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+                            bmp[18..22].copy_from_slice(&(w as u32).to_le_bytes());
+                            bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+                            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+                            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+                            bmp[34..38].copy_from_slice(&(((row_bytes + 3) & !3) as u32 * h as u32).to_le_bytes());
+                            // Bottom-up rows, BGR (framebuffer is
+                            // 4 bytes/px LE: B, G, R, 0).
+                            let pitch_b = fb_info.pitch_bytes as usize;
+                            for row in 0..h {
+                                let src_y = (y1 - 1 - row as i32) as usize;
+                                let dst = 54 + row * ((row_bytes + 3) & !3);
+                                for col in 0..w {
+                                    let off = src_y * pitch_b + ((x0 as usize) + col) * 4;
+                                    bmp[dst + col * 3] = fb[off];
+                                    bmp[dst + col * 3 + 1] = fb[off + 1];
+                                    bmp[dst + col * 3 + 2] = fb[off + 2];
+                                }
+                            }
+                            let result = with_explorer_dev(false, |dev| {
+                                fs::fat32::mount(dev, 0).and_then(|vol| {
+                                    vol.create_root_file(
+                                        dev,
+                                        core::str::from_utf8(&fname[..flen]).unwrap_or("SNIP_1.BMP"),
+                                        &bmp,
+                                    )
+                                })
+                            });
+                            match result {
+                                Some(Ok(())) => {
+                                    serial::write_str("SNIP: saved ");
+                                    serial::write_str(core::str::from_utf8(&fname[..flen]).unwrap_or("?"));
+                                    serial::write_str("\n");
+                                }
+                                _ => serial::write_str("SNIP: save failed\n"),
+                            }
+                        }
+                    }
+                    snip_active = false;
+                    snip_restore_needed = true;
+                }
+                prev_btns = edge.buttons;
+                continue;
+            }
             if edge.buttons & 1 != 0 && prev_btns & 1 == 0 {
                 serial::write_str("SLINT: ptr down x=");
                 serial::write_u64_dec(edge.x.max(0) as u64);
@@ -14888,7 +15097,9 @@ fn init_desktop_slint() -> ! {
             prev_btns = edge.buttons;
         }
         let cursor_moved = cur != prev_pos;
-        if cursor_moved {
+        if snip_active {
+            snip_cur = cur;
+        } else if cursor_moved {
             shell.pointer_moved(cur.0, cur.1);
         }
 
@@ -14911,6 +15122,12 @@ fn init_desktop_slint() -> ! {
                 _ => continue,
             };
             let len = if text[1] == 0 { 1 } else { 4 };
+            if snip_active && c == 0x1B {
+                snip_active = false;
+                snip_selecting = false;
+                snip_restore_needed = true;
+                continue;
+            }
             if let Ok(s) = core::str::from_utf8(&text[..len]) {
                 shell.key_pressed(s);
                 shell.key_released(s);
@@ -14933,11 +15150,36 @@ fn init_desktop_slint() -> ! {
             }
             if tn > 0 || dn > 0 {
                 shell.request_redraw();
-                // Monitor telemetry refresh (once per second).
+                // Monitor telemetry refresh (once per second):
+                // one immutable snapshot pass (scheduler + frames
+                // + heap), then push to the UI; the UI never
+                // queries kernel structures mid-render.
+                let pass_start = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
                 unsafe {
                     let sched = &*core::ptr::addr_of!(SCHEDULER);
                     let mut raw = [(0u32, 0u8, ke::scheduler::ThreadState::Terminated); 16];
                     let n = sched.snapshot(&mut raw);
+                    // Real process rows from the snapshot (CPU /
+                    // Memory honestly N/A: no per-thread accounting).
+                    {
+                        let mut rows: alloc::vec::Vec<shell_ui::ProcessRow> =
+                            alloc::vec::Vec::new();
+                        for &(id, _prio, st) in &raw[..n] {
+                            rows.push(shell_ui::ProcessRow {
+                                name: alloc::format!("thread #{id}").into(),
+                                pid: id as i32,
+                                state: match st {
+                                    ke::scheduler::ThreadState::Running => "Running".into(),
+                                    ke::scheduler::ThreadState::Ready => "Ready".into(),
+                                    ke::scheduler::ThreadState::Blocked => "Blocked".into(),
+                                    ke::scheduler::ThreadState::Terminated => "Terminated".into(),
+                                },
+                                cpu: "N/A".into(),
+                                memory: "N/A".into(),
+                            });
+                        }
+                        shell.set_processes_model(rows);
+                    }
                     let mut running: u32 = 0;
                     for &(_, _, st) in &raw[..n] {
                         if st == ke::scheduler::ThreadState::Running {
@@ -14978,6 +15220,8 @@ fn init_desktop_slint() -> ! {
                         0
                     };
                     shell.set_mon_heap_pct(hpct as i32);
+                    shell.set_mon_heat_heap(heat_color(hpct));
+                    shell.set_mon_heat_frames(heat_color(fpct));
                     let mut sbuf3 = [0u8; 64];
                     let mut p = fmt_mib_into(&mut sbuf3, hs.used_bytes as u64);
                     sbuf3[p..p + 3].copy_from_slice(b" / ");
@@ -15006,6 +15250,26 @@ fn init_desktop_slint() -> ! {
                     } else {
                         shell.set_net_text("network: no DHCP lease");
                     }
+                    // Snapshot pass duration (tick = 10 ms).
+                    let pass_end = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+                    let pass_ms = pass_end.wrapping_sub(pass_start).saturating_mul(10);
+                    let mut pbuf = [0u8; 32];
+                    let mut pn = 0usize;
+                    if pass_ms == 0 {
+                        pbuf[..6].copy_from_slice(b"Pass: ");
+                        pn = 6;
+                        pbuf[pn..pn + 6].copy_from_slice(b"<10 ms");
+                        pn += 6;
+                    } else {
+                        pbuf[..6].copy_from_slice(b"Pass: ");
+                        pn = 6;
+                        pn += fmt_dec_into(&mut pbuf[pn..], pass_ms as u64);
+                        pbuf[pn..pn + 3].copy_from_slice(b" ms");
+                        pn += 3;
+                    }
+                    shell.set_mon_pass_text(core::str::from_utf8(&pbuf[..pn]).unwrap_or(""));
+                    shell.set_mon_stale(pass_end.wrapping_sub(last_telemetry) > 300);
+                    last_telemetry = pass_end;
                 }
             }
         }
@@ -15072,6 +15336,61 @@ fn init_desktop_slint() -> ! {
                 serial::write_u64_dec(tick);
                 serial::write_str("\n");
             }
+        }
+
+        // Snip overlay: dim outside the selection, accent border
+        // inside; drawn into the sink and flushed full-screen so
+        // the next frame's wallpaper restore cleans it up.
+        if snip_active {
+            let x0 = snip_anchor.0.min(snip_cur.0).clamp(0, fb_w - 1);
+            let y0 = snip_anchor.1.min(snip_cur.1).clamp(0, fb_h - 1);
+            let x1 = snip_anchor.0.max(snip_cur.0).clamp(0, fb_w - 1);
+            let y1 = snip_anchor.1.max(snip_cur.1).clamp(0, fb_h - 1);
+            // SAFETY: sink.mem() is the loop-owned backbuffer;
+            // pitch/fb bounds checked above.
+            unsafe {
+                let mem = sink.mem();
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let inside = snip_selecting && x >= x0 && x <= x1 && y >= y0 && y <= y1;
+                        let off = y as usize * pitch + x as usize * 4;
+                        if !inside {
+                            mem[off] /= 2;
+                            mem[off + 1] /= 2;
+                            mem[off + 2] /= 2;
+                        } else if x == x0 || x == x1 || y == y0 || y == y1 {
+                            mem[off] = 0xFF; // B
+                            mem[off + 1] = 0xCD; // G
+                            mem[off + 2] = 0x60; // R
+                        }
+                    }
+                }
+                win32k::copy_damage_to_framebuffer(
+                    &mut fb_mem,
+                    mem,
+                    &fb_info,
+                    win32k::ClipRect { x: 0, y: 0, w: fb_w, h: fb_h },
+                );
+            }
+        } else if snip_restore_needed {
+            // Re-paint the full screen from wallpaper + Slint so
+            // overlay pixels never persist.
+            snip_restore_needed = false;
+            let full = win32k::ClipRect { x: 0, y: 0, w: fb_w, h: fb_h };
+            draw_wallpaper_rect(&mut sink, full, fb_h);
+            // SAFETY: MICA_TINTED_SLINT is desktop-session-owned.
+            let mica = unsafe { &*core::ptr::addr_of!(MICA_TINTED_SLINT) };
+            shell_ui::composite_dirty(
+                shell.buffer(),
+                fb_info.width,
+                fb_info.width,
+                fb_info.height,
+                sink.mem(),
+                pitch,
+                &[(0, 0, fb_w as u32, fb_h as u32)],
+                Some((mica, MICA_W as u32, MICA_H as u32)),
+            );
+            win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, full);
         }
 
         if world_dirty || cursor_moved {
@@ -15141,6 +15460,131 @@ fn init_desktop_slint() -> ! {
                     load_explorer_listing(&mut explorer, b"\\", false);
                     shell.set_exp_path("C:\\");
                     shell.set_exp_status("");
+                }
+                "explorer-dual" => {
+                    // Second pane shows the current directory's
+                    // parent (root when already at root).
+                    let cur = explorer.path();
+                    let parent: [u8; 32] = {
+                        let mut b = [0u8; 32];
+                        let mut n = cur.len().min(32);
+                        // Trim trailing separators then the last segment.
+                        while n > 1 && b"\\\\".contains(&cur[n - 1]) {
+                            n -= 1;
+                        }
+                        while n > 1 && cur[n - 1] != b'\\' {
+                            n -= 1;
+                        }
+                        if n > 1 {
+                            n -= 1; // keep the parent's separator
+                        }
+                        b[..n].copy_from_slice(&cur[..n]);
+                        b
+                    };
+                    load_explorer_listing(&mut explorer2, &parent, explorer_on_ram);
+                    sync_explorer2_to_shell(&shell, &explorer2);
+                }
+                "explorer2" => {
+                    // Double-click in the second pane loads that
+                    // folder into the main pane.
+                    let name = arg.as_bytes();
+                    let mut path = [0u8; 64];
+                    let base = explorer2.path();
+                    let take = base.len().min(64 - name.len());
+                    path[..take].copy_from_slice(&base[..take]);
+                    let mut pn = take;
+                    if pn > 0 && path[pn - 1] != b'\\' {
+                        path[pn] = b'\\';
+                        pn += 1;
+                    }
+                    path[pn..pn + name.len()].copy_from_slice(name);
+                    pn += name.len();
+                    load_explorer_listing(&mut explorer, &path[..pn], explorer_on_ram);
+                    sync_explorer_to_shell(&shell, &explorer);
+                }
+                "explorer-refresh" => {
+                    let cur_path: [u8; 32] = {
+                        let mut b = [0u8; 32];
+                        let n = explorer.path().len().min(32);
+                        b[..n].copy_from_slice(&explorer.path()[..n]);
+                        b
+                    };
+                    load_explorer_listing(&mut explorer, &cur_path, explorer_on_ram);
+                    sync_explorer_to_shell(&shell, &explorer);
+                }
+                "explorer-select" => {
+                    if let Ok(v) = core::str::from_utf8(arg.as_bytes()) {
+                        if let Ok(i) = v.parse::<usize>() {
+                            ql_selected = i;
+                        }
+                    }
+                }
+                "quicklook" => {
+                    // Preview the selected entry: full text for
+                    // .TXT, real header metadata for .BMP.
+                    let idx = ql_selected.min(explorer.entries().len().saturating_sub(1));
+                    if let Some(e) = explorer.entries().get(idx) {
+                        let name = core::str::from_utf8(e.name()).unwrap_or("?");
+                        let mut path = [0u8; 64];
+                        let base = explorer.path();
+                        let take = base.len().min(64 - e.name_len);
+                        path[..take].copy_from_slice(&base[..take]);
+                        let mut pn = take;
+                        if pn > 0 && path[pn - 1] != b'\\' {
+                            path[pn] = b'\\';
+                            pn += 1;
+                        }
+                        path[pn..pn + e.name_len].copy_from_slice(e.name());
+                        pn += e.name_len;
+                        let mut buf = [0u8; 8192];
+                        let res = with_explorer_dev(explorer_on_ram, |dev| {
+                            fs::fat32::mount(dev, 0).and_then(|vol| {
+                                vol.read_file(
+                                    dev,
+                                    core::str::from_utf8(&path[..pn]).unwrap_or(""),
+                                    &mut buf,
+                                )
+                            })
+                        });
+                        let upper = name.to_ascii_uppercase();
+                        if upper.ends_with(".TXT") {
+                            if let Some(Ok(n)) = res {
+                                shell.set_quicklook_title(name);
+                                shell.set_quicklook_info("");
+                                shell.set_quicklook_text(
+                                    core::str::from_utf8(&buf[..n.min(8192)]).unwrap_or(""),
+                                );
+                                shell.set_quicklook_open(true);
+                            }
+                        } else if upper.ends_with(".BMP") {
+                            if let Some(Ok(n)) = res {
+                                if n >= 54 {
+                                    let w = u32::from_le_bytes([
+                                        buf[18], buf[19], buf[20], buf[21],
+                                    ]);
+                                    let h = i32::from_le_bytes([
+                                        buf[22], buf[23], buf[24], buf[25],
+                                    ]);
+                                    let bpp = u16::from_le_bytes([buf[28], buf[29]]);
+                                    let mut ib = [0u8; 96];
+                                    let mut in_ = fmt_dec_into(&mut ib, w as u64);
+                                    ib[in_..in_ + 3].copy_from_slice(b" x ");
+                                    in_ += 3;
+                                    in_ += fmt_dec_into(&mut ib[in_..], h.unsigned_abs() as u64);
+                                    ib[in_..in_ + 8].copy_from_slice(b" px, ");
+                                    in_ += 8;
+                                    in_ += fmt_dec_into(&mut ib[in_..], bpp as u64);
+                                    ib[in_..in_ + 4].copy_from_slice(b" bpp");
+                                    shell.set_quicklook_title(name);
+                                    shell.set_quicklook_info(
+                                        core::str::from_utf8(&ib[..in_ + 4]).unwrap_or(""),
+                                    );
+                                    shell.set_quicklook_text("");
+                                    shell.set_quicklook_open(true);
+                                }
+                            }
+                        }
+                    }
                 }
                 s if s.starts_with("explorer:") => {
                     let path = &s[9..];
@@ -15214,6 +15658,31 @@ fn init_desktop_slint() -> ! {
                         );
                     }
                 }
+                "term" => {
+                    // Slint terminal input: echo, execute against
+                    // the real subsystems, rebuild the output.
+                    let mut echo = [0u8; 56];
+                    echo[0] = b'C';
+                    echo[1] = b':';
+                    echo[2] = 0x5C;
+                    echo[3] = b'>';
+                    echo[4] = b' ';
+                    let en = (arg.len() + 5).min(56);
+                    echo[5..en].copy_from_slice(&arg.as_bytes()[..en - 5]);
+                    push_cline(&mut clines, &mut clens, &mut ccount, &echo[..en]);
+                    term_exec(arg.as_bytes(), &mut clines, &mut clens, &mut ccount, &explorer, explorer_on_ram);
+                    unsafe {
+                        TERM_OUT_LEN = 0;
+                        for i in 0..ccount {
+                            let l = &clines[i][..clens[i]];
+                            term_out_push_line(l);
+                        }
+                        shell.set_term_output(
+                            core::str::from_utf8(&TERM_OUT[..TERM_OUT_LEN]).unwrap_or(""),
+                        );
+                    }
+                    shell.set_term_status("C:\\ · exit 0");
+                }
                 "monitor" => {
                     shell.set_active_win(3);
                     shell.set_monitor_open(true);
@@ -15260,6 +15729,48 @@ fn init_desktop_slint() -> ! {
                     shell.set_active_win(6);
                     shell.set_settings_open(true);
                     shell.set_settings_min(false);
+                }
+                "snip" => {
+                    snip_active = true;
+                    snip_selecting = false;
+                    serial::write_str("SNIP: selection active\n");
+                }
+                "downloads" => {
+                    shell.set_active_win(7);
+                    shell.set_downloads_open(true);
+                    shell.set_downloads_min(false);
+                }
+                "clock:24" => {
+                    CLOCK_24H.store(true, core::sync::atomic::Ordering::Relaxed);
+                    let (tb, tn, db, dn) = tray_clock_strings();
+                    shell.set_clock_text(core::str::from_utf8(&tb[..tn]).unwrap_or(""));
+                    shell.set_clock_date(core::str::from_utf8(&db[..dn]).unwrap_or(""));
+                }
+                "clock:12" => {
+                    CLOCK_24H.store(false, core::sync::atomic::Ordering::Relaxed);
+                    let (tb, tn, db, dn) = tray_clock_strings();
+                    shell.set_clock_text(core::str::from_utf8(&tb[..tn]).unwrap_or(""));
+                    shell.set_clock_date(core::str::from_utf8(&db[..dn]).unwrap_or(""));
+                }
+                "mica:0" => {
+                    MICA_ALPHA.store(140, core::sync::atomic::Ordering::Relaxed);
+                    render_mica_slint();
+                }
+                "mica:1" => {
+                    MICA_ALPHA.store(210, core::sync::atomic::Ordering::Relaxed);
+                    render_mica_slint();
+                }
+                "mica:2" => {
+                    MICA_ALPHA.store(235, core::sync::atomic::Ordering::Relaxed);
+                    render_mica_slint();
+                }
+                "wallpaper" => {
+                    let idx = arg.bytes().next().map(|b| b - b'0').unwrap_or(0) as u32;
+                    // SAFETY: DESKTOP_SETTINGS written only by the
+                    // desktop loop itself (single CPU).
+                    unsafe { (*core::ptr::addr_of_mut!(DESKTOP_SETTINGS)).wallpaper = (idx % 4) as usize; }
+                    render_wallpaper_cache();
+                    shell.request_redraw();
                 }
                 "about" => {
                     shell.set_active_win(5);

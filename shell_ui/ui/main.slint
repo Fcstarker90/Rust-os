@@ -19,6 +19,14 @@ export struct FileEntry {
     folder: bool,
 }
 
+export struct ProcessRow {
+    name: string,
+    pid: int,
+    state: string,
+    cpu: string,
+    memory: string,
+}
+
 component DesktopIcon inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -67,58 +75,22 @@ component DesktopIcon inherits Rectangle {
     }
 }
 
-component TaskbarButton inherits Rectangle {
-    in property <image> icon;
-    in property <bool> active: false;
-    in property <bool> running: false;
-    callback clicked;
-    // 40x40 Fluent taskbar button; running indicator pill at the
-    // bottom (6px inactive / 16px active, #60CDFF).
-    width: 40px;
-    height: 40px;
-    border-radius: 4px;
-    background: touch.pressed ? #ffffff33 : touch.has-hover ? #ffffff1f : active ? #ffffff14 : #00000000;
-    touch := TouchArea {
-        clicked => { clicked(); }
-    }
-    Image {
-        source: icon;
-        x: 8px;
-        y: 8px;
-        width: 24px;
-        height: 24px;
-    }
-    Rectangle {
-        visible: running && !active;
-        x: 17px;
-        y: 44px;
-        width: 6px;
-        height: 3px;
-        border-radius: 1px;
-        background: #8a8a92;
-    }
-    Rectangle {
-        visible: active;
-        x: 12px;
-        y: 44px;
-        width: 16px;
-        height: 3px;
-        border-radius: 1px;
-        background: #60cdff;
-    }
-}
-
 component DockButton inherits Rectangle {
-    in property < image> icon;
+    in property < image> icon;      // Standard 44px
+    in property < image> icon-sm;   // Compact 36px
+    in property < image> icon-lg;   // Large 52px
     in property < image> glow: @image-url("../assets/icons/glow-folder.png");
     in property <bool> active: false;
     in property <bool> running: false;
+    in property <int> dock-size: 1; // 0 Compact, 1 Standard, 2 Large
     callback clicked;
-    // 44x44 slot, 36px icon; ambient glow behind the icon while
-    // active or hovered; crisp white indicator 3px above the
-    // slot bottom: 16x3 pill when focused, 4x4 dot when background.
-    width: 44px;
-    height: 44px;
+    // rustyfiles dock tokens: icon rest 44 (Standard), slot =
+    // icon + 16 (8px margin), radius 12, running dot 14x4
+    // (in-front, white 0.95) / 4x4 (background, 0.60), 3px
+    // above the slot bottom.
+    property <length> icon-px: dock-size == 0 ? 36px : dock-size == 2 ? 52px : 44px;
+    width: icon-px + 16px;
+    height: icon-px + 16px;
     border-radius: 12px;
     background: touch.pressed ? #ffffff33 : touch.has-hover ? #ffffff1a : active ? #ffffff1a : #00000000;
     touch := TouchArea {
@@ -128,33 +100,33 @@ component DockButton inherits Rectangle {
         source: glow;
         x: -6px;
         y: -6px;
-        width: 56px;
-        height: 56px;
+        width: icon-px + 12px;
+        height: icon-px + 12px;
     }
     Image {
-        source: icon;
-        x: 4px;
-        y: 4px;
-        width: 36px;
-        height: 36px;
+        source: dock-size == 0 ? icon-sm : dock-size == 2 ? icon-lg : icon;
+        x: 8px;
+        y: 8px;
+        width: icon-px;
+        height: icon-px;
     }
     Rectangle {
         visible: active;
-        x: 14px;
-        y: 38px;
-        width: 16px;
-        height: 3px;
-        border-radius: 1px;
-        background: #ffffff;
+        x: (icon-px + 16px - 14px) / 2;
+        y: icon-px + 16px - 7px;
+        width: 14px;
+        height: 4px;
+        border-radius: 2px;
+        background: #fffffff2;
     }
     Rectangle {
         visible: running && !active;
-        x: 20px;
-        y: 37px;
+        x: (icon-px + 16px - 4px) / 2;
+        y: icon-px + 16px - 7px;
         width: 4px;
         height: 4px;
         border-radius: 2px;
-        background: #ffffff;
+        background: #ffffff99;
     }
 }
 
@@ -660,13 +632,35 @@ export component MainWindow inherits Window {
     in property <string> exp-status: "";
     in-out property <int> exp-selected: 0;
     in-out property <string> exp-search: "";
+    // View: 0 Details, 1 Grid; details pane visibility.
+    in-out property <int> exp-view: 0;
+    in-out property <bool> exp-show-details: true;
+    in-out property <bool> exp-dual: false;
+    // Dual pane: second, independent listing (parent dir).
+    in property <[FileEntry]> files2;
+    in property <string> exp-path2: "\\";
+    // Quick Look (Spacebar): text preview for .TXT, metadata
+    // for .BMP (pixel decode is a Phase D item).
+    in-out property <bool> quicklook-open: false;
+    in property <string> quicklook-title: "";
+    in property <string> quicklook-text: "";
+    in property <string> quicklook-info: "";
+    callback quicklook-req;
+    property <int> exp-rows: (root.files.length + 7) / 8;
 
     // Terminal (startup header until the first command runs).
     in property <string> term-output: "NTOS Shell [Version 0.1]\nType 'help' for commands.\n";
     in-out property <string> term-input: "";
+    in property <string> term-status: "C:\\";
 
-    // System Monitor.
+    // System Monitor (1s snapshot collector; UI reads only the
+    // latest snapshot pushed by the kernel).
     in-out property <int> mon-tab: 1;
+    in property <[ProcessRow]> processes;
+    in property <string> mon-pass-text: "";
+    in property <bool> mon-stale: false;
+    in property <color> mon-heat-heap: #60cdff;
+    in property <color> mon-heat-frames: #60cdff;
     in property <string> mon-processes: "";
     in property <string> mon-uptime: "";
     in property <string> mon-heap-text: "";
@@ -699,15 +693,34 @@ export component MainWindow inherits Window {
     in-out property <bool> about-min: false;
     in-out property <bool> settings-open: false;
     in-out property <bool> settings-min: false;
+    in-out property <bool> downloads-open: false;
+    in-out property <bool> downloads-min: false;
 
-    // Theme (dark default; light via quick-settings flyout / Settings).
-    // Fluent 2 Dark tokens: primary #F3F3F3, secondary #C5C5C5,
-    // muted #8E8E8E; Mica base #202020 over blurred wallpaper;
-    // canvas #1C1C1C, cards #272727, elevated #2C2C2C (hover
-    // #353535, pressed #252525); accent #60CDFF.
-    in-out property <bool> light-theme: false;
-    // Frosted Obsidian Glass: rgba(32,32,36) Mica tint sampled
-    // over the blurred wallpaper (0.85 panels / 0.78 windows).
+    // ThemeConfig (Settings > Personalization): presets, accent
+    // swatches, Mica intensity, dock size/style, clock format,
+    // search visibility, wallpaper. Live: every derived token
+    // below repaints from these properties immediately.
+    // Presets: 0 Obsidian Glass (rustyfiles dark), 1 Fluent Dark,
+    // 2 Frosted Light. Accents: 0 Cyan #60CDFF, 1 Violet #7C5CFF,
+    // 2 Amber #FF9F0A, 3 Emerald #30D158, 4 Rose #FF453A.
+    // Mica: 0 Low, 1 Medium, 2 High. Dock size: 0 Compact 36,
+    // 1 Standard 44, 2 Large 52. Dock style: 0 Islands,
+    // 1 Combined, 2 Classic bar. Wallpaper: 0..3 built-in
+    // Obsidian Silk variants (kernel re-bakes on change).
+    in-out property <int> theme-preset: 0;
+    in-out property <int> accent-idx: 0;
+    in-out property <int> mica-idx: 1;
+    in-out property <int> dock-size: 1;
+    in-out property <int> dock-style: 0;
+    in-out property <bool> clock-24h: true;
+    in-out property <bool> show-search: true;
+    in-out property <int> wallpaper-idx: 0;
+    property <bool> light-theme: root.theme-preset == 2;
+    property <color> c-accent-pick: accent-idx == 1 ? #7c5cff : accent-idx == 2 ? #ff9f0a : accent-idx == 3 ? #30d158 : accent-idx == 4 ? #ff453a : #60cdff;
+    property <color> c-accent-hover-pick: accent-idx == 1 ? #8f73ff : accent-idx == 2 ? #ffad33 : accent-idx == 3 ? #48db6b : accent-idx == 4 ? #ff6058 : #7ad6ff;
+    property <color> c-accent-pressed-pick: accent-idx == 1 ? #6a4df0 : accent-idx == 2 ? #e8890a : accent-idx == 3 ? #28b84d : accent-idx == 4 ? #e03a30 : #4cc2ff;
+    // Mica wash alpha by intensity (Low/Medium/High).
+    property <float> c-mica-a: mica-idx == 0 ? 0.55 : mica-idx == 2 ? 0.92 : 0.78;
     property <color> c-panel-bg: light-theme ? #f9f9fbee : #202024d9;
     property <color> c-window-bg: light-theme ? #f3f3f5 : #202024c7;
     property <color> c-title-active: light-theme ? #e9e9ee : #202024e6;
@@ -723,14 +736,19 @@ export component MainWindow inherits Window {
     property <color> c-tile-pressed: light-theme ? #0000001f : #252525;
     property <color> c-input-bg: light-theme ? #ffffff : #272727;
     property <color> c-card: light-theme ? #f3f3f3 : #2c2c2c;
-    property <color> c-accent: #60cdff;
-    property <color> c-accent-hover: #7ad6ff;
-    property <color> c-accent-pressed: #4cc2ff;
+    property <color> c-accent: c-accent-pick;
+    property <color> c-accent-hover: c-accent-hover-pick;
+    property <color> c-accent-pressed: c-accent-pressed-pick;
     property <length> work-w: root.width - 16px;
-    // Floating pill dock occupies the bottom 70px (54px pill +
-    // 10px float + 6px margin): maximized/snap windows stop
-    // at 1080 - 70 = 1010.
-    property <length> work-h: root.height - 70px;
+    // Center dock height = icon + 28 (14px padding each side):
+    // 64/72/80 for Compact/Standard/Large, floating 10px above
+    // the bottom edge. work-h keeps maximized/snap windows clear.
+    property <length> dock-h: dock-size == 0 ? 64px : dock-size == 2 ? 80px : 72px;
+    // Center island width: 12px padding each side + 5 slots
+    // (icon + 16) + 4 gaps of 10px.
+    property <length> center-w: 24px + 5 * (dock-size == 0 ? 52px : dock-size == 2 ? 68px : 60px) + 40px;
+    property <length> combined-w: 24px + 40px + 8px + 208px + 12px + 5 * (dock-size == 0 ? 52px : dock-size == 2 ? 68px : 60px) + 40px;
+    property <length> work-h: root.height - (dock-h + 16px);
 
     title: "NTOS Shell";
     // No width/height here: the backend set_size() drives the layout
@@ -967,25 +985,121 @@ export component MainWindow inherits Window {
             TouchArea { clicked => { exp-search-input.focus(); } }
         }
 
-        // Column headers (list area between sidebar and details pane).
-        Text { x: 254px; y: 96px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: 546px; y: 96px; text: "Date modified"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: 666px; y: 96px; text: "Type"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
-        Text { x: parent.width - 248px - 100px; y: 96px; width: 92px; horizontal-alignment: right; text: "Size"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        // Command bar: view toggle, details-pane toggle, Quick
+        // Look preview, dual-pane toggle, refresh.
         Rectangle {
             x: 222px;
-            y: 116px;
-            width: parent.width - 222px - 248px;
+            y: 88px;
+            width: 92px;
+            height: 28px;
+            border-radius: 6px;
+            background: view-t.has-hover ? root.c-tile-hover : root.c-tile-pressed;
+            view-t := TouchArea {
+                clicked => { root.exp-view = root.exp-view == 0 ? 1 : 0; }
+            }
+            Text {
+                x: 0px; y: 6px; width: 92px;
+                horizontal-alignment: center;
+                text: root.exp-view == 0 ? "Details" : "Grid";
+                color: root.c-text;
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 320px;
+            y: 88px;
+            width: 92px;
+            height: 28px;
+            border-radius: 6px;
+            background: det-t.has-hover ? root.c-tile-hover : #00000000;
+            det-t := TouchArea {
+                clicked => { root.exp-show-details = !root.exp-show-details; }
+            }
+            Text {
+                x: 0px; y: 6px; width: 92px;
+                horizontal-alignment: center;
+                text: root.exp-show-details ? "Details: On" : "Details: Off";
+                color: root.c-text;
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 418px;
+            y: 88px;
+            width: 92px;
+            height: 28px;
+            border-radius: 6px;
+            background: prev-t.has-hover ? root.c-tile-hover : #00000000;
+            prev-t := TouchArea {
+                clicked => { root.quicklook-req(); }
+            }
+            Text {
+                x: 0px; y: 6px; width: 92px;
+                horizontal-alignment: center;
+                text: "Preview";
+                color: root.c-text;
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 516px;
+            y: 88px;
+            width: 92px;
+            height: 28px;
+            border-radius: 6px;
+            background: dual-t.has-hover ? root.c-tile-hover : #00000000;
+            dual-t := TouchArea {
+                clicked => {
+                    root.exp-dual = !root.exp-dual;
+                    app-activated("explorer-dual");
+                }
+            }
+            Text {
+                x: 0px; y: 6px; width: 92px;
+                horizontal-alignment: center;
+                text: root.exp-dual ? "Dual: On" : "Dual: Off";
+                color: root.c-text;
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 614px;
+            y: 88px;
+            width: 92px;
+            height: 28px;
+            border-radius: 6px;
+            background: ref-t.has-hover ? root.c-tile-hover : #00000000;
+            ref-t := TouchArea {
+                clicked => { app-activated("explorer-refresh"); }
+            }
+            Text {
+                x: 0px; y: 6px; width: 92px;
+                horizontal-alignment: center;
+                text: "Refresh";
+                color: root.c-text;
+                font-size: 12px;
+            }
+        }
+
+        // Column headers (Details view only).
+        if root.exp-view == 0: Text { x: 254px; y: 126px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        if root.exp-view == 0: Text { x: 546px; y: 126px; text: "Date modified"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        if root.exp-view == 0: Text { x: 666px; y: 126px; text: "Type"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        if root.exp-view == 0: Text { x: parent.width - (root.exp-show-details ? 248px : 0px) - 100px; y: 126px; width: 92px; horizontal-alignment: right; text: "Size"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+        if root.exp-view == 0: Rectangle {
+            x: 222px;
+            y: 146px;
+            width: parent.width - 222px - (root.exp-show-details ? 248px : 0px);
             height: 1px;
             background: root.c-border;
         }
 
-        // File rows.
-        Flickable {
+        // File rows (Details view).
+        if root.exp-view == 0: Flickable {
             x: 218px;
-            y: 120px;
-            width: parent.width - 218px - 248px - 6px;
-            height: parent.height - 120px - 30px;
+            y: 150px;
+            width: parent.width - 218px - (root.exp-show-details ? 248px : 0px) - 6px;
+            height: parent.height - 150px - 30px;
             content-height: root.files.length * 32px;
             rows := VerticalLayout {
                 width: parent.width;
@@ -1003,7 +1117,10 @@ export component MainWindow inherits Window {
                         background: #60cdff;
                     }
                     row-touch := TouchArea {
-                        clicked => { root.exp-selected = idx; }
+                        clicked => {
+                            root.exp-selected = idx;
+                            app-activated("explorer-select:" + idx);
+                        }
                         double-clicked => {
                             root.exp-selected = idx;
                             app-activated("explorer:" + entry.name);
@@ -1024,8 +1141,96 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Details pane.
-        Rectangle {
+        // Grid view: 96x96 tiles (icon + name), wrapped.
+        if root.exp-view == 1: Flickable {
+            x: 218px;
+            y: 126px;
+            width: parent.width - 218px - (root.exp-show-details ? 248px : 0px) - 6px;
+            height: parent.height - 126px - 30px;
+            content-height: max(96px, root.exp-rows * 104px);
+            VerticalLayout {
+                width: parent.width;
+                spacing: 8px;
+                for row in root.exp-rows: HorizontalLayout {
+                    height: 96px;
+                    spacing: 8px;
+                    for col in 8: Rectangle {
+                        visible: row * 8 + col < root.files.length;
+                        width: 96px;
+                        height: 96px;
+                        border-radius: 8px;
+                        background: (row * 8 + col) == root.exp-selected ? #60cdff24 : grid-touch.has-hover ? #ffffff0f : #00000000;
+                        grid-touch := TouchArea {
+                            clicked => {
+                                root.exp-selected = row * 8 + col;
+                                app-activated("explorer-select:" + (row * 8 + col));
+                            }
+                            double-clicked => {
+                                root.exp-selected = row * 8 + col;
+                                app-activated("explorer:" + root.files[row * 8 + col].name);
+                            }
+                        }
+                        Image {
+                            source: root.files[row * 8 + col].folder ? @image-url("../assets/icons/folder-48.png") : @image-url("../assets/icons/file-48.png");
+                            x: 24px; y: 6px; width: 48px; height: 48px;
+                        }
+                        Text {
+                            x: 4px; y: 58px; width: 88px; height: 30px;
+                            text: root.files[row * 8 + col].name;
+                            color: root.c-text;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dual pane (right half): independent listing, Details
+        // rows; double-click loads the folder into the main pane.
+        if root.exp-dual: Rectangle {
+            x: (parent.width + 210px) / 2;
+            y: 40px;
+            width: parent.width - (parent.width + 210px) / 2 - (root.exp-show-details ? 248px : 0px);
+            height: parent.height - 40px - 28px;
+            Rectangle {
+                x: 0px; y: 0px;
+                width: 1px; height: parent.height;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px; y: 8px;
+                text: root.exp-path2;
+                color: root.c-text-dim;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            VerticalLayout {
+                x: 8px; y: 36px;
+                width: parent.width - 16px;
+                spacing: 0px;
+                alignment: start;
+                for entry[idx] in root.files2: Rectangle {
+                    height: 32px;
+                    background: row2-touch.has-hover ? #ffffff0f : #00000000;
+                    row2-touch := TouchArea {
+                        double-clicked => {
+                            app-activated("explorer2:" + entry.name);
+                        }
+                    }
+                    Image {
+                        source: entry.folder ? @image-url("../assets/icons/folder-16.png") : @image-url("../assets/icons/file-16.png");
+                        x: 6px; y: 6px; width: 20px; height: 20px;
+                    }
+                    Text { x: 34px; y: 8px; width: 200px; text: entry.name; color: root.c-text; font-size: 13px; wrap: no-wrap; overflow: elide; }
+                    Text { x: 240px; y: 9px; width: 120px; text: entry.size-text; color: root.c-text-dim; font-size: 12px; wrap: no-wrap; overflow: elide; }
+                }
+            }
+        }
+
+        // Details pane (toggleable).
+        if root.exp-show-details: Rectangle {
             x: parent.width - 248px;
             y: 40px;
             width: 248px;
@@ -1083,6 +1288,77 @@ export component MainWindow inherits Window {
                 text: root.exp-status;
                 color: root.c-text-dim;
                 font-size: 12px;
+            }
+        }
+
+        // Quick Look overlay (Spacebar / Preview): dim + card
+        // with the file's text (TXT) or real BMP metadata.
+        if root.quicklook-open: Rectangle {
+            x: 0px; y: 0px;
+            width: parent.width; height: parent.height;
+            background: #000000aa;
+            z: 50;
+            Rectangle {
+                x: (parent.width - 560px) / 2;
+                y: (parent.height - 420px) / 2;
+                width: 560px;
+                height: 420px;
+                border-radius: 8px;
+                background: root.c-window-bg;
+                border-width: 1px;
+                border-color: root.c-border;
+                Text {
+                    x: 16px; y: 12px;
+                    text: root.quicklook-title;
+                    color: root.c-text;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+                Text {
+                    x: 16px; y: 38px;
+                    text: root.quicklook-info;
+                    color: root.c-text-dim;
+                    font-size: 12px;
+                }
+                Text {
+                    x: 16px; y: 64px;
+                    width: 528px;
+                    height: 310px;
+                    text: root.quicklook-text;
+                    color: root.c-text;
+                    font-family: "JetBrains Mono";
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    x: 480px; y: 380px;
+                    width: 64px; height: 28px;
+                    border-radius: 6px;
+                    background: #60cdff;
+                    close-ql := TouchArea {
+                        clicked => { root.quicklook-open = false; }
+                    }
+                    Text {
+                        x: 0px; y: 6px; width: 64px;
+                        horizontal-alignment: center;
+                        text: "Close";
+                        color: #14101c;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+            }
+            TouchArea {
+                clicked => { root.quicklook-open = false; }
+            }
+        }
+        FocusScope {
+            key-pressed(event) => {
+                if event.text == " " {
+                    root.quicklook-req();
+                    return accept;
+                }
+                return reject;
             }
         }
     }
@@ -1174,6 +1450,25 @@ export component MainWindow inherits Window {
             }
             TouchArea { clicked => { term-input-el.focus(); } }
         }
+        Rectangle {
+            x: 0px;
+            y: parent.height - 20px;
+            width: parent.width;
+            height: 20px;
+            background: #141414;
+            Rectangle {
+                x: 0px; y: 0px;
+                width: parent.width; height: 1px;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px; y: 3px;
+                text: root.term-status;
+                color: root.c-text-dim;
+                font-family: "JetBrains Mono";
+                font-size: 11px;
+            }
+        }
     }
 
     monitor-win := AppWindow {
@@ -1234,14 +1529,60 @@ export component MainWindow inherits Window {
             height: parent.height - 32px;
             background: root.c-border;
         }
-        if root.mon-tab == 0: Text {
+        if root.mon-tab == 0: VerticalLayout {
             x: 214px;
             y: 48px;
             width: parent.width - 230px;
-            text: root.mon-processes;
-            color: root.c-text;
-            font-family: "JetBrains Mono";
-            font-size: 12px;
+            height: parent.height - 60px;
+            spacing: 6px;
+            alignment: start;
+            Text { text: "Processes"; color: root.c-text; font-size: 18px; font-weight: 600; }
+            Text {
+                text: root.mon-processes;
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
+            Rectangle {
+                height: 28px;
+                background: #ffffff0d;
+                border-radius: 4px;
+                Text { x: 10px; y: 6px; text: "Name"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+                Text { x: 220px; y: 6px; text: "PID"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+                Text { x: 300px; y: 6px; text: "State"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+                Text { x: 420px; y: 6px; text: "CPU"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+                Text { x: 520px; y: 6px; text: "Memory"; color: root.c-text-dim; font-size: 12px; font-weight: 600; }
+            }
+            for proc in root.processes: Rectangle {
+                height: 26px;
+                Text { x: 10px; y: 5px; text: proc.name; color: root.c-text; font-size: 13px; }
+                Text { x: 220px; y: 5px; text: proc.pid; color: root.c-text-dim; font-size: 13px; }
+                Text { x: 300px; y: 5px; text: proc.state; color: root.c-text-dim; font-size: 13px; }
+                Text { x: 420px; y: 5px; text: proc.cpu; color: root.c-text-muted; font-size: 13px; }
+                Text { x: 520px; y: 5px; text: proc.memory; color: root.c-text-muted; font-size: 13px; }
+            }
+            Text {
+                text: "CPU and Memory counters: N/A (no per-thread accounting yet).";
+                color: root.c-text-dim;
+                font-size: 12px;
+            }
+        }
+        // Monitor status bar: snapshot pass duration + stale flag.
+        if root.mon-tab == 0 || root.mon-tab == 1 || root.mon-tab == 2: Rectangle {
+            x: 0px;
+            y: parent.height - 24px;
+            width: parent.width;
+            height: 24px;
+            Rectangle {
+                x: 0px; y: 0px;
+                width: parent.width; height: 1px;
+                background: root.c-border;
+            }
+            Text {
+                x: 12px; y: 4px;
+                text: root.mon-stale ? "STALE — no snapshot for 3s+" : root.mon-pass-text;
+                color: root.mon-stale ? #ff6b6b : root.c-text-dim;
+                font-size: 12px;
+            }
         }
         if root.mon-tab == 1: VerticalLayout {
             x: 214px;
@@ -1273,7 +1614,7 @@ export component MainWindow inherits Window {
                             width: 320px * root.mon-heap-pct / 100;
                             height: 14px;
                             border-radius: 7px;
-                            background: #60cdff;
+                            background: root.mon-heat-heap;
                         }
                     }
                 }
@@ -1300,7 +1641,7 @@ export component MainWindow inherits Window {
                             width: 320px * root.mon-frames-pct / 100;
                             height: 14px;
                             border-radius: 7px;
-                            background: #60cdff;
+                            background: root.mon-heat-frames;
                         }
                     }
                 }
@@ -1541,12 +1882,12 @@ export component MainWindow inherits Window {
         work-h: root.work-h;
         z-base: 6;
         min-w: 440px;
-        min-h: 320px;
+        min-h: 420px;
         title-h: 32px;
         win-x: 460px;
-        win-y: 210px;
-        win-w: 560px;
-        win-h: 400px;
+        win-y: 90px;
+        win-w: 620px;
+        win-h: 700px;
         open: root.settings-open;
         minimized: root.settings-min;
         active: root.active-win == 6;
@@ -1560,6 +1901,42 @@ export component MainWindow inherits Window {
             spacing: 10px;
             alignment: start;
             Text { text: "Settings"; color: root.c-text; font-size: 20px; font-weight: 600; }
+            // Personalization: preset, accent, Mica, dock, wallpaper.
+            Rectangle {
+                height: 56px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Preset"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 118px; height: 32px;
+                        border-radius: 8px;
+                        background: root.theme-preset == 0 ? #60cdff : #ffffff14;
+                        preset0-t := TouchArea { clicked => { root.theme-preset = 0; } }
+                        Text { x: 0px; y: 8px; width: 118px; horizontal-alignment: center; text: "Obsidian Glass"; color: root.theme-preset == 0 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 96px; height: 32px;
+                        border-radius: 8px;
+                        background: root.theme-preset == 1 ? #60cdff : #ffffff14;
+                        preset1-t := TouchArea { clicked => { root.theme-preset = 1; } }
+                        Text { x: 0px; y: 8px; width: 96px; horizontal-alignment: center; text: "Fluent Dark"; color: root.theme-preset == 1 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 104px; height: 32px;
+                        border-radius: 8px;
+                        background: root.theme-preset == 2 ? #60cdff : #ffffff14;
+                        preset2-t := TouchArea { clicked => { root.theme-preset = 2; } }
+                        Text { x: 0px; y: 8px; width: 104px; horizontal-alignment: center; text: "Frosted Light"; color: root.theme-preset == 2 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                }
+            }
             Rectangle {
                 height: 52px;
                 border-radius: 6px;
@@ -1569,30 +1946,230 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
-                    spacing: 12px;
-                    Text { vertical-alignment: center; text: "Theme"; color: root.c-text; font-size: 14px; }
+                    spacing: 10px;
+                    Text { vertical-alignment: center; text: "Accent"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
                     Rectangle {
-                        horizontal-stretch: 1;
-                        background: #00000000;
+                        width: 28px; height: 28px;
+                        border-radius: 14px;
+                        background: #60cdff;
+                        border-width: root.accent-idx == 0 ? 2px : 1px;
+                        border-color: #ffffff;
+                        accent0-t := TouchArea { clicked => { root.accent-idx = 0; } }
                     }
                     Rectangle {
-                        width: 120px;
-                        height: 34px;
+                        width: 28px; height: 28px;
+                        border-radius: 14px;
+                        background: #7c5cff;
+                        border-width: root.accent-idx == 1 ? 2px : 1px;
+                        border-color: #ffffff;
+                        accent1-t := TouchArea { clicked => { root.accent-idx = 1; } }
+                    }
+                    Rectangle {
+                        width: 28px; height: 28px;
+                        border-radius: 14px;
+                        background: #ff9f0a;
+                        border-width: root.accent-idx == 2 ? 2px : 1px;
+                        border-color: #ffffff;
+                        accent2-t := TouchArea { clicked => { root.accent-idx = 2; } }
+                    }
+                    Rectangle {
+                        width: 28px; height: 28px;
+                        border-radius: 14px;
+                        background: #30d158;
+                        border-width: root.accent-idx == 3 ? 2px : 1px;
+                        border-color: #ffffff;
+                        accent3-t := TouchArea { clicked => { root.accent-idx = 3; } }
+                    }
+                    Rectangle {
+                        width: 28px; height: 28px;
+                        border-radius: 14px;
+                        background: #ff453a;
+                        border-width: root.accent-idx == 4 ? 2px : 1px;
+                        border-color: #ffffff;
+                        accent4-t := TouchArea { clicked => { root.accent-idx = 4; } }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Mica Intensity"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 76px; height: 32px;
                         border-radius: 8px;
-                        background: #60cdff;
-                        theme-t := TouchArea {
-                            clicked => { root.light-theme = !root.light-theme; }
-                        }
-                        Text {
-                            x: 0px;
-                            y: 8px;
-                            width: 120px;
-                            horizontal-alignment: center;
-                            text: root.light-theme ? "Light" : "Dark";
-                            color: #14101c;
-                            font-size: 13px;
-                            font-weight: 600;
-                        }
+                        background: root.mica-idx == 0 ? #60cdff : #ffffff14;
+                        mica0-t := TouchArea { clicked => { root.mica-idx = 0; app-activated("mica:0"); } }
+                        Text { x: 0px; y: 8px; width: 76px; horizontal-alignment: center; text: "Low"; color: root.mica-idx == 0 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 96px; height: 32px;
+                        border-radius: 8px;
+                        background: root.mica-idx == 1 ? #60cdff : #ffffff14;
+                        mica1-t := TouchArea { clicked => { root.mica-idx = 1; app-activated("mica:1"); } }
+                        Text { x: 0px; y: 8px; width: 96px; horizontal-alignment: center; text: "Medium"; color: root.mica-idx == 1 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 76px; height: 32px;
+                        border-radius: 8px;
+                        background: root.mica-idx == 2 ? #60cdff : #ffffff14;
+                        mica2-t := TouchArea { clicked => { root.mica-idx = 2; app-activated("mica:2"); } }
+                        Text { x: 0px; y: 8px; width: 76px; horizontal-alignment: center; text: "High"; color: root.mica-idx == 2 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Dock"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 104px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-style == 0 ? #60cdff : #ffffff14;
+                        dock0-t := TouchArea { clicked => { root.dock-style = 0; } }
+                        Text { x: 0px; y: 8px; width: 104px; horizontal-alignment: center; text: "3 Islands"; color: root.dock-style == 0 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 88px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-style == 1 ? #60cdff : #ffffff14;
+                        dock1-t := TouchArea { clicked => { root.dock-style = 1; } }
+                        Text { x: 0px; y: 8px; width: 88px; horizontal-alignment: center; text: "Combined"; color: root.dock-style == 1 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 88px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-style == 2 ? #60cdff : #ffffff14;
+                        dock2-t := TouchArea { clicked => { root.dock-style = 2; } }
+                        Text { x: 0px; y: 8px; width: 88px; horizontal-alignment: center; text: "Classic"; color: root.dock-style == 2 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Dock Size"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 92px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-size == 0 ? #60cdff : #ffffff14;
+                        size0-t := TouchArea { clicked => { root.dock-size = 0; } }
+                        Text { x: 0px; y: 8px; width: 92px; horizontal-alignment: center; text: "Compact 36"; color: root.dock-size == 0 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 100px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-size == 1 ? #60cdff : #ffffff14;
+                        size1-t := TouchArea { clicked => { root.dock-size = 1; } }
+                        Text { x: 0px; y: 8px; width: 100px; horizontal-alignment: center; text: "Standard 44"; color: root.dock-size == 1 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 88px; height: 32px;
+                        border-radius: 8px;
+                        background: root.dock-size == 2 ? #60cdff : #ffffff14;
+                        size2-t := TouchArea { clicked => { root.dock-size = 2; } }
+                        Text { x: 0px; y: 8px; width: 88px; horizontal-alignment: center; text: "Large 52"; color: root.dock-size == 2 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Clock"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 76px; height: 32px;
+                        border-radius: 8px;
+                        background: root.clock-24h ? #60cdff : #ffffff14;
+                        clk24-t := TouchArea { clicked => { root.clock-24h = true; app-activated("clock:24"); } }
+                        Text { x: 0px; y: 8px; width: 76px; horizontal-alignment: center; text: "24h"; color: root.clock-24h ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 76px; height: 32px;
+                        border-radius: 8px;
+                        background: !root.clock-24h ? #60cdff : #ffffff14;
+                        clk12-t := TouchArea { clicked => { root.clock-24h = false; app-activated("clock:12"); } }
+                        Text { x: 0px; y: 8px; width: 76px; horizontal-alignment: center; text: "12h"; color: !root.clock-24h ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 88px; height: 32px;
+                        border-radius: 8px;
+                        background: root.show-search ? #60cdff : #ffffff14;
+                        search-t := TouchArea { clicked => { root.show-search = !root.show-search; } }
+                        Text { x: 0px; y: 8px; width: 88px; horizontal-alignment: center; text: root.show-search ? "Search: On" : "Search: Off"; color: root.show-search ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text { vertical-alignment: center; text: "Wallpaper"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Rectangle {
+                        width: 84px; height: 32px;
+                        border-radius: 8px;
+                        background: root.wallpaper-idx == 0 ? #60cdff : #ffffff14;
+                        wp0-t := TouchArea { clicked => { root.wallpaper-idx = 0; app-activated("wallpaper:0"); } }
+                        Text { x: 0px; y: 8px; width: 84px; horizontal-alignment: center; text: "Silk 1"; color: root.wallpaper-idx == 0 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 32px;
+                        border-radius: 8px;
+                        background: root.wallpaper-idx == 1 ? #60cdff : #ffffff14;
+                        wp1-t := TouchArea { clicked => { root.wallpaper-idx = 1; app-activated("wallpaper:1"); } }
+                        Text { x: 0px; y: 8px; width: 84px; horizontal-alignment: center; text: "Silk 2"; color: root.wallpaper-idx == 1 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 32px;
+                        border-radius: 8px;
+                        background: root.wallpaper-idx == 2 ? #60cdff : #ffffff14;
+                        wp2-t := TouchArea { clicked => { root.wallpaper-idx = 2; app-activated("wallpaper:2"); } }
+                        Text { x: 0px; y: 8px; width: 84px; horizontal-alignment: center; text: "Silk 3"; color: root.wallpaper-idx == 2 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
+                    }
+                    Rectangle {
+                        width: 84px; height: 32px;
+                        border-radius: 8px;
+                        background: root.wallpaper-idx == 3 ? #60cdff : #ffffff14;
+                        wp3-t := TouchArea { clicked => { root.wallpaper-idx = 3; app-activated("wallpaper:3"); } }
+                        Text { x: 0px; y: 8px; width: 84px; horizontal-alignment: center; text: "Silk 4"; color: root.wallpaper-idx == 3 ? #14101c : root.c-text; font-size: 12px; font-weight: 600; }
                     }
                 }
             }
@@ -1639,6 +2216,95 @@ export component MainWindow inherits Window {
                     Text { vertical-alignment: center; text: "Network"; color: root.c-text; font-size: 14px; }
                     Rectangle { horizontal-stretch: 1; background: #00000000; }
                     Text { vertical-alignment: center; text: root.net-text; color: root.c-text-dim; font-size: 13px; }
+                }
+            }
+        }
+    }
+
+    downloads-win := AppWindow {
+        title: "Downloads";
+        icon: @image-url("../assets/icons/file-16.png");
+        bg: root.c-window-bg;
+        fg: root.c-text;
+        fg-dim: root.c-text-dim;
+        border-col: root.c-border;
+        title-active-bg: root.c-title-active;
+        title-inactive-bg: root.c-title-inactive;
+        work-w: root.work-w;
+        work-h: root.work-h;
+        z-base: 7;
+        min-w: 560px;
+        min-h: 380px;
+        title-h: 32px;
+        win-x: 380px;
+        win-y: 140px;
+        win-w: 720px;
+        win-h: 480px;
+        open: root.downloads-open;
+        minimized: root.downloads-min;
+        active: root.active-win == 7;
+        focus-requested => { root.start-open = false; root.active-win = 7; }
+        VerticalLayout {
+            x: 20px;
+            y: 48px;
+            width: parent.width - 40px;
+            height: parent.height - 60px;
+            spacing: 12px;
+            alignment: start;
+            Text { text: "Downloads"; color: root.c-text; font-size: 20px; font-weight: 600; }
+            Rectangle {
+                height: 52px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 12px;
+                    Text { vertical-alignment: center; text: "Network"; color: root.c-text; font-size: 14px; }
+                    Rectangle { horizontal-stretch: 1; background: #00000000; }
+                    Text { vertical-alignment: center; text: root.net-text; color: root.c-text-dim; font-size: 13px; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 110px; height: 32px;
+                    border-radius: 8px;
+                    background: #60cdff;
+                    Text { x: 0px; y: 8px; width: 110px; horizontal-alignment: center; text: "All"; color: #14101c; font-size: 12px; font-weight: 600; }
+                }
+                Rectangle {
+                    width: 110px; height: 32px;
+                    border-radius: 8px;
+                    background: #ffffff14;
+                    Text { x: 0px; y: 8px; width: 110px; horizontal-alignment: center; text: "Active"; color: root.c-text; font-size: 12px; font-weight: 600; }
+                }
+                Rectangle {
+                    width: 110px; height: 32px;
+                    border-radius: 8px;
+                    background: #ffffff14;
+                    Text { x: 0px; y: 8px; width: 110px; horizontal-alignment: center; text: "Completed"; color: root.c-text; font-size: 12px; font-weight: 600; }
+                }
+            }
+            Rectangle {
+                height: 76px;
+                border-radius: 6px;
+                background: #2a2a2d;
+                border-width: 1px;
+                border-color: #ffffff14;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "No downloads yet"; color: root.c-text; font-size: 14px; font-weight: 500; }
+                    Text {
+                        text: "Transfers: N/A — requires the S15 TCP/HTTP stack. Queue entries will appear here once S15 lands; no progress is simulated.";
+                        color: root.c-text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
@@ -1820,13 +2486,24 @@ export component MainWindow inherits Window {
                     spacing: 12px;
                     alignment: center;
                     StartTile {
-                        icon: @image-url("../assets/icons/cpu-32.png");
-                        label: "Task Manager";
+                        icon: @image-url("../assets/icons/document-32.png");
+                        label: "Snip";
                         hover-bg: root.c-tile-hover;
                         pressed-bg: root.c-tile-pressed;
                         text-col: root.c-text;
                         clicked => {
-                            app-activated("taskmgr");
+                            app-activated("snip");
+                            start-open = false;
+                        }
+                    }
+                    StartTile {
+                        icon: @image-url("../assets/icons/file-32.png");
+                        label: "Downloads";
+                        hover-bg: root.c-tile-hover;
+                        pressed-bg: root.c-tile-pressed;
+                        text-col: root.c-text;
+                        clicked => {
+                            app-activated("downloads");
                             start-open = false;
                         }
                     }
@@ -1965,58 +2642,31 @@ export component MainWindow inherits Window {
     property <color> c-dock-bg: light-theme ? #f6f6f8e6 : #202024e6;
     property <color> c-dock-rim: #ffffff1f;
 
-    // -- Left island: Start + Search --
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tl.png");
-        x: 14px - 28px; y: root.height - 64px - 28px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tr.png");
-        x: 14px + 268px; y: root.height - 64px - 28px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bl.png");
-        x: 14px - 28px; y: root.height - 64px + 54px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-br.png");
-        x: 14px + 268px; y: root.height - 64px + 54px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-top.png");
-        x: 14px; y: root.height - 64px - 28px; width: 268px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bottom.png");
-        x: 14px; y: root.height - 64px + 54px; width: 268px; height: 28px;
-    }
-    Image {
+    // -- Left island: Start + Search (48px, radius 24) --
+    if root.dock-style == 0: Image {
         source: @image-url("../assets/shadows/shadow-pill-left.png");
-        x: 14px - 28px; y: root.height - 64px; width: 28px; height: 54px;
+        x: 12px - 28px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
     }
-    Image {
+    if root.dock-style == 0: Image {
+        source: @image-url("../assets/shadows/shadow-pill-center.png");
+        x: 12px; y: root.height - 10px - 48px - 14px; width: root.show-search ? 268px : 64px; height: 76px;
+    }
+    if root.dock-style == 0: Image {
         source: @image-url("../assets/shadows/shadow-pill-right.png");
-        x: 14px + 268px; y: root.height - 64px; width: 28px; height: 54px;
+        x: 12px + (root.show-search ? 268px : 64px); y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
     }
-    Rectangle {
-        x: 14px;
-        y: root.height - 64px;
-        width: 268px;
-        height: 54px;
-        border-radius: 27px;
-        background: root.c-dock-bg;
+    if root.dock-style == 0: Rectangle {
+        x: 12px;
+        y: root.height - 10px - 48px;
+        width: root.show-search ? 268px : 64px;
+        height: 48px;
+        border-radius: 24px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
         border-width: 1px;
-        border-color: root.c-dock-rim;
+        border-color: #ffffff1f;
         Rectangle {
-            x: 0px; y: 0px;
-            width: 268px; height: 1px;
-            background: #ffffff1f;
-        }
-        Rectangle {
-            x: 7px;
-            y: 7px;
-            width: 40px;
-            height: 40px;
+            x: 4px; y: 4px;
+            width: 40px; height: 40px;
             border-radius: 20px;
             background: start-touch.pressed ? #ffffff33 : start-touch.has-hover || root.start-open ? #ffffff26 : #00000000;
             start-touch := TouchArea {
@@ -2027,31 +2677,24 @@ export component MainWindow inherits Window {
             }
             Image {
                 source: @image-url("../assets/icons/start-22.png");
-                x: 9px;
-                y: 9px;
-                width: 22px;
-                height: 22px;
+                x: 9px; y: 9px; width: 22px; height: 22px;
             }
         }
-        Rectangle {
-            x: 54px;
-            y: 9px;
-            width: 190px;
+        if root.show-search: Rectangle {
+            x: 52px;
+            y: 6px;
+            width: 208px;
             height: 36px;
             border-radius: 18px;
-            background: search-capsule.has-hover ? #222222 : #181818;
+            background: search-capsule.has-hover ? #ffffff1a : light-theme ? #0000000a : #ffffff14;
             border-width: 1px;
-            border-color: root.c-dock-rim;
+            border-color: #ffffff1f;
             Image {
                 source: @image-url("../assets/icons/search-14.png");
-                x: 11px;
-                y: 11px;
-                width: 14px;
-                height: 14px;
+                x: 11px; y: 11px; width: 14px; height: 14px;
             }
             Text {
-                x: 32px;
-                y: 9px;
+                x: 32px; y: 9px;
                 text: "Search";
                 color: root.c-text-dim;
                 font-size: 13px;
@@ -2066,90 +2709,80 @@ export component MainWindow inherits Window {
         }
     }
 
-    // -- Center island: app dock --
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tl.png");
-        x: (root.width - 328px) / 2 - 28px; y: root.height - 64px - 28px; width: 28px; height: 28px;
+    // -- Center island: app dock (dock-h, radius 24) --
+    if root.dock-style == 0: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-left.png");
+        x: (root.width - root.center-w) / 2 - 28px; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
     }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tr.png");
-        x: (root.width - 328px) / 2 + 328px; y: root.height - 64px - 28px; width: 28px; height: 28px;
+    if root.dock-style == 0: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-center.png");
+        x: (root.width - root.center-w) / 2; y: root.height - 10px - root.dock-h - 14px; width: root.center-w; height: root.dock-h + 28px;
     }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bl.png");
-        x: (root.width - 328px) / 2 - 28px; y: root.height - 64px + 54px; width: 28px; height: 28px;
+    if root.dock-style == 0: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-right.png");
+        x: (root.width - root.center-w) / 2 + root.center-w; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
     }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-br.png");
-        x: (root.width - 328px) / 2 + 328px; y: root.height - 64px + 54px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-top.png");
-        x: (root.width - 328px) / 2; y: root.height - 64px - 28px; width: 328px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bottom.png");
-        x: (root.width - 328px) / 2; y: root.height - 64px + 54px; width: 328px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-left.png");
-        x: (root.width - 328px) / 2 - 28px; y: root.height - 64px; width: 28px; height: 54px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-right.png");
-        x: (root.width - 328px) / 2 + 328px; y: root.height - 64px; width: 28px; height: 54px;
-    }
-    Rectangle {
-        x: (root.width - 328px) / 2;
-        y: root.height - 64px;
-        width: 328px;
-        height: 54px;
-        border-radius: 27px;
-        background: root.c-dock-bg;
+    if root.dock-style == 0: Rectangle {
+        x: (root.width - root.center-w) / 2;
+        y: root.height - 10px - root.dock-h;
+        width: root.center-w;
+        height: root.dock-h;
+        border-radius: 24px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
         border-width: 1px;
-        border-color: root.c-dock-rim;
-        Rectangle {
-            x: 0px; y: 0px;
-            width: 328px; height: 1px;
-            background: #ffffff1f;
-        }
+        border-color: #ffffff1f;
         HorizontalLayout {
             x: 12px;
-            y: 5px;
-            width: 304px;
-            height: 44px;
-            spacing: 8px;
+            y: (root.dock-h - (root.dock-size == 0 ? 52px : root.dock-size == 2 ? 68px : 60px)) / 2;
+            width: root.center-w - 24px;
+            height: root.dock-size == 0 ? 52px : root.dock-size == 2 ? 68px : 60px;
+            spacing: 10px;
             DockButton {
-                icon: @image-url("../assets/icons/folder-36.png");
+                icon: @image-url("../assets/icons/folder-44.png");
+                icon-sm: @image-url("../assets/icons/folder-36.png");
+                icon-lg: @image-url("../assets/icons/folder-52.png");
                 glow: @image-url("../assets/icons/glow-folder.png");
+                dock-size: root.dock-size;
                 running: explorer-win.open;
                 active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
                 clicked => { app-activated("explorer"); }
             }
             DockButton {
-                icon: @image-url("../assets/icons/terminal-36.png");
+                icon: @image-url("../assets/icons/terminal-44.png");
+                icon-sm: @image-url("../assets/icons/terminal-36.png");
+                icon-lg: @image-url("../assets/icons/terminal-52.png");
                 glow: @image-url("../assets/icons/glow-terminal.png");
+                dock-size: root.dock-size;
                 running: terminal-win.open;
                 active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
                 clicked => { app-activated("terminal"); }
             }
             DockButton {
-                icon: @image-url("../assets/icons/monitor-36.png");
+                icon: @image-url("../assets/icons/monitor-44.png");
+                icon-sm: @image-url("../assets/icons/monitor-36.png");
+                icon-lg: @image-url("../assets/icons/monitor-52.png");
                 glow: @image-url("../assets/icons/glow-monitor.png");
+                dock-size: root.dock-size;
                 running: monitor-win.open;
                 active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
                 clicked => { app-activated("monitor"); }
             }
             DockButton {
-                icon: @image-url("../assets/icons/notepad-36.png");
+                icon: @image-url("../assets/icons/notepad-44.png");
+                icon-sm: @image-url("../assets/icons/notepad-36.png");
+                icon-lg: @image-url("../assets/icons/notepad-52.png");
                 glow: @image-url("../assets/icons/glow-notepad.png");
+                dock-size: root.dock-size;
                 running: notepad-win.open;
                 active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
                 clicked => { app-activated("notepad"); }
             }
             DockButton {
-                icon: @image-url("../assets/icons/settings-36.png");
+                icon: @image-url("../assets/icons/settings-44.png");
+                icon-sm: @image-url("../assets/icons/settings-36.png");
+                icon-lg: @image-url("../assets/icons/settings-52.png");
                 glow: @image-url("../assets/icons/glow-settings.png");
+                dock-size: root.dock-size;
                 running: settings-win.open;
                 active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
                 clicked => { app-activated("settings"); }
@@ -2157,69 +2790,44 @@ export component MainWindow inherits Window {
         }
     }
 
-    // -- Right island: system tray + clock --
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tl.png");
-        x: root.width - 14px - 356px - 28px; y: root.height - 64px - 28px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-tr.png");
-        x: root.width - 14px - 356px + 356px; y: root.height - 64px - 28px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bl.png");
-        x: root.width - 14px - 356px - 28px; y: root.height - 64px + 54px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-br.png");
-        x: root.width - 14px - 356px + 356px; y: root.height - 64px + 54px; width: 28px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-top.png");
-        x: root.width - 14px - 356px; y: root.height - 64px - 28px; width: 356px; height: 28px;
-    }
-    Image {
-        source: @image-url("../assets/shadows/shadow-pill-bottom.png");
-        x: root.width - 14px - 356px; y: root.height - 64px + 54px; width: 356px; height: 28px;
-    }
-    Image {
+    // -- Right island: system tray + clock (48px, radius 24) --
+    if root.dock-style == 0: Image {
         source: @image-url("../assets/shadows/shadow-pill-left.png");
-        x: root.width - 14px - 356px - 28px; y: root.height - 64px; width: 28px; height: 54px;
+        x: root.width - 12px - 356px - 28px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
     }
-    Image {
+    if root.dock-style == 0: Image {
+        source: @image-url("../assets/shadows/shadow-pill-center.png");
+        x: root.width - 12px - 356px; y: root.height - 10px - 48px - 14px; width: 356px; height: 76px;
+    }
+    if root.dock-style == 0: Image {
         source: @image-url("../assets/shadows/shadow-pill-right.png");
-        x: root.width - 14px - 356px + 356px; y: root.height - 64px; width: 28px; height: 54px;
+        x: root.width - 12px; y: root.height - 10px - 48px - 14px; width: 28px; height: 76px;
     }
-    Rectangle {
-        x: root.width - 14px - 356px;
-        y: root.height - 64px;
+    if root.dock-style == 0: Rectangle {
+        x: root.width - 12px - 356px;
+        y: root.height - 10px - 48px;
         width: 356px;
-        height: 54px;
-        border-radius: 27px;
-        background: root.c-dock-bg;
+        height: 48px;
+        border-radius: 24px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
         border-width: 1px;
-        border-color: root.c-dock-rim;
-        Rectangle {
-            x: 0px; y: 0px;
-            width: 356px; height: 1px;
-            background: #ffffff1f;
-        }
+        border-color: #ffffff1f;
         // Explicit single-row layout: every item vertically
-        // centered (y = (54 - h) / 2), clock tightly stacked.
+        // centered (y = (48 - h) / 2), clock tightly stacked.
         Image {
             source: @image-url("../assets/icons/chevron-16.png");
-            x: 12px; y: 19px; width: 16px; height: 16px;
+            x: 12px; y: 16px; width: 16px; height: 16px;
         }
         Rectangle {
-            x: 36px; y: 19px; width: 1px; height: 16px;
-            background: #ffffff24;
+            x: 36px; y: 16px; width: 1px; height: 16px;
+            background: #ffffff38;
         }
         Image {
             source: @image-url("../assets/icons/shield-16.png");
-            x: 46px; y: 19px; width: 16px; height: 16px;
+            x: 46px; y: 16px; width: 16px; height: 16px;
         }
         Text {
-            x: 70px; y: 19px; height: 16px;
+            x: 70px; y: 16px; height: 16px;
             text: "ENG";
             color: root.c-text-dim;
             font-size: 12px;
@@ -2227,18 +2835,18 @@ export component MainWindow inherits Window {
         }
         Image {
             source: @image-url("../assets/icons/wifi-16.png");
-            x: 108px; y: 19px; width: 16px; height: 16px;
+            x: 108px; y: 16px; width: 16px; height: 16px;
         }
         Image {
             source: @image-url("../assets/icons/volume-16.png");
-            x: 132px; y: 19px; width: 16px; height: 16px;
+            x: 132px; y: 16px; width: 16px; height: 16px;
         }
         Rectangle {
-            x: 156px; y: 19px; width: 1px; height: 16px;
-            background: #ffffff24;
+            x: 156px; y: 16px; width: 1px; height: 16px;
+            background: #ffffff38;
         }
         Text {
-            x: 170px; y: 12px; width: 110px; height: 18px;
+            x: 170px; y: 9px; width: 110px; height: 18px;
             text: clock-text;
             color: root.c-text;
             font-size: 13px;
@@ -2247,7 +2855,7 @@ export component MainWindow inherits Window {
             vertical-alignment: center;
         }
         Text {
-            x: 170px; y: 31px; width: 110px; height: 14px;
+            x: 170px; y: 28px; width: 110px; height: 14px;
             text: clock-date;
             color: root.c-text-dim;
             font-size: 11px;
@@ -2256,13 +2864,299 @@ export component MainWindow inherits Window {
         }
         Image {
             source: @image-url("../assets/icons/bell-16.png");
-            x: 322px; y: 19px; width: 16px; height: 16px;
+            x: 322px; y: 16px; width: 16px; height: 16px;
         }
         TouchArea {
             clicked => {
                 root.qs-open = !root.qs-open;
                 root.start-open = false;
             }
+        }
+    }
+
+    // -- Combined single island (dock-style 1): Start + Search
+    // + apps in one centered island, tray island on the right --
+    if root.dock-style == 1: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-left.png");
+        x: (root.width - root.combined-w) / 2 - 28px; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
+    }
+    if root.dock-style == 1: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-center.png");
+        x: (root.width - root.combined-w) / 2; y: root.height - 10px - root.dock-h - 14px; width: root.combined-w; height: root.dock-h + 28px;
+    }
+    if root.dock-style == 1: Image {
+        source: @image-url("../assets/shadows/shadow-pill-72-right.png");
+        x: (root.width - root.combined-w) / 2 + root.combined-w; y: root.height - 10px - root.dock-h - 14px; width: 28px; height: root.dock-h + 28px;
+    }
+    if root.dock-style == 1: Rectangle {
+        x: (root.width - root.combined-w) / 2;
+        y: root.height - 10px - root.dock-h;
+        width: root.combined-w;
+        height: root.dock-h;
+        border-radius: 24px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        HorizontalLayout {
+            x: 12px;
+            y: (root.dock-h - (root.dock-size == 0 ? 52px : root.dock-size == 2 ? 68px : 60px)) / 2;
+            width: root.combined-w - 24px;
+            height: root.dock-size == 0 ? 52px : root.dock-size == 2 ? 68px : 60px;
+            spacing: 10px;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: start2-touch.pressed ? #ffffff33 : start2-touch.has-hover || root.start-open ? #ffffff26 : #00000000;
+                start2-touch := TouchArea {
+                    clicked => { root.start-open = !root.start-open; root.qs-open = false; }
+                }
+                Image {
+                    source: @image-url("../assets/icons/start-22.png");
+                    x: 9px; y: 9px; width: 22px; height: 22px;
+                }
+            }
+            Rectangle {
+                width: 208px;
+                height: 36px;
+                border-radius: 18px;
+                background: search2-capsule.has-hover ? #ffffff1a : light-theme ? #0000000a : #ffffff14;
+                border-width: 1px;
+                border-color: #ffffff1f;
+                Image {
+                    source: @image-url("../assets/icons/search-14.png");
+                    x: 11px; y: 11px; width: 14px; height: 14px;
+                }
+                Text {
+                    x: 32px; y: 9px;
+                    text: "Search";
+                    color: root.c-text-dim;
+                    font-size: 13px;
+                }
+                search2-capsule := TouchArea {
+                    clicked => {
+                        root.start-open = true;
+                        root.qs-open = false;
+                        root.search-focus-req = true;
+                    }
+                }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/folder-44.png");
+                icon-sm: @image-url("../assets/icons/folder-36.png");
+                icon-lg: @image-url("../assets/icons/folder-52.png");
+                glow: @image-url("../assets/icons/glow-folder.png");
+                dock-size: root.dock-size;
+                running: explorer-win.open;
+                active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
+                clicked => { app-activated("explorer"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/terminal-44.png");
+                icon-sm: @image-url("../assets/icons/terminal-36.png");
+                icon-lg: @image-url("../assets/icons/terminal-52.png");
+                glow: @image-url("../assets/icons/glow-terminal.png");
+                dock-size: root.dock-size;
+                running: terminal-win.open;
+                active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
+                clicked => { app-activated("terminal"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/monitor-44.png");
+                icon-sm: @image-url("../assets/icons/monitor-36.png");
+                icon-lg: @image-url("../assets/icons/monitor-52.png");
+                glow: @image-url("../assets/icons/glow-monitor.png");
+                dock-size: root.dock-size;
+                running: monitor-win.open;
+                active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
+                clicked => { app-activated("monitor"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/notepad-44.png");
+                icon-sm: @image-url("../assets/icons/notepad-36.png");
+                icon-lg: @image-url("../assets/icons/notepad-52.png");
+                glow: @image-url("../assets/icons/glow-notepad.png");
+                dock-size: root.dock-size;
+                running: notepad-win.open;
+                active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
+                clicked => { app-activated("notepad"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/settings-44.png");
+                icon-sm: @image-url("../assets/icons/settings-36.png");
+                icon-lg: @image-url("../assets/icons/settings-52.png");
+                glow: @image-url("../assets/icons/glow-settings.png");
+                dock-size: root.dock-size;
+                running: settings-win.open;
+                active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
+                clicked => { app-activated("settings"); }
+            }
+        }
+    }
+    if root.dock-style == 1: Rectangle {
+        x: root.width - 12px - 356px;
+        y: root.height - 10px - 48px;
+        width: 356px;
+        height: 48px;
+        border-radius: 24px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        Image {
+            source: @image-url("../assets/icons/chevron-16.png");
+            x: 12px; y: 16px; width: 16px; height: 16px;
+        }
+        Rectangle {
+            x: 36px; y: 16px; width: 1px; height: 16px;
+            background: #ffffff38;
+        }
+        Image {
+            source: @image-url("../assets/icons/shield-16.png");
+            x: 46px; y: 16px; width: 16px; height: 16px;
+        }
+        Text {
+            x: 70px; y: 16px; height: 16px;
+            text: "ENG";
+            color: root.c-text-dim;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Image {
+            source: @image-url("../assets/icons/wifi-16.png");
+            x: 108px; y: 16px; width: 16px; height: 16px;
+        }
+        Image {
+            source: @image-url("../assets/icons/volume-16.png");
+            x: 132px; y: 16px; width: 16px; height: 16px;
+        }
+        Rectangle {
+            x: 156px; y: 16px; width: 1px; height: 16px;
+            background: #ffffff38;
+        }
+        Text {
+            x: 170px; y: 9px; width: 110px; height: 18px;
+            text: clock-text;
+            color: root.c-text;
+            font-size: 13px;
+            font-weight: 500;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 170px; y: 28px; width: 110px; height: 14px;
+            text: clock-date;
+            color: root.c-text-dim;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Image {
+            source: @image-url("../assets/icons/bell-16.png");
+            x: 322px; y: 16px; width: 16px; height: 16px;
+        }
+        TouchArea {
+            clicked => {
+                root.qs-open = !root.qs-open;
+                root.start-open = false;
+            }
+        }
+    }
+
+    // -- Classic full-width bar (dock-style 2) --
+    if root.dock-style == 2: Rectangle {
+        x: 0px;
+        y: root.height - 48px;
+        width: root.width;
+        height: 48px;
+        background: light-theme ? #f5f5f7c7 : #1c1c1eb8;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        Rectangle {
+            x: 0px; y: 0px;
+            width: root.width; height: 1px;
+            background: #ffffff1f;
+        }
+        HorizontalLayout {
+            x: (root.width - 268px) / 2;
+            y: 2px;
+            height: 44px;
+            spacing: 4px;
+            DockButton {
+                icon: @image-url("../assets/icons/start-44.png");
+                icon-sm: @image-url("../assets/icons/start-36.png");
+                icon-lg: @image-url("../assets/icons/start-52.png");
+                dock-size: 1;
+                active: root.start-open;
+                clicked => { root.start-open = !root.start-open; root.qs-open = false; }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/folder-44.png");
+                icon-sm: @image-url("../assets/icons/folder-36.png");
+                icon-lg: @image-url("../assets/icons/folder-52.png");
+                glow: @image-url("../assets/icons/glow-folder.png");
+                dock-size: root.dock-size;
+                running: explorer-win.open;
+                active: root.active-win == 1 && explorer-win.open && !explorer-win.minimized;
+                clicked => { app-activated("explorer"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/terminal-44.png");
+                icon-sm: @image-url("../assets/icons/terminal-36.png");
+                icon-lg: @image-url("../assets/icons/terminal-52.png");
+                glow: @image-url("../assets/icons/glow-terminal.png");
+                dock-size: root.dock-size;
+                running: terminal-win.open;
+                active: root.active-win == 2 && terminal-win.open && !terminal-win.minimized;
+                clicked => { app-activated("terminal"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/monitor-44.png");
+                icon-sm: @image-url("../assets/icons/monitor-36.png");
+                icon-lg: @image-url("../assets/icons/monitor-52.png");
+                glow: @image-url("../assets/icons/glow-monitor.png");
+                dock-size: root.dock-size;
+                running: monitor-win.open;
+                active: root.active-win == 3 && monitor-win.open && !monitor-win.minimized;
+                clicked => { app-activated("monitor"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/notepad-44.png");
+                icon-sm: @image-url("../assets/icons/notepad-36.png");
+                icon-lg: @image-url("../assets/icons/notepad-52.png");
+                glow: @image-url("../assets/icons/glow-notepad.png");
+                dock-size: root.dock-size;
+                running: notepad-win.open;
+                active: root.active-win == 4 && notepad-win.open && !notepad-win.minimized;
+                clicked => { app-activated("notepad"); }
+            }
+            DockButton {
+                icon: @image-url("../assets/icons/settings-44.png");
+                icon-sm: @image-url("../assets/icons/settings-36.png");
+                icon-lg: @image-url("../assets/icons/settings-52.png");
+                glow: @image-url("../assets/icons/glow-settings.png");
+                dock-size: root.dock-size;
+                running: settings-win.open;
+                active: root.active-win == 6 && settings-win.open && !settings-win.minimized;
+                clicked => { app-activated("settings"); }
+            }
+        }
+        // Tray clock (right).
+        Text {
+            x: root.width - 150px; y: 9px; width: 110px; height: 18px;
+            text: clock-text;
+            color: root.c-text;
+            font-size: 13px;
+            font-weight: 500;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            x: root.width - 150px; y: 28px; width: 110px; height: 14px;
+            text: clock-date;
+            color: root.c-text-dim;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
         }
     }
 

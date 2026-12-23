@@ -26,6 +26,9 @@ A module is not complete until the tracking files are updated.
 
 Do not stop to ask which reference directory or milestone is next. Work the
 loop in `ROADMAP.md`: pick the first milestone not `BUILT_UNBOOTED`/`VERIFIED`
+(User-space app suite: `ROADMAP_USERSPACE_APPS.md` — Stage 2 plan
+for running the real gelenmedya 5-app suite via a `gpui-ntos`
+backend.)
 → audit reference → implement → build + host-test + layout-assert → update
 `ABI_MAP.md`/`STATE.md`/`ROADMAP.md` (+ this file if commands/layout changed)
 → next milestone.

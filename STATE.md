@@ -695,3 +695,53 @@ and re-verified here; no Phase C/D work started.
 - `--fullscreen` remains strictly opt-in (`--gui` windowed).
 
 **STOP — awaiting user "continue" before Phase C + Phase D.**
+
+## Phase C + Phase D — Rusty Files Alignment, ThemeConfig, Snip/Downloads, User-space Roadmap (2026-12-22)
+
+Approved after Checkpoint 1. Windowed QEMU only.
+
+### Dock (rustyfiles geometry)
+- Center island 72px / side islands 48px, radius 24, fill
+  `#1C1C1E @ 0.72` dark / `#F5F5F7 @ 0.78` light, separators
+  `#FFFFFF @ 0.22`, icons 44px Standard (36 Compact / 52 Large),
+  padding 12, gap 10, running dot 14×4 (0.95) / 4×4 (0.60).
+  Styles: 3 Islands / Combined / Classic bar.
+- Pill shadows: 3-slice capsule (left cap / center strip / right
+  cap, 28px caps) — corner brackets gone.
+- Settings gear: filled hub + dark center dot (solid at 44px).
+
+### ThemeConfig (Settings > Personalization)
+Presets (Obsidian Glass / Fluent Dark / Frosted Light), 5 accent
+swatches, Mica intensity (Low 140 / Medium 210 / High 235 —
+re-bakes `MICA_TINTED_SLINT` once), dock style/size, 12h/24h
+clock, Search visibility, wallpaper (4 built-in Obsidian Silk
+variants, re-bake once). All live.
+
+### Explorer
+Grid view (8-per-row tiles), Details-pane toggle, Quick Look
+(Spacebar / Preview button: full .TXT text, real .BMP header
+metadata; pixel decode deferred to Phase D), dual pane (second
+independent parent-dir listing, double-click loads main pane),
+Refresh. Row clicks report selection to the kernel.
+
+### System Monitor (hypertask)
+1s snapshot collector (scheduler + frames + heap in one pass,
+pass duration + stale flag in status bar), real Processes table
+(Name/PID/State; CPU/Memory honestly N/A), heat-tinted bars
+(port of `procs/heat.rs`: hue 48→10°, floor 0.1, full 25%).
+
+### Terminal / Snip / Downloads / Notepad
+Terminal: `term-exec` wired (was a dead callback) — echo +
+`term_exec` against real subsystems, `C:\>` inline prompt,
+status strip (`C:\ · exit 0`). Snip: drag-select overlay over
+the live framebuffer, real 24-bpp BMP saved to `C:\SNIP_NNN.BMP`
+via FAT32 (ESC cancels). Downloads: honest queue view, real
+DHCP/NIC banner, transfers marked `N/A — requires S15`.
+
+### Phase D
+`ROADMAP_USERSPACE_APPS.md` written: `gpui-pre-windows`
+`hybrid.rs` GPU/CPU hot-swap audit, `gpui-ntos` Path 1 vs
+Win32-compat Path 2, 6-repo dependency gap table, bring-up
+order (CLI → gpui smoke → HyperSnip/HyperTask → rustyfiles →
+inalterm → HyperDownload). `ABI_MAP.md` unchanged (no new
+syscalls implemented yet; surface/ConPTY syscalls queued).

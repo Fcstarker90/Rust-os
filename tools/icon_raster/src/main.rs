@@ -73,11 +73,11 @@ fn main() -> Result<(), String> {
     }
     fs::create_dir_all(OUT_DIR).map_err(|e| format!("{OUT_DIR}: {e}"))?;
     let mut total = 0;
-    // Colored: 48 desktop / 36 dock / 32 Start / 24 / 22 Start-btn /
-    // 16 chrome.
+    // Colored: 48 desktop / 52 dock Large / 44 dock Standard /
+    // 36 dock Compact / 32 Start / 24 / 22 Start-btn / 16 chrome.
     total += run_dir(
         &svg_dir.join("colored").to_string_lossy(),
-        &[48, 36, 32, 24, 22, 16],
+        &[52, 48, 44, 36, 32, 24, 22, 16],
         false,
     )?;
     // Fluent monochrome: 32 Start / 24 / 16 chrome / 14 search capsule.
