@@ -61,3 +61,15 @@ available at the respective repository URLs above.
   license). Used for the `shell_ui` bring-up shell.
 - **resvg / usvg / tiny-skia** (via `tools/icon_raster`) —
   Apache-2.0 / MIT, build-time only.
+
+## Wine PE32+ DLLs (Stage 3A/3B, gitignored)
+
+- **Wine 10.0** (`wine-10.0-amd64.tar.xz`, Kron4ek/Wine-Builds,
+  `https://github.com/Kron4ek/Wine-Builds/releases/tag/10.0`) —
+  **LGPL-2.1-or-later** (compatible with `GPL-3.0-only`).
+  Only user-mode `lib/wine/x86_64-windows/*.dll` PE32+ binaries are
+  staged into git-ignored `.ref/wine_dlls/system32/` by
+  `tools/stage_wine_dlls.py` and copied into `C:\Windows\System32\`
+  on `blk-test.img` by `tools/make_blk.py`. No `wineserver` or
+  `ntdll.so` is used; `Rust-os` provides its own native GPL-3.0
+  `ntdll.dll` (`ntdll_pe/`).

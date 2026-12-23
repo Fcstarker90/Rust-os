@@ -445,6 +445,42 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         esys = dir_entry(name83("SYSTEM", ""), sys_first, 0, attr=0x10)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = esys
         dir_slot += 1
+    # Stage Stage 3A/3B C:\STAGE3A.EXE and C:\Windows\System32\ (native ntdll.dll + test/Wine PE DLLs).
+    s3a_dir = os.path.join(repo_root, "target", "stage3a")
+    s3a_exe = os.path.join(s3a_dir, "stage3a_dll_test.exe")
+    if os.path.isfile(s3a_exe):
+        fc = alloc_file(s3a_exe)
+        ent = dir_entry(name83("STAGE3A", "EXE"), fc, os.path.getsize(s3a_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
+    sys32_entries = []
+    s3a_sys32 = os.path.join(s3a_dir, "system32")
+    if os.path.isdir(s3a_sys32):
+        for fn in sorted(os.listdir(s3a_sys32)):
+            if fn.lower().endswith(".dll"):
+                stem, ext = os.path.splitext(fn)
+                sys32_entries.append((name83(stem.upper()[:8], ext.lstrip(".").upper()[:3]), False, os.path.join(s3a_sys32, fn), []))
+    wine_sys32 = os.path.join(repo_root, ".ref", "wine_dlls", "system32")
+    wine_83_map = {
+        "ucrtbase.dll": ("UCRTBASE", "DLL"),
+        "msvcrt.dll": ("MSVCRT", "DLL"),
+        "kernelbase.dll": ("KERNBASE", "DLL"),
+        "kernel32.dll": ("KERNEL32", "DLL"),
+        "sechost.dll": ("SECHOST", "DLL"),
+        "advapi32.dll": ("ADVAPI32", "DLL"),
+        "bcrypt.dll": ("BCRYPT", "DLL"),
+        "bcryptprimitives.dll": ("BCRYPTPR", "DLL"),
+    }
+    if os.path.isdir(wine_sys32):
+        for fn, (stem, ext) in wine_83_map.items():
+            fp = os.path.join(wine_sys32, fn)
+            if os.path.isfile(fp):
+                sys32_entries.append((name83(stem, ext), False, fp, []))
+    if sys32_entries:
+        win_first = alloc_dir([(name83("SYSTEM32", ""), True, "", sys32_entries)], 0)
+        ewin = dir_entry(name83("WINDOWS", ""), win_first, 0, attr=0x10)
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ewin
+        dir_slot += 1
     if game_children is not None:
         desktop_first = alloc_dir(
             [(name83("GTA3", ""), True, gta3_dir, game_children)], 0)

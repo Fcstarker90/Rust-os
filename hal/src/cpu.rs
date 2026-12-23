@@ -482,38 +482,17 @@ fn cpuid_4000_0000() -> (u32, u32, u32, u32) {
     }
 }
 
-static TCG_SWAP_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
-/// True under QEMU TCG x86 emulation. Measured boot triage (S16):
-/// TCG loads the ring3→ring0 TSS stack pointer with its 32-bit
-/// halves swapped (uniform-marker probe: stored
-/// 0xFFFF800000001701 → loaded 0x00001701_FFFF8000), so the stored
-/// slot value must be pre-swapped there. Real hardware (and KVM)
-/// load the slot directly — no transform.
+/// Previously worked around a 4-byte-shifted `TaskStateSegment` layout
+/// (`rsp[0]` at offset 0 instead of SDM Fig. 7-11 offset 4). Now that
+/// `TaskStateSegment` is `#[repr(C, packed)]` with exact architectural
+/// offsets, all CPUs (TCG, WHPX, KVM, bare metal) read `rsp[0]` directly.
 pub fn qemu_tcg_swaps_tss_stack() -> bool {
-    let st = TCG_SWAP_STATE.load(core::sync::atomic::Ordering::Acquire);
-    if st != 0 {
-        return st == 1;
-    }
-    // QEMU TCG hypervisor vendor starts with "TCG" ("TCGTCGTCGTCG");
-    // KVM/Hyper-V/VMware/Xen vendors do not.
-    let v = hypervisor_vendor();
-    let detected = v[0] == b'T' && v[1] == b'C' && v[2] == b'G';
-    TCG_SWAP_STATE.store(
-        if detected { 1 } else { 2 },
-        core::sync::atomic::Ordering::Release,
-    );
-    detected
+    false
 }
 
-/// Slot value to store in TSS stack fields so the *loaded* delivery
-/// stack equals `top` on this CPU (see `qemu_tcg_swaps_tss_stack`).
+/// Slot value to store in TSS stack fields (direct, architectural layout).
 pub fn delivery_stack_value(top: u64) -> u64 {
-    if qemu_tcg_swaps_tss_stack() {
-        ((top & 0xFFFF_FFFF) << 32) | (top >> 32)
-    } else {
-        top
-    }
+    top
 }
 
 /// Current `TSS.RSP0` value (diagnostics/tests).

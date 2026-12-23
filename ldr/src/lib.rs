@@ -16,6 +16,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod pe;
+pub mod loader;
 pub mod synthetic;
 pub mod synthetic32;
 pub mod shim;

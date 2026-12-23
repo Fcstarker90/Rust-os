@@ -611,17 +611,49 @@ fn blit_alpha_sprite(
     let iy0 = (dy0.floor() as i32).max(clip.y0);
     let ix1 = ((dx0 + dw).ceil() as i32).min(clip.x1);
     let iy1 = ((dy0 + dh).ceil() as i32).min(clip.y1);
-    for y in iy0..iy1 {
-        for x in ix0..ix1 {
-            let u = ((x as f32 - dx0) / dw.max(1.0) * tw as f32) as i32;
-            let v = ((y as f32 - dy0) / dh.max(1.0) * th as f32) as i32;
-            if u < 0 || v < 0 || u as usize >= tw || v as usize >= th {
+    if ix0 >= ix1 || iy0 >= iy1 || tint.3 <= 0.0 {
+        return;
+    }
+    let ox0 = dx0.floor() as i32;
+    let oy0 = dy0.floor() as i32;
+    let exact_1to1 = (dw - tw as f32).abs() < 0.5 && (dh - th as f32).abs() < 0.5;
+    if exact_1to1 {
+        let base_a = tint.3;
+        for y in iy0..iy1 {
+            let v = y - oy0;
+            if v < 0 || v as usize >= th {
                 continue;
             }
-            let idx = (v as usize) * tw + u as usize;
-            let a = tex_bytes.get(idx).copied().unwrap_or(0) as f32 / 255.0;
-            if a > 0.0 {
-                canvas.blend(x, y, (tint.0, tint.1, tint.2, tint.3 * a));
+            let row_off = (v as usize) * tw;
+            for x in ix0..ix1 {
+                let u = x - ox0;
+                if u < 0 || u as usize >= tw {
+                    continue;
+                }
+                let raw = tex_bytes.get(row_off + u as usize).copied().unwrap_or(0);
+                if raw != 0 {
+                    canvas.blend(x, y, (tint.0, tint.1, tint.2, base_a * (raw as f32 / 255.0)));
+                }
+            }
+        }
+        return;
+    }
+    let inv_dw = tw as f32 / dw.max(1.0);
+    let inv_dh = th as f32 / dh.max(1.0);
+    for y in iy0..iy1 {
+        let v = ((y as f32 - dy0) * inv_dh) as i32;
+        if v < 0 || v as usize >= th {
+            continue;
+        }
+        let row_off = (v as usize) * tw;
+        for x in ix0..ix1 {
+            let u = ((x as f32 - dx0) * inv_dw) as i32;
+            if u < 0 || u as usize >= tw {
+                continue;
+            }
+            let raw = tex_bytes.get(row_off + u as usize).copied().unwrap_or(0);
+            if raw != 0 {
+                canvas.blend(x, y, (tint.0, tint.1, tint.2, tint.3 * (raw as f32 / 255.0)));
             }
         }
     }
@@ -686,7 +718,7 @@ fn render_path(path: &PaintedPath, canvas: &mut Canvas, full: Clip) {
     }
     // Flatten quadratic power-basis curves P(t)=p0 + b t + a t^2 into a
     // polygon (contours are implicit in curve order from the builder).
-    const STEPS: usize = 12;
+    const STEPS: usize = 6;
     let mut poly: Vec<(f32, f32)> = Vec::with_capacity(curves.len() * STEPS);
     for c in &curves {
         for i in 0..STEPS {
@@ -703,16 +735,18 @@ fn render_path(path: &PaintedPath, canvas: &mut Canvas, full: Clip) {
     let clip = full.intersect(Clip::from_bounds(paint.content_mask.bounds));
     let bounds = bounds_of(paint.bounds);
     let kind = background_kind(&paint.color);
-    let even_odd = paint.even_odd.as_bool();
-    // Scanline fill over the clip rect.
     let ix0 = (bounds.0.floor() as i32).max(clip.x0);
     let iy0 = (bounds.1.floor() as i32).max(clip.y0);
     let ix1 = ((bounds.0 + bounds.2).ceil() as i32).min(clip.x1);
     let iy1 = ((bounds.1 + bounds.3).ceil() as i32).min(clip.y1);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
     let n = poly.len();
+    let mut nodes: Vec<f32> = Vec::with_capacity(32);
     for y in iy0..iy1 {
         let py = y as f32 + 0.5;
-        let mut nodes: Vec<f32> = Vec::new();
+        nodes.clear();
         for i in 0..n {
             let (x1, y1) = poly[i];
             let (x2, y2) = poly[(i + 1) % n];
@@ -722,30 +756,24 @@ fn render_path(path: &PaintedPath, canvas: &mut Canvas, full: Clip) {
             }
         }
         nodes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mut spans: Vec<(f32, f32)> = Vec::new();
-        if even_odd {
-            let mut i = 0;
-            while i + 1 < nodes.len() {
-                spans.push((nodes[i], nodes[i + 1]));
-                i += 2;
+        let mut i = 0;
+        while i + 1 < nodes.len() {
+            let x_start = (nodes[i].ceil() as i32).max(ix0);
+            let x_end = (nodes[i + 1].floor() as i32).min(ix1);
+            if x_start < x_end {
+                match &kind {
+                    BgKind::Solid(c) | BgKind::Other(c) => {
+                        canvas.blend_row_solid(y, x_start, x_end, *c);
+                    }
+                    _ => {
+                        for x in x_start..x_end {
+                            let col = gradient_color(&kind, bounds, x as f32 + 0.5, py);
+                            canvas.blend(x, y, col);
+                        }
+                    }
+                }
             }
-        } else {
-            // Nonzero winding: pair crossings by scanline parity of the
-            // winding accumulation is approximated by even-odd here;
-            // self-overlapping paths are rare in UI iconography.
-            let mut i = 0;
-            while i + 1 < nodes.len() {
-                spans.push((nodes[i], nodes[i + 1]));
-                i += 2;
-            }
-        }
-        for (sx, ex) in spans {
-            let x_start = (sx.ceil() as i32).max(ix0);
-            let x_end = (ex.floor() as i32).min(ix1);
-            for x in x_start..x_end {
-                let col = gradient_color(&kind, bounds, x as f32 + 0.5, py);
-                canvas.blend(x, y, col);
-            }
+            i += 2;
         }
     }
 }

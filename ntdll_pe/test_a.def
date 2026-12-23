@@ -1,0 +1,5 @@
+LIBRARY test_a.dll
+EXPORTS
+    a_calc
+    a_forwarded_add = test_b.b_add
+    a_forwarded_mul = test_b.b_mul

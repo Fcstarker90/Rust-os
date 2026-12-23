@@ -154,20 +154,23 @@ pub mod vector {
     pub const VIRTUALIZATION: usize = 20;
 }
 
-/// 64-bit TSS (SDM Fig. 7-11): exactly 104 bytes.
-#[repr(C)]
+/// 64-bit TSS (SDM Vol. 3A Fig. 7-11): exactly 104 bytes.
+/// `#[repr(C, packed)]` is required because `rsp[0]` sits at byte offset 4
+/// (after the 4-byte reserved field at offset 0), `ist[0]` at 36, and
+/// `io_map_base` at 102.
+#[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 pub struct TaskStateSegment {
-    /// Ring 0 stack pointers (IST fallback + privilege transitions).
+    _reserved0: u32,
+    /// Ring 0..2 stack pointers (privilege transitions, offset 0x04..0x1C).
     pub rsp: [u64; 3],
-    _reserved0: u64,
-    /// Interrupt stack table pointers IST1..IST7.
-    pub ist: [u64; 7],
     _reserved1: u64,
-    _reserved2: u16,
-    /// Offset of the I/O permission bitmap from the TSS base (= 104: empty).
+    /// Interrupt stack table pointers IST1..IST7 (offset 0x24..0x5C).
+    pub ist: [u64; 7],
+    _reserved2: u64,
+    _reserved3: u16,
+    /// Offset of the I/O permission bitmap from the TSS base (offset 0x66, = 104: empty).
     pub io_map_base: u16,
-    _padding: [u8; 4],
 }
 
 impl TaskStateSegment {
@@ -175,13 +178,13 @@ impl TaskStateSegment {
     /// empty I/O bitmap (base points just past the TSS).
     pub const fn new(privileged_stack_top: u64) -> Self {
         Self {
-            rsp: [privileged_stack_top, 0, 0],
             _reserved0: 0,
-            ist: [0; 7],
+            rsp: [privileged_stack_top, 0, 0],
             _reserved1: 0,
+            ist: [0; 7],
             _reserved2: 0,
+            _reserved3: 0,
             io_map_base: 104,
-            _padding: [0; 4],
         }
     }
 }
@@ -189,8 +192,9 @@ impl TaskStateSegment {
 const _: () = assert!(size_of::<DescriptorRegister>() == 10);
 const _: () = assert!(size_of::<IdtEntry>() == 16);
 const _: () = assert!(size_of::<TaskStateSegment>() == 104);
-const _: () = assert!(offset_of!(TaskStateSegment, ist) == 32);
-const _: () = assert!(offset_of!(TaskStateSegment, io_map_base) == 98);
+const _: () = assert!(offset_of!(TaskStateSegment, rsp) == 4);
+const _: () = assert!(offset_of!(TaskStateSegment, ist) == 36);
+const _: () = assert!(offset_of!(TaskStateSegment, io_map_base) == 102);
 
 #[cfg(test)]
 mod tests {
@@ -286,8 +290,10 @@ mod tests {
     #[test]
     fn tss_layout() {
         let tss = TaskStateSegment::new(0x200000);
-        assert_eq!(tss.rsp[0], 0x200000);
-        assert_eq!(tss.io_map_base, 104);
+        let rsp0 = tss.rsp[0];
+        let io_map_base = tss.io_map_base;
+        assert_eq!(rsp0, 0x200000);
+        assert_eq!(io_map_base, 104);
         assert_eq!(size_of::<TaskStateSegment>(), 104);
     }
 }

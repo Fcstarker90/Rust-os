@@ -1,0 +1,4 @@
+LIBRARY test_b.dll
+EXPORTS
+    b_add @1
+    b_mul @2

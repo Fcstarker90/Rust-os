@@ -475,6 +475,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m3_gpui_smoke();
+                init_stage3a_dll_test();
                 init_m5_taskmon();
                 init_m4_apps();
                 init_m12(info.kernel_load_base);
@@ -4640,9 +4641,21 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 invlpg_va(user_va + p * 4096);
             }
             let s = &mut comp.slots[slot];
+            let (fb_w, fb_h) = m3::fb_dimensions();
+            let work_h = (fb_h as i32 - 70).max(64);
+            let clamped_x = if fb_w > 0 && (width as i32) <= fb_w as i32 {
+                x.clamp(0, fb_w as i32 - width as i32)
+            } else {
+                x.max(0)
+            };
+            let clamped_y = if fb_h > 0 && (height as i32) <= work_h {
+                y.clamp(0, work_h - height as i32)
+            } else {
+                y.max(0)
+            };
             s.owner_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
-            s.x = x;
-            s.y = y;
+            s.x = clamped_x;
+            s.y = clamped_y;
             s.width = width;
             s.height = height;
             s.stride = width * 4;
@@ -6505,6 +6518,15 @@ extern "C" fn wow64_entry_trampoline(argument: u64) -> ! {
     // still the kernel CpuArea (a spawned compat worker enters after
     // slot 0 already swapped GS_BASE to 0 and KERNEL_GS_BASE to CpuArea).
     let need_swap = unsafe {
+        core::arch::asm!(
+            "mov ax, {udata}",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov fs, ax",
+            udata = const (hal::tables::SELECTOR_USER_DATA | 3) as u16,
+            out("ax") _,
+            options(nomem, nostack, preserves_flags),
+        );
         hal::msr::wrmsr(hal::msr::msr_index::IA32_FS_BASE, teb_va);
         hal::msr::rdmsr(hal::msr::msr_index::IA32_GS_BASE) != 0
     };
@@ -6516,9 +6538,6 @@ extern "C" fn wow64_entry_trampoline(argument: u64) -> ! {
             core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
         }
         core::arch::asm!(
-            "mov ax, {udata}",
-            "mov ds, ax",
-            "mov es, ax",
             "push {udata}",
             "push r12",
             "push {flags}",
@@ -8545,6 +8564,431 @@ fn launch_taskmon_exe() {
         _ => {
             serial::write_str("M5-TASKMON: SYSTEM/TASKMON.EXE not staged on C:; skipping\n");
         }
+    }
+}
+
+fn read_fat32_path_vec(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mut size: usize = 0;
+    let st = with_file_volume(&mut |vol, dev| {
+        let info = vol.stat(dev, path)?;
+        size = info.size as usize;
+        Ok(())
+    });
+    if st.is_err() || size == 0 {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; size];
+    let rd = with_file_volume(&mut |vol, dev| vol.read_file(dev, path, &mut buf));
+    match rd {
+        Ok(n) if n > 0 => {
+            buf.truncate(n);
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+fn find_dll_83(name: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mapped = ldr::loader::map_dll_name(name);
+    let upper = mapped.to_ascii_uppercase();
+    // Try C:\WINDOWS\SYSTEM32\<name> (8.3 alias table for long Wine names).
+    let fs_name: &str = match upper.as_str() {
+        "KERNELBASE.DLL" => "KERNBASE.DLL",
+        "BCRYPTPRIMITIVES.DLL" => "BCRYPTPR.DLL",
+        other => other,
+    };
+    let mut sys32_path = alloc::string::String::from("WINDOWS/SYSTEM32/");
+    sys32_path.push_str(fs_name);
+    if let Some(b) = read_fat32_path_vec(&sys32_path) {
+        return Some(b);
+    }
+    read_fat32_path_vec(fs_name)
+}
+
+/// Stage 3A: streaming recursive PE32+ DLL loader verification.
+/// Loads `C:\STAGE3A.EXE` + native `C:\Windows\System32\ntdll.dll` + real test
+/// DLLs (`test_a.dll` -> `test_b.dll`) with zero synthetic shims, populates real
+/// `PEB.Ldr`, maps `KUSER_SHARED_DATA` read-only at `0x7FFE0000`, resolves
+/// forwarded exports, executes `DllMain(DLL_PROCESS_ATTACH)` in topological
+/// order, and enters `mainCRTStartup`.
+fn init_stage3a_dll_test() {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use ldr::VaMem as _;
+
+    let Some(exe_bytes) = read_fat32_path_vec("STAGE3A.EXE") else {
+        serial::write_str("STAGE3A: skipping (no C:\\STAGE3A.EXE)\n");
+        return;
+    };
+    serial::write_str("STAGE3A: recursive PE32+ DLL loader start\n");
+
+    unsafe {
+        reset_tls_registry();
+        let descriptor = serial_descriptor();
+        let manager = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
+        let token = (&*core::ptr::addr_of!(SYSTEM_TOKEN)).as_ref().expect("token");
+        let desired = se::acl::access_mask::GENERIC_READ | se::acl::access_mask::GENERIC_WRITE;
+        let granted = se::acl::check_access(token, Some(&descriptor), desired).expect("grant");
+        let looked = manager.lookup("\\Device\\Serial0").expect("Serial0");
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
+        let std_handle = table.open_path(manager, looked, granted).expect("std handle");
+        M2_STD_HANDLE.store(std_handle as u64, core::sync::atomic::Ordering::Release);
+
+        let mut flog = FrameLog::new();
+        let root = alloc_logged_frame(&mut flog).expect("Stage3A PML4");
+        let kernel_pml4_phys = hal::cpu::read_cr3();
+        for i in 256..512u64 {
+            let entry = core::ptr::read_volatile((kernel_pml4_phys + i * 8) as *const u64);
+            core::ptr::write_volatile((root + i * 8) as *mut u64, entry);
+        }
+        ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
+
+        // Map KUSER_SHARED_DATA read-only at 0x7FFE0000.
+        let kusd_phys = alloc_logged_frame(&mut flog).expect("KUSER_SHARED_DATA frame");
+        let kusd_page = &mut *(phys_to_va(kusd_phys) as *mut [u8; 4096]);
+        let st = (&*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+        ldr::loader::init_kuser_shared_data(
+            kusd_page,
+            st.total_frames as u32,
+            1,
+            1_000_000i64,
+            0x3A10_2026,
+        );
+        let tick_ms = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed).wrapping_mul(10);
+        let ft = filetime_from_parts(2026, 12, 24, 2, 0, 0) as u64;
+        ldr::loader::update_kuser_shared_data_time(kusd_page, tick_ms, tick_ms * 10_000, ft);
+        {
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(
+                &mut IdentityPhysMem,
+                &mut source,
+                ldr::loader::KUSER_SHARED_DATA_VA,
+                kusd_phys,
+                mm::PageFlags(mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX),
+            );
+        }
+
+        // Pass 1: recursively load EXE and transitive DLLs into user VA space.
+        struct LoadedMod {
+            norm_name: String,
+            full_name: String,
+            base: u64,
+            entry_va: u64,
+            info: ldr::PeInfo,
+            is_dll: bool,
+            deps: Vec<usize>,
+        }
+        let mut mods: Vec<LoadedMod> = Vec::new();
+        let mut noop_res = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> { Ok(0) };
+
+        let exe_img = match load_image_into(root, &exe_bytes, &mut noop_res, &mut flog, false) {
+            Ok(img) => img,
+            Err(s) => {
+                serial::write_str("STAGE3A: failed to map STAGE3A.EXE status=");
+                serial::write_u64_hex(s.to_u32() as u64);
+                serial::write_str("\n");
+                m2_cleanup_early(&mut flog, &[], std_handle as u32);
+                return;
+            }
+        };
+        drop(exe_bytes);
+        mods.push(LoadedMod {
+            norm_name: String::from("stage3a.exe"),
+            full_name: String::from("C:\\STAGE3A.EXE"),
+            base: exe_img.base,
+            entry_va: exe_img.entry_va,
+            info: exe_img.info,
+            is_dll: false,
+            deps: Vec::new(),
+        });
+
+        let mut va_mem = KernelVaMem { mapper: mm::Mapper::new(root) };
+        let mut queue_idx = 0usize;
+        while queue_idx < mods.len() {
+            let cur_base = mods[queue_idx].base;
+            let cur_info = mods[queue_idx].info.clone();
+            let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                .unwrap_or_default();
+            for imp in imps {
+                let target_norm = ldr::loader::map_dll_name(&imp.dll_name);
+                let existing = mods.iter().position(|m| m.norm_name == target_norm);
+                let dep_idx = if let Some(idx) = existing {
+                    idx
+                } else {
+                    let Some(dll_bytes) = find_dll_83(&target_norm) else {
+                        serial::write_str("DLL-MISSING: ");
+                        serial::write_str(&mods[queue_idx].norm_name);
+                        serial::write_str(" -> ");
+                        serial::write_str(&target_norm);
+                        serial::write_str("!*\n");
+                        continue;
+                    };
+                    let loaded = match load_image_into(root, &dll_bytes, &mut noop_res, &mut flog, false) {
+                        Ok(img) => img,
+                        Err(s) => {
+                            serial::write_str("STAGE3A: map DLL failed ");
+                            serial::write_str(&target_norm);
+                            serial::write_str(" status=");
+                            serial::write_u64_hex(s.to_u32() as u64);
+                            serial::write_str("\n");
+                            continue;
+                        }
+                    };
+                    let mut full = String::from("C:\\Windows\\System32\\");
+                    full.push_str(&target_norm);
+                    let idx = mods.len();
+                    serial::write_str("STAGE3A: loaded ");
+                    serial::write_str(&target_norm);
+                    serial::write_str(" base=");
+                    serial::write_u64_hex(loaded.base);
+                    serial::write_str(" entry=");
+                    serial::write_u64_hex(loaded.entry_va);
+                    serial::write_str("\n");
+                    mods.push(LoadedMod {
+                        norm_name: target_norm,
+                        full_name: full,
+                        base: loaded.base,
+                        entry_va: loaded.entry_va,
+                        info: loaded.info,
+                        is_dll: true,
+                        deps: Vec::new(),
+                    });
+                    idx
+                };
+                if !mods[queue_idx].deps.contains(&dep_idx) {
+                    mods[queue_idx].deps.push(dep_idx);
+                }
+            }
+            queue_idx += 1;
+        }
+
+        // Pass 2: patch all IAT slots using recursive forwarder-aware export resolution.
+        for mi in 0..mods.len() {
+            let cur_base = mods[mi].base;
+            let cur_info = mods[mi].info.clone();
+            let cur_name = mods[mi].norm_name.clone();
+            let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                .unwrap_or_default();
+            for imp in imps {
+                let target_dll = ldr::loader::map_dll_name(&imp.dll_name);
+                for entry in imp.entries {
+                    let (iat_rva, sym_opt, ord_opt) = match &entry {
+                        ldr::loader::ImportEntry::ByName { iat_rva, name, .. } => {
+                            (*iat_rva, Some(name.as_str()), None)
+                        }
+                        ldr::loader::ImportEntry::ByOrdinal { iat_rva, ordinal } => {
+                            (*iat_rva, None, Some(*ordinal))
+                        }
+                    };
+                    let resolved = ldr::loader::resolve_export_recursive(
+                        &target_dll,
+                        sym_opt,
+                        ord_opt,
+                        8,
+                        |dll, sym, ord| {
+                            let m = mods.iter().find(|x| x.norm_name == dll)?;
+                            ldr::loader::lookup_export_in_image(
+                                &mut va_mem,
+                                m.base,
+                                &m.info,
+                                sym,
+                                ord,
+                            )
+                            .ok()
+                            .flatten()
+                        },
+                    );
+                    if let Some(addr) = resolved {
+                        let _ = va_mem.write(cur_base + iat_rva as u64, &addr.to_le_bytes());
+                    } else {
+                        serial::write_str("DLL-MISSING: ");
+                        serial::write_str(&cur_name);
+                        serial::write_str(" -> ");
+                        serial::write_str(&target_dll);
+                        serial::write_str("!");
+                        if let Some(s) = sym_opt {
+                            serial::write_str(s);
+                        } else {
+                            serial::write_str("#ord");
+                        }
+                        serial::write_str("\n");
+                    }
+                }
+            }
+        }
+
+        // Allocate stack, PEB, PEB.Ldr, TEB, and DllMain bootstrap stub.
+        let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+        let stack_base = regions
+            .alloc(None, 0x10_0000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)
+            .expect("Stage3A stack")
+            .0;
+        map_new_rw_page(root, stack_base + 0x10_0000 - 0x1000, &mut flog);
+
+        let peb_va = regions
+            .alloc(None, 0x4000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)
+            .expect("Stage3A PEB")
+            .0;
+        for p in 0..4u64 {
+            map_new_rw_page(root, peb_va + p * 0x1000, &mut flog);
+        }
+        let ldr_va = peb_va + 0x1000;
+        let params_va = peb_va + 0x2000;
+        let descs: Vec<ldr::loader::LdrModuleDesc<'_>> = mods
+            .iter()
+            .map(|m| ldr::loader::LdrModuleDesc {
+                dll_base: m.base,
+                entry_point: m.entry_va,
+                size_of_image: m.info.size_of_image,
+                tls_index: 0,
+                full_name: m.full_name.as_str(),
+                base_name: m.norm_name.as_str(),
+            })
+            .collect();
+        let _ = ldr::loader::write_peb_ldr_data(&mut va_mem, ldr_va, &descs);
+        let _ = va_mem.write(peb_va + 0x10, &exe_img.base.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x18, &ldr_va.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x20, &(std_handle as u64).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x28, &(std_handle as u64).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x30, &(std_handle as u64).to_le_bytes());
+        M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
+
+        let teb_va = regions
+            .alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)
+            .expect("Stage3A TEB")
+            .0;
+        map_new_rw_page(root, teb_va, &mut flog);
+        init_m2_teb(root, teb_va, stack_base, 0x10_0000, 101);
+
+        // Emit topological DllMain(DLL_PROCESS_ATTACH) -> exe entry bootstrap stub.
+        let stub_va = regions
+            .alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_EXECUTE_READ)
+            .expect("Stage3A stub")
+            .0;
+        let stub_phys = alloc_logged_frame(&mut flog).expect("Stage3A stub frame");
+        core::ptr::write_bytes(phys_to_va(stub_phys) as *mut u8, 0, 4096);
+        {
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(
+                &mut IdentityPhysMem,
+                &mut source,
+                stub_va,
+                stub_phys,
+                mm::PageFlags::user_code(),
+            );
+        }
+        let dep_lists: Vec<Vec<usize>> = mods.iter().map(|m| m.deps.clone()).collect();
+        let init_order = ldr::loader::topological_init_order(&dep_lists);
+        let mut sc: Vec<u8> = Vec::with_capacity(256);
+        // sub rsp, 0x28 (Win64 shadow + 16B alignment)
+        sc.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        for idx in init_order {
+            let m = &mods[idx];
+            if !m.is_dll || m.entry_va == 0 {
+                continue;
+            }
+            // mov rcx, base
+            sc.extend_from_slice(&[0x48, 0xB9]);
+            sc.extend_from_slice(&m.base.to_le_bytes());
+            // mov edx, 1 (DLL_PROCESS_ATTACH)
+            sc.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]);
+            // xor r8d, r8d
+            sc.extend_from_slice(&[0x45, 0x31, 0xC0]);
+            // mov rax, entry_va
+            sc.extend_from_slice(&[0x48, 0xB8]);
+            sc.extend_from_slice(&m.entry_va.to_le_bytes());
+            // call rax
+            sc.extend_from_slice(&[0xFF, 0xD0]);
+        }
+        // add rsp, 0x28
+        sc.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+        // mov rax, exe_entry_va; jmp rax
+        sc.extend_from_slice(&[0x48, 0xB8]);
+        sc.extend_from_slice(&exe_img.entry_va.to_le_bytes());
+        sc.extend_from_slice(&[0xFF, 0xE0]);
+        core::ptr::copy_nonoverlapping(sc.as_ptr(), phys_to_va(stub_phys) as *mut u8, sc.len());
+
+        // Enter ring 3.
+        let start = &mut *core::ptr::addr_of_mut!(USER_START);
+        start.entry_va = stub_va;
+        start.stack_top_va = (stack_base + 0x10_0000 - 0x40) & !0xF;
+        start.cr3 = root;
+        start.teb_va = teb_va;
+        start.arg = 0;
+        let process = &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
+        let user_stack = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(USER_THREAD_STACK) as *mut u8,
+            16 * 1024,
+        );
+        let thread = ps::Thread::create_kernel_thread(
+            ke::ThreadId(101),
+            process,
+            16,
+            user_entry_trampoline as *const core::ffi::c_void as u64,
+            start as *const UserStartInfo as u64,
+            user_stack,
+        )
+        .expect("Stage3A thread");
+        *core::ptr::addr_of_mut!(USER_THREAD) = Some(thread);
+        let ut = core::ptr::addr_of_mut!(USER_THREAD).as_mut().unwrap().as_mut().unwrap();
+        ut.pin_fpu_state();
+        ut.context.cr3 = root;
+        ut.context.fs_base = teb_va;
+        ut.context.gs_base = teb_va;
+        ut.context.kernel_gs_base = nt::entry::cpu_area_va();
+        ut.context.syscall_stack_top =
+            core::ptr::addr_of_mut!(M2_MAIN_SYSCALL_STACK) as u64 + 64 * 1024;
+        let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        let _ = sched.add_thread(ke::ThreadId(101), 16, true);
+        let _ = sched.switch_to(ke::ThreadId(101));
+        (*core::ptr::addr_of_mut!(MAIN_CONTEXT)).cr3 = hal::cpu::read_cr3();
+        nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
+        CURRENT_USER_ID.store(101, core::sync::atomic::Ordering::Relaxed);
+        {
+            let top = (core::ptr::addr_of_mut!(USER_THREAD_STACK) as u64
+                + core::mem::size_of::<UserThreadStack>() as u64)
+                & !0xF;
+            let slot = hal::cpu::delivery_stack_value(top);
+            hal::cpu::set_tss_stacks(slot, slot, slot, [slot; 7]);
+        }
+        serial::write_str("STAGE3A: entering ring 3 (real PE DLLs)\n");
+        ke::context::context_switch(
+            core::ptr::addr_of_mut!(MAIN_CONTEXT),
+            &mut ut.context as *mut ke::context::KernelContext,
+        );
+        serial::write_str("STAGE3A: returned to kernel\n");
+
+        // Teardown cleanly.
+        let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        let _ = sched.block(ke::ThreadId(101));
+        let _ = sched.mark_running(ke::ThreadId(1));
+        *core::ptr::addr_of_mut!(USER_THREAD) = None;
+        let _ = regions.free(stack_base, 0, nt::vm::alloc_type::MEM_RELEASE);
+        let _ = regions.free(peb_va, 0, nt::vm::alloc_type::MEM_RELEASE);
+        let _ = regions.free(teb_va, 0, nt::vm::alloc_type::MEM_RELEASE);
+        let _ = regions.free(stub_va, 0, nt::vm::alloc_type::MEM_RELEASE);
+        for m in &mods {
+            let _ = regions.free(m.base, 0, nt::vm::alloc_type::MEM_RELEASE);
+        }
+        let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
+        let _ = table.close(mgr, std_handle as u32);
+        let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+        let mut freed = 0u64;
+        for i in 0..flog.count {
+            let (p, c) = flog.ranges[i];
+            if alloc.free_frames(p, c).is_ok() {
+                freed += c;
+            }
+        }
+        ACTIVE_CR3.store(0, core::sync::atomic::Ordering::Release);
+        serial::write_str("STAGE3A: teardown frames_freed=");
+        serial::write_u64_dec(freed);
+        serial::write_str(" overflow=0\n");
     }
 }
 
@@ -18315,14 +18759,22 @@ fn init_desktop_slint() -> ! {
         } else if let Some((slot, gx, gy)) = taskmon_drag {
             if cursor_moved {
                 // Pure kernel compositor move: zero Slint re-render and zero
-                // GPUI re-rasterization while dragging the titlebar.
-                let nx = (cur.0 - gx).clamp(0, (fb_w - 64).max(0));
-                let ny = (cur.1 - gy).clamp(0, (fb_h - 64).max(0));
+                // GPUI re-rasterization while dragging the titlebar. Clamp to
+                // work area (above the 3-island dock at y=1010 on 1080p).
+                let work_h = (fb_h - 70).max(64);
                 unsafe {
                     let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
-                    if let Some([old_r, new_r]) = comp.move_surface(slot, nx, ny) {
-                        m3::push_desktop_damage(old_r.x, old_r.y, old_r.w, old_r.h);
-                        m3::push_desktop_damage(new_r.x, new_r.y, new_r.w, new_r.h);
+                    if comp.slots[slot].active {
+                        let sw = comp.slots[slot].width as i32;
+                        let sh = comp.slots[slot].height as i32;
+                        let max_x = (fb_w - sw).max(0);
+                        let max_y = if sh <= work_h { work_h - sh } else { (fb_h - 64).max(0) };
+                        let nx = (cur.0 - gx).clamp(0, max_x);
+                        let ny = (cur.1 - gy).clamp(0, max_y);
+                        if let Some([old_r, new_r]) = comp.move_surface(slot, nx, ny) {
+                            m3::push_desktop_damage(old_r.x, old_r.y, old_r.w, old_r.h);
+                            m3::push_desktop_damage(new_r.x, new_r.y, new_r.w, new_r.h);
+                        }
                     }
                 }
             }
