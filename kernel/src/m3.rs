@@ -375,6 +375,24 @@ pub fn account_page_fault(pid: u32) {
     }
 }
 
+/// Subtract freed pages when `MEM_RELEASE` unmaps frames back to `FRAME_ALLOCATOR`.
+pub fn account_pages_freed_by_cr3(cr3: u64, pages: u64) {
+    if cr3 == 0 || pages == 0 {
+        return;
+    }
+    // SAFETY: single-CPU syscall context.
+    unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_TABLE);
+        for slot in table.iter_mut() {
+            if slot.active && !slot.exited && slot.cr3 == cr3 {
+                slot.private_pages = slot.private_pages.saturating_sub(pages);
+                slot.working_set_pages = slot.working_set_pages.saturating_sub(pages);
+                return;
+            }
+        }
+    }
+}
+
 /// Serialize `SystemBasicInformation` (class 0, 64 bytes).
 pub fn format_system_basic_info(total_frames: u64) -> [u8; 64] {
     let info = SystemBasicInfo {

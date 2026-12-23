@@ -80,6 +80,16 @@ impl Default for CpuAtlas {
 }
 
 impl CpuAtlas {
+    pub fn with_texture_data<R>(
+        &self,
+        texture_id: AtlasTextureId,
+        f: impl FnOnce(gpui::AtlasTextureKind, Size<DevicePixels>, &[u8]) -> R,
+    ) -> Option<R> {
+        let guard = self.state.lock().unwrap();
+        let (k, s, b) = guard.backend.texture_data(texture_id)?;
+        Some(f(k, s, b))
+    }
+
     pub fn texture_data(
         &self,
         texture_id: AtlasTextureId,

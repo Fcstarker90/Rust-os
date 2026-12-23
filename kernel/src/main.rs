@@ -2369,6 +2369,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                                 if let Ok(phys) = mapper.unmap(&mut IdentityPhysMem, va) {
                                     invlpg_va(va);
                                     let _ = allocator.free_frame(phys);
+                                    m3::account_pages_freed_by_cr3(root, 1);
                                 }
                             }
                         }
@@ -4455,8 +4456,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
             5 => {
                 // SystemProcessInformation (linked 256 B entries + UTF-16LE names)
-                let (y, mo, d, h, mi, sec) = self.local_time_parts();
-                let boot_ft = filetime_from_parts(y, mo, d, h, mi, sec);
+                // Pin BOOT_FT once so System (PID 4) and Idle (PID 0) keep a
+                // stable CreateTime across snapshots (prevents duplicate leaving
+                // rows and unbounded HashMap growth in Task Monitor).
+                static BOOT_FT: core::sync::atomic::AtomicU64 =
+                    core::sync::atomic::AtomicU64::new(0);
+                let mut boot_ft = BOOT_FT.load(core::sync::atomic::Ordering::Relaxed);
+                if boot_ft == 0 {
+                    let (y, mo, d, h, mi, sec) = self.local_time_parts();
+                    boot_ft = filetime_from_parts(y, mo, d, h, mi, sec);
+                    BOOT_FT.store(boot_ft, core::sync::atomic::Ordering::Relaxed);
+                }
                 let mut scratch = alloc::vec![0u8; 8192];
                 match m3::format_system_process_info(
                     buf_ptr,

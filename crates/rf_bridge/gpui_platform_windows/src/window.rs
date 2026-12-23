@@ -343,9 +343,22 @@ impl WindowBox {
                 self.state.pixels,
             )
         };
+        let t0 = std::time::Instant::now();
         pixels.fill(0xFF0C0C0D);
         scene_render::render_scene(scene, &self.state.atlas, pixels, w, h);
+        let render_ms = t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
         let _ = ntos_sys::present_surface(self.state.info.handle, 0, 0, w, h);
+        let present_ms = t1.elapsed().as_millis();
+        static FRAME_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let fn_i = FRAME_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if fn_i < 5 || fn_i % 20 == 0 || render_ms >= 100 {
+            println!(
+                "RF-FRAME #{fn_i}: render_ms={render_ms} present_ms={present_ms} quads={} mono={}",
+                scene.quads.len(),
+                scene.monochrome_sprites.len()
+            );
+        }
     }
 }
 

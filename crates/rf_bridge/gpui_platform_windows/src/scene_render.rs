@@ -221,6 +221,135 @@ impl Canvas<'_> {
         (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
     }
 
+    #[inline]
+    fn pack_rgba(c: Rgba) -> u32 {
+        let a = (c.3.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let r = (c.0.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let g = (c.1.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let b = (c.2.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        (a << 24) | (r << 16) | (g << 8) | b
+    }
+
+    #[inline]
+    fn blend_row_solid(&mut self, y: i32, x0: i32, x1: i32, src: Rgba) {
+        if y < 0 || y >= self.h || x0 >= x1 || src.3 <= 0.0 {
+            return;
+        }
+        let sx0 = x0.max(0) as usize;
+        let sx1 = x1.min(self.w) as usize;
+        if sx0 >= sx1 {
+            return;
+        }
+        let row_off = (y as usize) * (self.w as usize);
+        if src.3 >= 0.996 {
+            let p = Self::pack_rgba((src.0, src.1, src.2, 1.0));
+            self.px[row_off + sx0..row_off + sx1].fill(p);
+            return;
+        }
+        let sa = (src.3.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let inv = 255 - sa;
+        let sr = (src.0.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa;
+        let sg = (src.1.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa;
+        let sb = (src.2.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 * sa;
+        for px in &mut self.px[row_off + sx0..row_off + sx1] {
+            let dst = *px;
+            let da = (dst >> 24) & 0xFF;
+            let dr = (dst >> 16) & 0xFF;
+            let dg = (dst >> 8) & 0xFF;
+            let db = dst & 0xFF;
+            let oa = sa + (da * inv + 127) / 255;
+            if oa == 0 {
+                *px = 0;
+                continue;
+            }
+            let r = (sr + dr * inv + 127) / 255;
+            let g = (sg + dg * inv + 127) / 255;
+            let b = (sb + db * inv + 127) / 255;
+            *px = (oa.min(255) << 24)
+                | (r.min(255) << 16)
+                | (g.min(255) << 8)
+                | b.min(255);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rounded_solid(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        radii: (f32, f32, f32, f32),
+        clip: Clip,
+        color: Rgba,
+    ) {
+        if color.3 <= 0.0 {
+            return;
+        }
+        let (x0, y0, w, h) = bounds;
+        let ix0 = (x0.floor() as i32).max(clip.x0).max(0);
+        let iy0 = (y0.floor() as i32).max(clip.y0).max(0);
+        let ix1 = ((x0 + w).ceil() as i32).min(clip.x1).min(self.w);
+        let iy1 = ((y0 + h).ceil() as i32).min(clip.y1).min(self.h);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return;
+        }
+        let r_max = radii.0.max(radii.1).max(radii.2).max(radii.3);
+        if r_max <= 0.5 {
+            for y in iy0..iy1 {
+                self.blend_row_solid(y, ix0, ix1, color);
+            }
+            return;
+        }
+        // Fast path: only evaluate SDF on the 4 corner squares; fill the
+        // entire interior middle band and top/bottom straight edges directly.
+        let rt = radii.0.max(radii.1).ceil() as i32 + 1;
+        let rb = radii.2.max(radii.3).ceil() as i32 + 1;
+        let rl = radii.0.max(radii.3).ceil() as i32 + 1;
+        let rr = radii.1.max(radii.2).ceil() as i32 + 1;
+        let mid_y0 = (y0.floor() as i32 + rt).clamp(iy0, iy1);
+        let mid_y1 = ((y0 + h).ceil() as i32 - rb).clamp(mid_y0, iy1);
+        // Middle full-width band (zero sqrt!)
+        for y in mid_y0..mid_y1 {
+            self.blend_row_solid(y, ix0, ix1, color);
+        }
+        // Top strip: straight center + left/right corners
+        let top_x0 = (x0.floor() as i32 + rl).clamp(ix0, ix1);
+        let top_x1 = ((x0 + w).ceil() as i32 - rr).clamp(top_x0, ix1);
+        for y in iy0..mid_y0 {
+            self.blend_row_solid(y, top_x0, top_x1, color);
+            for x in ix0..top_x0 {
+                let sd = Self::rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, bounds, radii);
+                let c = (0.5 - sd).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    self.blend(x, y, (color.0, color.1, color.2, color.3 * c));
+                }
+            }
+            for x in top_x1..ix1 {
+                let sd = Self::rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, bounds, radii);
+                let c = (0.5 - sd).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    self.blend(x, y, (color.0, color.1, color.2, color.3 * c));
+                }
+            }
+        }
+        // Bottom strip: straight center + left/right corners
+        for y in mid_y1..iy1 {
+            self.blend_row_solid(y, top_x0, top_x1, color);
+            for x in ix0..top_x0 {
+                let sd = Self::rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, bounds, radii);
+                let c = (0.5 - sd).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    self.blend(x, y, (color.0, color.1, color.2, color.3 * c));
+                }
+            }
+            for x in top_x1..ix1 {
+                let sd = Self::rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, bounds, radii);
+                let c = (0.5 - sd).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    self.blend(x, y, (color.0, color.1, color.2, color.3 * c));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_rounded(
         &mut self,
@@ -230,35 +359,31 @@ impl Canvas<'_> {
         color_at: &dyn Fn(f32, f32) -> Rgba,
     ) {
         let (x0, y0, w, h) = bounds;
-        let ix0 = ((x0.floor() as i32) - 1).max(clip.x0).max(0);
-        let iy0 = ((y0.floor() as i32) - 1).max(clip.y0).max(0);
-        let ix1 = ((x0 + w).ceil() as i32 + 1).min(clip.x1).min(self.w);
-        let iy1 = ((y0 + h).ceil() as i32 + 1).min(clip.y1).min(self.h);
+        let ix0 = (x0.floor() as i32).max(clip.x0).max(0);
+        let iy0 = (y0.floor() as i32).max(clip.y0).max(0);
+        let ix1 = ((x0 + w).ceil() as i32).min(clip.x1).min(self.w);
+        let iy1 = ((y0 + h).ceil() as i32).min(clip.y1).min(self.h);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return;
+        }
+        let r_max = radii.0.max(radii.1).max(radii.2).max(radii.3);
+        if r_max <= 0.5 {
+            for y in iy0..iy1 {
+                let py = y as f32 + 0.5;
+                for x in ix0..ix1 {
+                    let col = color_at(x as f32 + 0.5, py);
+                    self.blend(x, y, col);
+                }
+            }
+            return;
+        }
         for y in iy0..iy1 {
             for x in ix0..ix1 {
-                // 2x2 supersample the SDF edge.
-                let mut cov = 0.0f32;
-                let mut acc = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                for sy in 0..2 {
-                    for sx in 0..2 {
-                        let px = x as f32 + 0.25 + sx as f32 * 0.5;
-                        let py = y as f32 + 0.25 + sy as f32 * 0.5;
-                        let sd = Self::rounded_sdf(px, py, bounds, radii);
-                        let c = (0.5 - sd).clamp(0.0, 1.0);
-                        if c > 0.0 {
-                            let col = color_at(px, py);
-                            acc.0 += col.0 * c;
-                            acc.1 += col.1 * c;
-                            acc.2 += col.2 * c;
-                            acc.3 += col.3 * c;
-                            cov += c;
-                        }
-                    }
-                }
-                if cov > 0.0 {
-                    let inv = 1.0 / cov.max(1e-5);
-                    let mut col = (acc.0 * inv, acc.1 * inv, acc.2 * inv, acc.3 * inv);
-                    col.3 *= cov / 4.0;
+                let sd = Self::rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, bounds, radii);
+                let c = (0.5 - sd).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    let mut col = color_at(x as f32 + 0.5, y as f32 + 0.5);
+                    col.3 *= c;
                     self.blend(x, y, col);
                 }
             }
@@ -272,9 +397,7 @@ impl Canvas<'_> {
         let ix1 = ((x0 + w).ceil() as i32).min(clip.x1).min(self.w);
         let iy1 = ((y0 + h).ceil() as i32).min(clip.y1).min(self.h);
         for y in iy0..iy1 {
-            for x in ix0..ix1 {
-                self.blend(x, y, color);
-            }
+            self.blend_row_solid(y, ix0, ix1, color);
         }
     }
 }
@@ -349,7 +472,7 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                     let border_w = bw.top.0.max(bw.right.0).max(bw.bottom.0).max(bw.left.0);
                     let border_color = hsla_to_rgba(quad.border_color);
                     if border_w > 0.0 && border_color.3 > 0.0 {
-                        canvas.fill_rounded(bounds, radii, clip, &|_, _| border_color);
+                        canvas.fill_rounded_solid(bounds, radii, clip, border_color);
                         let inset_radii = (
                             (radii.0 - border_w).max(0.0),
                             (radii.1 - border_w).max(0.0),
@@ -363,16 +486,28 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                             bounds.3 - bw.top.0 - bw.bottom.0,
                         );
                         if inner.2 > 0.0 && inner.3 > 0.0 {
-                            let kind = background_kind(&quad.background);
-                            canvas.fill_rounded(inner, inset_radii, clip, &|x, y| {
-                                gradient_color(&kind, inner, x, y)
-                            });
+                            match background_kind(&quad.background) {
+                                BgKind::Solid(c) | BgKind::Other(c) => {
+                                    canvas.fill_rounded_solid(inner, inset_radii, clip, c);
+                                }
+                                kind => {
+                                    canvas.fill_rounded(inner, inset_radii, clip, &|x, y| {
+                                        gradient_color(&kind, inner, x, y)
+                                    });
+                                }
+                            }
                         }
                     } else {
-                        let kind = background_kind(&quad.background);
-                        canvas.fill_rounded(bounds, radii, clip, &|x, y| {
-                            gradient_color(&kind, bounds, x, y)
-                        });
+                        match background_kind(&quad.background) {
+                            BgKind::Solid(c) | BgKind::Other(c) => {
+                                canvas.fill_rounded_solid(bounds, radii, clip, c);
+                            }
+                            kind => {
+                                canvas.fill_rounded(bounds, radii, clip, &|x, y| {
+                                    gradient_color(&kind, bounds, x, y)
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -401,7 +536,7 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                 }
             }
             PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                if let Some((_, _, bytes)) = atlas.texture_data(texture_id) {
+                atlas.with_texture_data(texture_id, |_, _, bytes| {
                     for s in &scene.monochrome_sprites[range] {
                         let clip = full.intersect(Clip::from_bounds(s.content_mask.bounds));
                         blit_alpha_sprite(
@@ -411,13 +546,13 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                             bounds_of(s.bounds),
                             clip,
                             hsla_to_rgba(s.color),
-                            &bytes,
+                            bytes,
                         );
                     }
-                }
+                });
             }
             PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                if let Some((_, _, bytes)) = atlas.texture_data(texture_id) {
+                atlas.with_texture_data(texture_id, |_, _, bytes| {
                     for s in &scene.subpixel_sprites[range] {
                         let clip = full.intersect(Clip::from_bounds(s.content_mask.bounds));
                         blit_alpha_sprite(
@@ -427,13 +562,13 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                             bounds_of(s.bounds),
                             clip,
                             hsla_to_rgba(s.color),
-                            &bytes,
+                            bytes,
                         );
                     }
-                }
+                });
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                if let Some((_, tex_size, bytes)) = atlas.texture_data(texture_id) {
+                atlas.with_texture_data(texture_id, |_, tex_size, bytes| {
                     for s in &scene.polychrome_sprites[range] {
                         let clip = full.intersect(Clip::from_bounds(s.content_mask.bounds));
                         blit_rgba_sprite(
@@ -441,12 +576,12 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                             s.tile,
                             bounds_of(s.bounds),
                             clip,
-                            (&bytes, tex_size),
+                            (bytes, tex_size),
                             s.opacity.clamp(0.0, 1.0),
                             s.grayscale.as_bool(),
                         );
                     }
-                }
+                });
             }
             PrimitiveBatch::Surfaces(_)
             | PrimitiveBatch::NativeViews(_) => {

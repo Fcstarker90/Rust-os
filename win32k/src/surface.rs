@@ -233,6 +233,15 @@ impl InputQueue {
     }
 
     pub fn push(&mut self, ev: NtosInputEvent) {
+        // Coalesce consecutive MOUSE_MOVE events in place so rapid sweeps
+        // never flood the queue or starve clicks/keys/scroll.
+        if ev.kind == input_kind::MOUSE_MOVE && self.count > 0 {
+            let last = (self.tail + INPUT_QUEUE_CAP - 1) % INPUT_QUEUE_CAP;
+            if self.events[last].kind == input_kind::MOUSE_MOVE {
+                self.events[last] = ev;
+                return;
+            }
+        }
         if self.count == INPUT_QUEUE_CAP {
             // Drop oldest to keep fresh input responsive.
             self.head = (self.head + 1) % INPUT_QUEUE_CAP;
