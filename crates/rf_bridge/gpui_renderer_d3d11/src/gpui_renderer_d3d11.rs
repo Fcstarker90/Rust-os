@@ -28,6 +28,7 @@ static MODE: AtomicU32 = AtomicU32::new(0); // 0 Auto, 1 Gpu, 2 Cpu
 static SWITCHES: AtomicU32 = AtomicU32::new(0);
 
 pub mod hybrid {
+    pub use super::{AutoPolicy, RendererBackend, RendererMode};
     use super::*;
 
     pub fn mode() -> RendererMode {
@@ -75,9 +76,13 @@ pub mod hybrid {
 
     pub fn set_fast_start(_on: bool) {}
 
-    pub fn set_auto_policy(_policy: super::AutoPolicy) {}
+    pub fn set_auto_policy(_on: bool) {}
 
-    pub fn watch_load() {}
+    pub fn watch_load(_on: bool) {}
+
+    pub fn gpu_device_ms() -> Option<u32> {
+        None
+    }
 
     /// Load-monitor snapshot (upstream shape). GPU percent is always
     /// `None` (no GPU counters on Rust-OS); CPU percent is unavailable
@@ -86,7 +91,7 @@ pub mod hybrid {
     pub struct LoadSnapshot {
         pub gpu_percent: Option<f32>,
         pub cpu_percent: Option<f32>,
-        pub last_frame_ms: Option<f32>,
+        pub last_frame_ms: f32,
     }
 
     pub fn load_snapshot() -> LoadSnapshot {

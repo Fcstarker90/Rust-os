@@ -52,7 +52,7 @@ pub struct NtosWindowState {
     pub title: RefCell<String>,
     pub callbacks: RefCell<Callbacks>,
     pub input_handler: RefCell<Option<PlatformInputHandler>>,
-    pub atlas: std::sync::Arc<CpuAtlas>,
+    pub atlas: std::rc::Rc<CpuAtlas>,
     pub display: Rc<NtosDisplay>,
     pub mouse_pos: RefCell<Point<Pixels>>,
     pub modifiers: RefCell<Modifiers>,
@@ -92,7 +92,7 @@ impl NtosWindowState {
             title: RefCell::new(title),
             callbacks: RefCell::default(),
             input_handler: RefCell::default(),
-            atlas: std::sync::Arc::new(CpuAtlas::default()),
+            atlas: std::rc::Rc::new(CpuAtlas::default()),
             display: Rc::new(NtosDisplay),
             mouse_pos: RefCell::new(gpui::point(gpui::px(0.0), gpui::px(0.0))),
             modifiers: RefCell::default(),
@@ -265,6 +265,7 @@ impl NtosWindowState {
                 require_presentation: false,
                 signal_at: None,
                 signal_source: gpui::FrameRequestSource::NativeCallback,
+                bypass_inactive_throttling: false,
             });
         }
         let mut cbs = self.callbacks.borrow_mut();
@@ -568,11 +569,12 @@ impl PlatformWindow for WindowBox {
         self.state.callbacks.borrow_mut().appearance = Some(callback);
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
+    fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         self.present(scene);
+        gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> std::sync::Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> std::rc::Rc<dyn gpui::PlatformAtlas> {
         self.state.atlas.clone()
     }
 

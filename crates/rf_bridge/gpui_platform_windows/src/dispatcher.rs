@@ -46,7 +46,14 @@ impl PlatformDispatcher for NtosDispatcher {
         self.inner.dispatch_after(duration, runnable);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        self.inner.spawn_realtime(f);
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: gpui::ThreadPriority,
+        f: Box<dyn FnOnce() + Send + 'static>,
+    ) -> anyhow::Result<()> {
+        let _ = priority;
+        std::thread::Builder::new().name(name).spawn(f)?;
+        Ok(())
     }
 }

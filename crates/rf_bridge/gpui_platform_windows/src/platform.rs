@@ -133,7 +133,19 @@ impl Platform for WindowsPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
-    fn hide(&self) {}
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
+    fn perform_dock_menu_action(&self, _index: usize) {}
+
+    fn update_jump_list(
+        &self,
+        _items: Vec<gpui::MenuItem>,
+        _recent_paths: Vec<smallvec::SmallVec<[PathBuf; 2]>>,
+    ) -> gpui::Task<Vec<smallvec::SmallVec<[PathBuf; 2]>>> {
+        gpui::Task::ready(Vec::new())
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.display.clone()]

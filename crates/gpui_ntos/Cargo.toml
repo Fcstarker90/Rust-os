@@ -6,4 +6,4 @@ license = "Apache-2.0"
 description = "Pure-Rust CPU GPUI platform & Scene rasterizer for Rust-OS (matches gpui-pre-windows hybrid::RendererMode)"
 
 [dependencies]
-swash = "0.2.11"
+swash = "0.2.6"

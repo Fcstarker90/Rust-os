@@ -21,6 +21,28 @@ pub use window::{KEEP_ACTIVE_LOOK, SMOOTH_SCROLL};
 /// `gpui_platform_windows::hybrid` when the `d3d11` feature is on).
 pub use gpui_renderer_d3d11::hybrid;
 
+pub mod dnd_hint {
+    pub const NONE: u32 = 0;
+    pub const COPY: u32 = 1;
+    pub const MOVE: u32 = 2;
+    pub const LINK: u32 = 4;
+    pub fn set(_effect: u32) {}
+    pub fn get() -> u32 {
+        NONE
+    }
+    pub fn take() -> u32 {
+        NONE
+    }
+    pub fn allowed() -> u32 {
+        COPY | MOVE | LINK
+    }
+    pub fn set_virtual_reader<F>(_f: F) {}
+    pub fn set_drop_keeper<F>(_f: F) {}
+    pub fn right_button() -> bool {
+        false
+    }
+}
+
 pub fn set_frame_dark(_dark: Option<bool>) {
     // No system backdrop on Rust-OS; apps own their chrome colors.
 }
