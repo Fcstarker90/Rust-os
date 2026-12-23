@@ -563,6 +563,29 @@ pub static DESKTOP_SURFACE_MODE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 pub static SURFACE_DIRTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+pub static mut DESKTOP_DAMAGE: win32k::surface::DamageQueue =
+    win32k::surface::DamageQueue::new();
+
+#[inline]
+pub fn push_desktop_damage(x: i32, y: i32, w: u32, h: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    // SAFETY: single-CPU desktop/syscall loop.
+    unsafe {
+        (*core::ptr::addr_of_mut!(DESKTOP_DAMAGE))
+            .push(win32k::surface::DamageRect::new(x, y, w, h));
+    }
+    SURFACE_DIRTY.store(true, Ordering::Release);
+}
+
+#[inline]
+pub fn drain_desktop_damage(
+    out: &mut [win32k::surface::DamageRect; win32k::surface::DAMAGE_QUEUE_CAP],
+) -> usize {
+    // SAFETY: single-CPU desktop loop.
+    unsafe { (*core::ptr::addr_of_mut!(DESKTOP_DAMAGE)).drain_into(out) }
+}
 static BB_PTR: AtomicU64 = AtomicU64::new(0);
 static GOP_PTR: AtomicU64 = AtomicU64::new(0);
 static GOP_PITCH: AtomicU64 = AtomicU64::new(0);
@@ -596,7 +619,7 @@ pub fn composite_and_present_dirty(
 ) {
     if DESKTOP_SURFACE_MODE.load(Ordering::Acquire) {
         // Unified desktop compositor owns wallpaper/Slint/surface/cursor z-order.
-        SURFACE_DIRTY.store(true, Ordering::Release);
+        push_desktop_damage(dirty_x, dirty_y, dirty_w, dirty_h);
         return;
     }
     let bb_raw = BB_PTR.load(Ordering::Acquire);

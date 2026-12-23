@@ -181,19 +181,20 @@ impl Canvas<'_> {
         let dg = ((dst >> 8) & 0xFF) as f32 / 255.0;
         let db = (dst & 0xFF) as f32 / 255.0;
         let sa = src.3.clamp(0.0, 1.0);
-        let oa = sa + da * (1.0 - sa);
+        let inv = 1.0 - sa;
+        // Premultiplied Porter-Duff src-over (matches blend_row_solid and BGRA8888 surface).
+        let oa = sa + da * inv;
         if oa <= 1e-6 {
             self.px[idx] = 0;
             return;
         }
-        let inv = 1.0 - sa;
-        let r = (src.0 * sa + dr * da * inv) / oa;
-        let g = (src.1 * sa + dg * da * inv) / oa;
-        let b = (src.2 * sa + db * da * inv) / oa;
-        self.px[idx] = ((oa * 255.0).round() as u32) << 24
-            | ((r.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
-            | ((g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
-            | ((b.clamp(0.0, 1.0) * 255.0).round() as u32);
+        let r = src.0 * sa + dr * inv;
+        let g = src.1 * sa + dg * inv;
+        let b = src.2 * sa + db * inv;
+        self.px[idx] = ((oa.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 24
+            | ((r.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 16
+            | ((g.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 8
+            | ((b.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
     }
 
     fn rounded_sdf(

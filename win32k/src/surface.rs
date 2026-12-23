@@ -7,6 +7,103 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
+/// Clipped screen-space damage rectangle for the multi-surface compositor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl DamageRect {
+    pub const fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x.saturating_add(self.w as i32).max(other.x.saturating_add(other.w as i32));
+        let y1 = self.y.saturating_add(self.h as i32).max(other.y.saturating_add(other.h as i32));
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0) as u32,
+            h: (y1 - y0).max(0) as u32,
+        }
+    }
+
+    pub fn intersects(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let ax1 = self.x.saturating_add(self.w as i32);
+        let ay1 = self.y.saturating_add(self.h as i32);
+        let bx1 = other.x.saturating_add(other.w as i32);
+        let by1 = other.y.saturating_add(other.h as i32);
+        self.x < bx1 && ax1 > other.x && self.y < by1 && ay1 > other.y
+    }
+}
+
+/// Fixed-capacity compositor damage queue (no allocation).
+pub const DAMAGE_QUEUE_CAP: usize = 16;
+
+pub struct DamageQueue {
+    rects: [DamageRect; DAMAGE_QUEUE_CAP],
+    count: usize,
+}
+
+impl DamageQueue {
+    pub const fn new() -> Self {
+        Self {
+            rects: [DamageRect::new(0, 0, 0, 0); DAMAGE_QUEUE_CAP],
+            count: 0,
+        }
+    }
+
+    pub fn push(&mut self, rect: DamageRect) {
+        if rect.is_empty() {
+            return;
+        }
+        // Coalesce with any existing rect that intersects (or matches) it.
+        for i in 0..self.count {
+            if self.rects[i].intersects(&rect) {
+                self.rects[i] = self.rects[i].union(rect);
+                return;
+            }
+        }
+        if self.count < DAMAGE_QUEUE_CAP {
+            self.rects[self.count] = rect;
+            self.count += 1;
+        } else {
+            let last = DAMAGE_QUEUE_CAP - 1;
+            self.rects[last] = self.rects[last].union(rect);
+        }
+    }
+
+    pub fn drain_into(&mut self, out: &mut [DamageRect; DAMAGE_QUEUE_CAP]) -> usize {
+        let n = self.count;
+        out[..n].copy_from_slice(&self.rects[..n]);
+        self.count = 0;
+        n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
 /// Maximum concurrent ring-3 compositor surfaces.
 pub const MAX_SURFACES: usize = 8;
 /// Per-surface input event ring capacity.
@@ -379,6 +476,76 @@ impl SurfaceCompositor {
         });
     }
 
+    /// Move an active surface to `(new_x, new_y)` and return `[old_rect, new_rect]`
+    /// so the compositor restores every uncovered pixel in `old_rect \ new_rect`
+    /// and presents the moved surface in `new_rect`.
+    pub fn move_surface(&mut self, slot: usize, new_x: i32, new_y: i32) -> Option<[DamageRect; 2]> {
+        if slot >= MAX_SURFACES || !self.slots[slot].active {
+            return None;
+        }
+        let s = &mut self.slots[slot];
+        let old_rect = DamageRect::new(s.x, s.y, s.width, s.height);
+        if s.x == new_x && s.y == new_y {
+            return None;
+        }
+        s.x = new_x;
+        s.y = new_y;
+        let new_rect = DamageRect::new(s.x, s.y, s.width, s.height);
+        Some([old_rect, new_rect])
+    }
+
+    /// Restore `rect` from `backdrop` and blend all visible z-ordered surfaces
+    /// clipped to `rect`. Used by the kernel desktop compositor and host tests.
+    pub fn composite_damage_rect<'a>(
+        &self,
+        dst: &mut [u32],
+        dst_w: usize,
+        dst_h: usize,
+        backdrop: &[u32],
+        rect: DamageRect,
+        get_src: impl Fn(&SurfaceMeta) -> Option<&'a [u32]>,
+    ) {
+        let x0 = rect.x.max(0).min(dst_w as i32) as usize;
+        let y0 = rect.y.max(0).min(dst_h as i32) as usize;
+        let x1 = rect.x.saturating_add(rect.w as i32).max(0).min(dst_w as i32) as usize;
+        let y1 = rect.y.saturating_add(rect.h as i32).max(0).min(dst_h as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let row = py * dst_w;
+            dst[row + x0..row + x1].copy_from_slice(&backdrop[row + x0..row + x1]);
+        }
+        let mut order = [0usize; MAX_SURFACES];
+        let n = self.z_sorted(&mut order);
+        for &slot_idx in &order[..n] {
+            let s = &self.slots[slot_idx];
+            if s.width == 0 || s.height == 0 {
+                continue;
+            }
+            let srect = DamageRect::new(s.x, s.y, s.width, s.height);
+            if !srect.intersects(&rect) {
+                continue;
+            }
+            if let Some(src) = get_src(s) {
+                blend_surface_onto_backbuffer(
+                    dst,
+                    dst_w,
+                    dst_h,
+                    src,
+                    s.x,
+                    s.y,
+                    s.width as usize,
+                    s.height as usize,
+                    x0 as i32,
+                    y0 as i32,
+                    (x1 - x0) as i32,
+                    (y1 - y0) as i32,
+                );
+            }
+        }
+    }
+
     /// Topmost visible active surface containing screen point `(mx, my)`.
     pub fn hit_test(&self, mx: i32, my: i32) -> Option<usize> {
         let mut best: Option<(usize, u32)> = None;
@@ -514,19 +681,29 @@ pub fn blend_surface_onto_backbuffer(
         let sy = (py - surf_y) as usize;
         let dy = py as usize * dst_w;
         let srow = sy * surf_w;
-        for px in x0..x1 {
-            let sx = (px - surf_x) as usize;
-            let spx = src_bgra[srow + sx];
+        let sx0 = (x0 - surf_x) as usize;
+        let len = (x1 - x0) as usize;
+        let s_slice = &src_bgra[srow + sx0..srow + sx0 + len];
+        let d_slice = &mut dst[dy + x0 as usize..dy + x0 as usize + len];
+        // Fast path: opaque interior spans skip alpha blending math completely.
+        let mut i = 0;
+        while i < len {
+            let spx = s_slice[i];
             let a = spx >> 24;
-            if a == 0 {
-                continue;
-            }
-            let didx = dy + px as usize;
             if a == 255 {
-                dst[didx] = spx & 0x00FF_FFFF;
+                let start = i;
+                i += 1;
+                while i < len && (s_slice[i] >> 24) == 255 {
+                    i += 1;
+                }
+                for j in start..i {
+                    d_slice[j] = s_slice[j] & 0x00FF_FFFF;
+                }
+            } else if a == 0 {
+                i += 1;
             } else {
                 let inv = 255 - a;
-                let dpx = dst[didx];
+                let dpx = d_slice[i];
                 let sr = (spx >> 16) & 0xFF;
                 let sg = (spx >> 8) & 0xFF;
                 let sb = spx & 0xFF;
@@ -536,7 +713,8 @@ pub fn blend_surface_onto_backbuffer(
                 let or = (sr + ((dr * inv + 127) / 255)).min(255);
                 let og = (sg + ((dg * inv + 127) / 255)).min(255);
                 let ob = (sb + ((db * inv + 127) / 255)).min(255);
-                dst[didx] = (or << 16) | (og << 8) | ob;
+                d_slice[i] = (or << 16) | (og << 8) | ob;
+                i += 1;
             }
         }
     }
@@ -626,5 +804,58 @@ mod tests {
         let n = capture_backbuffer_region(&bb, 16, 16, 2, 2, 4, 4, &mut cap);
         assert_eq!(n, 64);
         assert_eq!(u32::from_le_bytes([cap[0], cap[1], cap[2], cap[3]]), 0xFFAA_BBCC);
+    }
+
+    #[test]
+    fn move_surface_restores_old_rect_no_trail() {
+        extern crate alloc;
+        let w = 512usize;
+        let h = 400usize;
+        let mut wallpaper = alloc::vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                wallpaper[y * w + x] = ((x as u32 & 0xFF) << 16) | ((y as u32 & 0xFF) << 8) | 0x42;
+            }
+        }
+        let mut fb = wallpaper.clone();
+        let surf_px = alloc::vec![0xFFEF_4444u32; 200 * 150];
+        let mut comp = SurfaceCompositor::new();
+        let slot = comp.alloc_slot().unwrap();
+        comp.slots[slot].x = 100;
+        comp.slots[slot].y = 100;
+        comp.slots[slot].width = 200;
+        comp.slots[slot].height = 150;
+
+        // Initial present at (100, 100, 200, 150).
+        comp.composite_damage_rect(
+            &mut fb,
+            w,
+            h,
+            &wallpaper,
+            DamageRect::new(100, 100, 200, 150),
+            |_| Some(&surf_px),
+        );
+        assert_eq!(fb[120 * w + 120], 0x00EF_4444);
+
+        // Move to (180, 140) and composite both resulting damage rects.
+        let rects = comp.move_surface(slot, 180, 140).expect("move_surface rects");
+        for r in rects {
+            comp.composite_damage_rect(&mut fb, w, h, &wallpaper, r, |_| Some(&surf_px));
+        }
+
+        // Every exposed pixel in old_rect \ new_rect MUST match the exact wallpaper pixel.
+        for y in 100..250 {
+            for x in 100..300 {
+                let in_new = (180..380).contains(&x) && (140..290).contains(&y);
+                let px = fb[y * w + x];
+                if in_new {
+                    assert_eq!(px, 0x00EF_4444, "new rect mismatch at ({x}, {y})");
+                } else {
+                    assert_eq!(px, wallpaper[y * w + x], "drag trail left at ({x}, {y})");
+                }
+            }
+        }
+        // Check uncovered pixels inside new_rect \ old_rect as well.
+        assert_eq!(fb[280 * w + 370], 0x00EF_4444);
     }
 }

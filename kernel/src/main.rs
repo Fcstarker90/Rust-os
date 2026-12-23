@@ -18122,6 +18122,11 @@ fn init_desktop_slint() -> ! {
     m3::DESKTOP_SURFACE_MODE.store(true, core::sync::atomic::Ordering::Release);
     let mut taskmon_pid: u32 = 0;
     let mut taskmon_drag: Option<(usize, i32, i32)> = None;
+    let mut taskmon_open_t0_us: u64 = 0;
+    let mut taskmon_first_present_logged = false;
+    let mut drag_frames: u64 = 0;
+    let mut drag_total_us: u64 = 0;
+    let mut drag_max_us: u64 = 0;
     // Cursor present-cost diagnostics: max frame cycles while moving,
     // logged every 300 moved frames and once on arrival
     // (`SLINT: cursor x=.. y=.. frame_cycles=..`) so center/edge/
@@ -18275,8 +18280,19 @@ fn init_desktop_slint() -> ! {
             }
             if edge.buttons & 1 == 0 && prev_btns & 1 != 0 {
                 if taskmon_drag.take().is_some() {
+                    if drag_frames > 0 {
+                        serial::write_str("COMP: drag done frames=");
+                        serial::write_u64_dec(drag_frames);
+                        serial::write_str(" avg_us=");
+                        serial::write_u64_dec(drag_total_us / drag_frames);
+                        serial::write_str(" max_us=");
+                        serial::write_u64_dec(drag_max_us);
+                        serial::write_str("\n");
+                        drag_frames = 0;
+                        drag_total_us = 0;
+                        drag_max_us = 0;
+                    }
                     prev_btns = edge.buttons;
-                    shell.request_redraw();
                     continue;
                 }
                 if hit_slot.is_some() {
@@ -18298,21 +18314,32 @@ fn init_desktop_slint() -> ! {
             snip_cur = cur;
         } else if let Some((slot, gx, gy)) = taskmon_drag {
             if cursor_moved {
+                // Pure kernel compositor move: zero Slint re-render and zero
+                // GPUI re-rasterization while dragging the titlebar.
+                let nx = (cur.0 - gx).clamp(0, (fb_w - 64).max(0));
+                let ny = (cur.1 - gy).clamp(0, (fb_h - 64).max(0));
                 unsafe {
-                    let s = &mut (*core::ptr::addr_of_mut!(m3::SURFACE_COMP)).slots[slot];
-                    if s.active {
-                        s.x = (cur.0 - gx).clamp(0, (fb_w - 64).max(0));
-                        s.y = (cur.1 - gy).clamp(0, (fb_h - 64).max(0));
+                    let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                    if let Some([old_r, new_r]) = comp.move_surface(slot, nx, ny) {
+                        m3::push_desktop_damage(old_r.x, old_r.y, old_r.w, old_r.h);
+                        m3::push_desktop_damage(new_r.x, new_r.y, new_r.w, new_r.h);
                     }
                 }
-                m3::SURFACE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
-                shell.request_redraw();
             }
         } else if cursor_moved {
-            if !shell.start_open() {
+            let over_surface = !shell.start_open()
+                && unsafe {
+                    (*core::ptr::addr_of!(m3::SURFACE_COMP))
+                        .hit_test(cur.0, cur.1)
+                        .is_some()
+                };
+            if over_surface {
+                // Cursor is inside a ring-3 surface: avoid triggering Slint
+                // hover re-renders underneath the window.
                 let _ = m3::route_ps2_mouse(cur.0, cur.1, prev_btns, prev_btns);
+            } else {
+                shell.pointer_moved(cur.0, cur.1);
             }
-            shell.pointer_moved(cur.0, cur.1);
         }
 
         // Keyboard ring -> Slint key events (chars + named keys).
@@ -18624,6 +18651,7 @@ fn init_desktop_slint() -> ! {
                     let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
                     for s in comp.slots.iter_mut() {
                         if s.active && s.owner_pid == reaped_pid {
+                            m3::push_desktop_damage(s.x, s.y, s.width, s.height);
                             if s.phys_base != 0 && s.page_count != 0 {
                                 let _ = alloc.free_frames(s.phys_base, s.page_count);
                             }
@@ -18633,6 +18661,8 @@ fn init_desktop_slint() -> ! {
                 }
                 taskmon_pid = 0;
                 taskmon_drag = None;
+                taskmon_open_t0_us = 0;
+                taskmon_first_present_logged = false;
                 shell.set_monitor_open(false);
                 shell.set_active_win(0);
                 shell.request_redraw();
@@ -18641,7 +18671,12 @@ fn init_desktop_slint() -> ! {
         }
 
         // Composite active ring-3 surfaces on top of desktop (under Start menu).
+        // Only touch rects that actually changed: Slint dirty rects that overlap
+        // a surface, plus explicit surface damage rects (old_rect & new_rect on
+        // move/resize/close, or dirty sub-rect on NtGdiPresentSurface).
         let surface_dirty = m3::SURFACE_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel);
+        let mut dmg_buf = [win32k::surface::DamageRect::new(0, 0, 0, 0); win32k::surface::DAMAGE_QUEUE_CAP];
+        let dmg_count = m3::drain_desktop_damage(&mut dmg_buf);
         let surfaces_visible = !shell.start_open()
             && unsafe {
                 (*core::ptr::addr_of!(m3::SURFACE_COMP))
@@ -18649,7 +18684,108 @@ fn init_desktop_slint() -> ! {
                     .iter()
                     .any(|s| s.active && s.phys_base != 0)
             };
-        if surfaces_visible && (world_dirty || surface_dirty || taskmon_drag.is_some()) {
+        let drag_t0_us = if taskmon_drag.is_some() && dmg_count > 0 {
+            m3::qpc_microseconds()
+        } else {
+            0
+        };
+        if dmg_count > 0 {
+            unsafe {
+                let comp = &*core::ptr::addr_of!(m3::SURFACE_COMP);
+                let mut order = [0usize; win32k::surface::MAX_SURFACES];
+                let n = if surfaces_visible {
+                    comp.z_sorted(&mut order)
+                } else {
+                    0
+                };
+                let mica = &*core::ptr::addr_of!(MICA_TINTED_SLINT);
+                let bb_u32 = core::slice::from_raw_parts_mut(
+                    sink.mem().as_mut_ptr() as *mut u32,
+                    fb_w as usize * fb_h as usize,
+                );
+                for &d in &dmg_buf[..dmg_count] {
+                    let x0 = d.x.clamp(0, fb_w);
+                    let y0 = d.y.clamp(0, fb_h);
+                    let x1 = d.x.saturating_add(d.w as i32).clamp(0, fb_w);
+                    let y1 = d.y.saturating_add(d.h as i32).clamp(0, fb_h);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let rw = (x1 - x0) as u32;
+                    let rh = (y1 - y0) as u32;
+                    let clip = win32k::ClipRect {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                    };
+                    // 1. Restore clean wallpaper into damaged rect.
+                    draw_wallpaper_rect(&mut sink, clip, fb_h);
+                    // 2. Re-composite existing Slint buffer (zero Slint re-render).
+                    shell_ui::composite_dirty(
+                        shell.buffer(),
+                        fb_info.width,
+                        fb_info.width,
+                        fb_info.height,
+                        sink.mem(),
+                        pitch,
+                        &[(x0, y0, rw, rh)],
+                        Some((mica, MICA_W as u32, MICA_H as u32)),
+                        Some((x0, y0, rw, rh)),
+                    );
+                    // 3. Blend all visible z-ordered ring-3 surfaces clipped to rect.
+                    for &slot_idx in &order[..n] {
+                        let s = &comp.slots[slot_idx];
+                        if !s.active || s.phys_base == 0 || s.width == 0 || s.height == 0 {
+                            continue;
+                        }
+                        let srect = win32k::surface::DamageRect::new(s.x, s.y, s.width, s.height);
+                        if !srect.intersects(&win32k::surface::DamageRect::new(x0, y0, rw, rh)) {
+                            continue;
+                        }
+                        let src = core::slice::from_raw_parts(
+                            phys_to_va(s.phys_base) as *const u32,
+                            (s.width as usize) * (s.height as usize),
+                        );
+                        win32k::surface::blend_surface_onto_backbuffer(
+                            bb_u32,
+                            fb_w as usize,
+                            fb_h as usize,
+                            src,
+                            s.x,
+                            s.y,
+                            s.width as usize,
+                            s.height as usize,
+                            x0,
+                            y0,
+                            x1 - x0,
+                            y1 - y0,
+                        );
+                    }
+                    // 4. Flush only this damaged rect to GOP.
+                    win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, clip);
+                }
+            }
+            if taskmon_pid != 0 && !taskmon_first_present_logged && taskmon_open_t0_us != 0 {
+                taskmon_first_present_logged = true;
+                let dt_ms = m3::qpc_microseconds().saturating_sub(taskmon_open_t0_us) / 1000;
+                serial::write_str("COMP: taskmon open->present ms=");
+                serial::write_u64_dec(dt_ms);
+                serial::write_str("\n");
+            }
+            if drag_t0_us != 0 {
+                let dt_us = m3::qpc_microseconds().saturating_sub(drag_t0_us);
+                drag_frames += 1;
+                drag_total_us += dt_us;
+                if dt_us > drag_max_us {
+                    drag_max_us = dt_us;
+                }
+            }
+        }
+        // If Slint emitted dirty rects that overlap a visible ring-3 surface
+        // (e.g. closing Start menu or taskbar update), re-blend only the
+        // overlapping region without touching clean non-overlapping surfaces.
+        if world_dirty && surfaces_visible {
             unsafe {
                 let comp = &*core::ptr::addr_of!(m3::SURFACE_COMP);
                 let mut order = [0usize; win32k::surface::MAX_SURFACES];
@@ -18658,43 +18794,48 @@ fn init_desktop_slint() -> ! {
                     sink.mem().as_mut_ptr() as *mut u32,
                     fb_w as usize * fb_h as usize,
                 );
-                for &slot_idx in &order[..n] {
-                    let s = &comp.slots[slot_idx];
-                    if !s.active || s.phys_base == 0 || s.width == 0 || s.height == 0 {
-                        continue;
+                for r in &out.rects[..out.count] {
+                    let dr = win32k::surface::DamageRect::new(r.0, r.1, r.2, r.3);
+                    let mut touched = false;
+                    for &slot_idx in &order[..n] {
+                        let s = &comp.slots[slot_idx];
+                        if !s.active || s.phys_base == 0 || s.width == 0 || s.height == 0 {
+                            continue;
+                        }
+                        let srect = win32k::surface::DamageRect::new(s.x, s.y, s.width, s.height);
+                        if !srect.intersects(&dr) {
+                            continue;
+                        }
+                        touched = true;
+                        let src = core::slice::from_raw_parts(
+                            phys_to_va(s.phys_base) as *const u32,
+                            (s.width as usize) * (s.height as usize),
+                        );
+                        win32k::surface::blend_surface_onto_backbuffer(
+                            bb_u32,
+                            fb_w as usize,
+                            fb_h as usize,
+                            src,
+                            s.x,
+                            s.y,
+                            s.width as usize,
+                            s.height as usize,
+                            r.0,
+                            r.1,
+                            r.2 as i32,
+                            r.3 as i32,
+                        );
                     }
-                    let src = core::slice::from_raw_parts(
-                        phys_to_va(s.phys_base) as *const u32,
-                        (s.width as usize) * (s.height as usize),
-                    );
-                    win32k::surface::blend_surface_onto_backbuffer(
-                        bb_u32,
-                        fb_w as usize,
-                        fb_h as usize,
-                        src,
-                        s.x,
-                        s.y,
-                        s.width as usize,
-                        s.height as usize,
-                        0,
-                        0,
-                        fb_w,
-                        fb_h,
-                    );
-                    let sx0 = s.x.clamp(0, fb_w);
-                    let sy0 = s.y.clamp(0, fb_h);
-                    let sx1 = (s.x + s.width as i32).clamp(0, fb_w);
-                    let sy1 = (s.y + s.height as i32).clamp(0, fb_h);
-                    if sx1 > sx0 && sy1 > sy0 {
+                    if touched {
                         win32k::copy_damage_to_framebuffer(
                             &mut fb_mem,
                             sink.mem(),
                             &fb_info,
                             win32k::ClipRect {
-                                x: sx0,
-                                y: sy0,
-                                w: sx1 - sx0,
-                                h: sy1 - sy0,
+                                x: r.0,
+                                y: r.1,
+                                w: r.2 as i32,
+                                h: r.3 as i32,
                             },
                         );
                     }
@@ -18702,7 +18843,7 @@ fn init_desktop_slint() -> ! {
             }
         }
 
-        if world_dirty || surface_dirty || cursor_moved {
+        if world_dirty || surface_dirty || dmg_count > 0 || cursor_moved {
             save_cursor_patch(&mut sink, cur.0, cur.1, fb_w, fb_h);
             patch_valid = true;
             win32k::draw_cursor(&mut sink, cur.0, cur.1);
@@ -19022,6 +19163,8 @@ fn init_desktop_slint() -> ! {
                         ) {
                             Ok((_h, pid)) => {
                                 taskmon_pid = pid;
+                                taskmon_open_t0_us = m3::qpc_microseconds();
+                                taskmon_first_present_logged = false;
                                 shell.set_active_win(3);
                                 shell.set_monitor_open(true);
                                 shell.set_monitor_min(false);
