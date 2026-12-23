@@ -780,6 +780,9 @@ get_system_info:                      ; (lpSystemInfo)
 get_system_time_precise_as_file_time: ; (&lpSystemTime) -> SSDT 53, BOOL
     SYSCALL_BOOL 53
 
+global_memory_status_ex:              ; (LPMEMORYSTATUSEX) -> SSDT 74, BOOL
+    SYSCALL_BOOL 74
+
 heap_alloc:                           ; (heap, flags, bytes) via SSDT 0
     sub rsp, 0x40
     mov rax, r8

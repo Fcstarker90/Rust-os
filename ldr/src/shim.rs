@@ -939,7 +939,7 @@ pub fn kernel32_extra_exports() -> Vec<ExportSpec> {
     e("GlobalAlloc", Null),
     e("GlobalFree", Null),
     e("GlobalLock", Null),
-    e("GlobalMemoryStatusEx", Null),
+    e("GlobalMemoryStatusEx", Body(bodies::global_memory_status_ex)),
     e("GlobalUnlock", Null),
     e("IsProcessCritical", Null),
     e("IsProcessorFeaturePresent", Null),

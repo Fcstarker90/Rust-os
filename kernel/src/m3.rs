@@ -541,6 +541,10 @@ pub fn format_system_process_info(
 // ---------------------------------------------------------------------------
 
 pub static mut SURFACE_COMP: SurfaceCompositor = SurfaceCompositor::new();
+pub static DESKTOP_SURFACE_MODE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+pub static SURFACE_DIRTY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static BB_PTR: AtomicU64 = AtomicU64::new(0);
 static GOP_PTR: AtomicU64 = AtomicU64::new(0);
 static GOP_PITCH: AtomicU64 = AtomicU64::new(0);
@@ -572,6 +576,11 @@ pub fn composite_and_present_dirty(
     dirty_w: u32,
     dirty_h: u32,
 ) {
+    if DESKTOP_SURFACE_MODE.load(Ordering::Acquire) {
+        // Unified desktop compositor owns wallpaper/Slint/surface/cursor z-order.
+        SURFACE_DIRTY.store(true, Ordering::Release);
+        return;
+    }
     let bb_raw = BB_PTR.load(Ordering::Acquire);
     let gop_raw = GOP_PTR.load(Ordering::Acquire);
     let w = FB_W.load(Ordering::Acquire) as usize;

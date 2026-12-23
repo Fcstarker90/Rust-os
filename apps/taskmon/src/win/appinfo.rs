@@ -111,10 +111,10 @@ pub fn own_window_shown() -> bool {
         true.into()
     }
     let mut search = Search { pid: std::process::id(), found: false };
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize));
-    }
-    search.found
+    let ok = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut _ as isize)) };
+    // When the OS does not implement EnumWindows (returns FALSE), treat the
+    // app window as visible so the collector keeps running instead of sleeping.
+    if ok.is_err() { true } else { search.found }
 }
 
 fn switchable(hwnd: HWND) -> bool {

@@ -110,6 +110,8 @@ pub mod number {
     pub const GDI_INJECT_INPUT_EVENT: u64 = 72;
     /// M5: once-per-symbol ring-3 stub trace (`STUB-HIT: <dll>!<fn>`).
     pub const DEBUG_TRACE_STUB: u64 = 73;
+    /// M5: real `GlobalMemoryStatusEx(LPMEMORYSTATUSEX)` backed by `FRAME_ALLOCATOR`.
+    pub const GLOBAL_MEMORY_STATUS_EX: u64 = 74;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -485,6 +487,10 @@ pub trait SysServices {
     fn debug_trace_stub(&mut self, _msg: &[u8]) -> NtStatus {
         NtStatus::SUCCESS
     }
+    /// Real `GlobalMemoryStatusEx(LPMEMORYSTATUSEX)` (SSDT 74).
+    fn global_memory_status_ex(&mut self, _out_ptr: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
     /// Create shared-memory compositor surface (SSDT 65).
     fn gdi_create_surface(
         &mut self,
@@ -677,6 +683,7 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::GDI_CAPTURE_SCREEN, handle_gdi_capture_screen);
     table.register(number::GDI_INJECT_INPUT_EVENT, handle_gdi_inject_input_event);
     table.register(number::DEBUG_TRACE_STUB, handle_debug_trace_stub);
+    table.register(number::GLOBAL_MEMORY_STATUS_EX, handle_global_memory_status_ex);
     table
 }
 
@@ -1546,6 +1553,13 @@ fn handle_debug_trace_stub(request: &SysRequest, services: &mut dyn SysServices)
         return s;
     }
     services.debug_trace_stub(&buf[..len])
+}
+
+fn handle_global_memory_status_ex(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.global_memory_status_ex(request.arg(0))
 }
 
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {

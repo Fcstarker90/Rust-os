@@ -334,7 +334,17 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                 for quad in &scene.quads[range] {
                     let clip = full.intersect(Clip::from_bounds(quad.content_mask.bounds));
                     let bounds = bounds_of(quad.bounds);
+                    if bounds.2 <= 0.0 || bounds.3 <= 0.0 {
+                        continue;
+                    }
                     let radii = radii_of(quad.corner_radii);
+                    let has_radius =
+                        radii.0 > 0.0 || radii.1 > 0.0 || radii.2 > 0.0 || radii.3 > 0.0;
+                    // Guard near-zero-width rounded pills (e.g. 0.0% CPU heat bar)
+                    // so clipped edge pixels do not render as stray vertical ticks.
+                    if has_radius && (bounds.2 < 2.0 || bounds.3 < 2.0) {
+                        continue;
+                    }
                     let bw = quad.border_widths;
                     let border_w = bw.top.0.max(bw.right.0).max(bw.bottom.0).max(bw.left.0);
                     let border_color = hsla_to_rgba(quad.border_color);
@@ -352,10 +362,12 @@ pub fn render_scene(scene: &Scene, atlas: &CpuAtlas, pixels: &mut [u32], width: 
                             bounds.2 - bw.left.0 - bw.right.0,
                             bounds.3 - bw.top.0 - bw.bottom.0,
                         );
-                        let kind = background_kind(&quad.background);
-                        canvas.fill_rounded(inner, inset_radii, clip, &|x, y| {
-                            gradient_color(&kind, inner, x, y)
-                        });
+                        if inner.2 > 0.0 && inner.3 > 0.0 {
+                            let kind = background_kind(&quad.background);
+                            canvas.fill_rounded(inner, inset_radii, clip, &|x, y| {
+                                gradient_color(&kind, inner, x, y)
+                            });
+                        }
                     } else {
                         let kind = background_kind(&quad.background);
                         canvas.fill_rounded(bounds, radii, clip, &|x, y| {

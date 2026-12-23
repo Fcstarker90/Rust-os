@@ -1058,6 +1058,7 @@ unsafe fn scheduler_ctx(id: ke::ThreadId) -> *mut ke::context::KernelContext {
     // SAFETY: per fn invariants.
     unsafe {
         match id.to_u32() {
+            1 => core::ptr::addr_of_mut!(MAIN_CONTEXT),
             7 => match &mut *core::ptr::addr_of_mut!(SHELL_THREAD) {
                 Some(t) => &mut t.context as *mut _,
                 None => core::ptr::null_mut(),
@@ -1276,6 +1277,8 @@ extern "C" fn kernel_tick_hook() {
                 // armed before the switch (delivery stack + peer exit).
                 if matches!(to.to_u32(), 101 | 102 | 201 | 202 | 512..=535) {
                     arm_user_resume(to.to_u32());
+                } else if to.to_u32() == 1 {
+                    CURRENT_USER_ID.store(0, core::sync::atomic::Ordering::Relaxed);
                 }
                 ke::context::context_switch_from_irq(old, new);
                 return;
@@ -1350,7 +1353,7 @@ fn init_ke_ps(lapic_base: u64) {
     unsafe {
         let scheduler = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         scheduler
-            .add_thread(ke::ThreadId(1), 8, true)
+            .add_thread(ke::ThreadId(1), 16, true)
             .expect("scheduler main thread");
         scheduler
             .add_thread(ke::ThreadId(2), 8, true)
@@ -3377,11 +3380,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 return ntabi::NtStatus::INSUFFICIENT_RESOURCES;
             };
             let root = current_user_cr3();
-            if root == 0 || M2_PEB_VA.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            let has_proc = find_proc_slot_by_cr3(root).is_some();
+            if root == 0 || (!has_proc && M2_PEB_VA.load(core::sync::atomic::Ordering::Relaxed) == 0)
+            {
                 return ntabi::NtStatus::NOT_SUPPORTED;
             }
             // User stack: demand-paged reservation (no eager frames).
-            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let regions = active_vm_regions_mut();
             let (stack_base, stack_sz) = match regions.alloc(
                 None,
                 stack_size,
@@ -3993,12 +3998,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
         use ldr::VaMem as _;
         let path_str = core::str::from_utf8(path_bytes)
             .map_err(|_| ntabi::NtStatus::INVALID_PARAMETER)?;
-        // Strip leading "C:\" / "\" for FAT32 lookup.
+        // Strip leading "C:\" / "\" and normalize '\' -> '/' for FAT32 lookup.
         let clean = path_str
             .trim_start_matches("C:\\")
             .trim_start_matches("c:\\")
             .trim_start_matches('\\')
             .trim_start_matches('/');
+        let mut clean_norm = alloc::string::String::with_capacity(clean.len());
+        for ch in clean.chars() {
+            clean_norm.push(if ch == '\\' { '/' } else { ch });
+        }
+        let clean = clean_norm.as_str();
         if clean.is_empty() {
             return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
         }
@@ -4245,6 +4255,23 @@ impl nt::ssdt::SysServices for KernelSysServices {
             )?;
             (*core::ptr::addr_of_mut!(PROC_VM_REGIONS))[pslot] = Some(regions);
             (*core::ptr::addr_of_mut!(PROC_FRAME_LOGS))[pslot] = Some(flog);
+            // Ensure `current_user_cr3()`, `create_thread_ex`, and worker thread
+            // returns (`M2_EXIT_THREAD_VA`) work for asynchronously spawned processes.
+            ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
+            M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
+            if let Some((_, k32_base, k32_info)) = images.iter().find(|(d, _, _)| *d == "kernel32.dll") {
+                let mut mem = KernelVaMem {
+                    mapper: mm::Mapper::new(root),
+                };
+                if let Ok(Some(exit_va)) = ldr::find_export(
+                    &mut mem,
+                    *k32_base,
+                    k32_info.directories[ldr::pe::img::DIRECTORY_EXPORT],
+                    "ExitThread",
+                ) {
+                    M2_EXIT_THREAD_VA.store(exit_va, core::sync::atomic::Ordering::Release);
+                }
+            }
             let slot_ref = &mut (*core::ptr::addr_of_mut!(M2_THREADS))[tidx];
             *slot_ref = Some(thread);
             let tref = slot_ref.as_mut().unwrap();
@@ -4908,6 +4935,39 @@ impl nt::ssdt::SysServices for KernelSysServices {
             serial::write_str("\n");
         }
         ntabi::NtStatus::SUCCESS
+    }
+
+    fn global_memory_status_ex(&mut self, out_ptr: u64) -> ntabi::NtStatus {
+        if out_ptr == 0 {
+            return ntabi::NtStatus::INVALID_PARAMETER;
+        }
+        let (free_frames, total_frames) = unsafe {
+            let st = (*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+            (st.free_frames, st.total_frames)
+        };
+        let total_phys = total_frames.saturating_mul(4096);
+        let avail_phys = free_frames.saturating_mul(4096);
+        let used_phys = total_phys.saturating_sub(avail_phys);
+        let load = if total_phys > 0 {
+            ((used_phys.saturating_mul(100)) / total_phys).min(100) as u32
+        } else {
+            0
+        };
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&64u32.to_le_bytes()); // dwLength
+        buf[4..8].copy_from_slice(&load.to_le_bytes()); // dwMemoryLoad
+        buf[8..16].copy_from_slice(&total_phys.to_le_bytes()); // ullTotalPhys
+        buf[16..24].copy_from_slice(&avail_phys.to_le_bytes()); // ullAvailPhys
+        buf[24..32].copy_from_slice(&total_phys.to_le_bytes()); // ullTotalPageFile
+        buf[32..40].copy_from_slice(&avail_phys.to_le_bytes()); // ullAvailPageFile
+        let total_va: u64 = 0x0000_7FFF_FFFF_0000;
+        buf[40..48].copy_from_slice(&total_va.to_le_bytes()); // ullTotalVirtual
+        buf[48..56].copy_from_slice(&(total_va / 2).to_le_bytes()); // ullAvailVirtual
+        // ullAvailExtendedVirtual @ 56 = 0
+        match nt::probe::copy_to_user(self.user_mem(), out_ptr, &buf) {
+            Ok(()) => ntabi::NtStatus::SUCCESS,
+            Err(s) => s,
+        }
     }
 
     fn local_time_parts(&mut self) -> (u16, u16, u16, u16, u16, u16) {
@@ -5764,7 +5824,7 @@ fn switch_to_ready_peer() -> bool {
     unsafe {
         let cur = current_sched_id();
         let peer = [
-            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
+            1u32, 101, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
             527, 528, 529, 530, 531, 532, 533, 534, 535, 1000, 1001, 1002, 1003, 1004, 1005, 1006,
             1007,
         ]
@@ -5783,13 +5843,17 @@ fn switch_to_ready_peer() -> bool {
         if sched.switch_to(ke::ThreadId(peer)).is_err() {
             return false;
         }
-        arm_user_resume(peer);
+        if peer >= 100 {
+            arm_user_resume(peer);
+            CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            CURRENT_USER_ID.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         let old = scheduler_ctx(ke::ThreadId(cur));
         let new = scheduler_ctx(ke::ThreadId(peer));
         if old.is_null() || new.is_null() || old == new {
             return false;
         }
-        CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
         ke::context::context_switch(old, new);
         true
     }
@@ -5800,7 +5864,7 @@ fn switch_to_ready_peer_locked(cur: u32) -> bool {
     // SAFETY: statics; caller holds cli (wait_on_address).
     unsafe {
         let peer = [
-            101u32, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
+            1u32, 101, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526,
             527, 528, 529, 530, 531, 532, 533, 534, 535, 1000, 1001, 1002, 1003, 1004, 1005, 1006,
             1007,
         ]
@@ -5819,13 +5883,17 @@ fn switch_to_ready_peer_locked(cur: u32) -> bool {
         if sched.switch_to(ke::ThreadId(peer)).is_err() {
             return false;
         }
-        arm_user_resume(peer);
+        if peer >= 100 {
+            arm_user_resume(peer);
+            CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            CURRENT_USER_ID.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         let old = scheduler_ctx(ke::ThreadId(cur));
         let new = scheduler_ctx(ke::ThreadId(peer));
         if old.is_null() || new.is_null() || old == new {
             return false;
         }
-        CURRENT_USER_ID.store(peer, core::sync::atomic::Ordering::Relaxed);
         ke::context::context_switch(old, new);
         true
     }
@@ -8821,6 +8889,20 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         let user_ctx = &mut user_thread.context as *mut ke::context::KernelContext;
         ke::context::context_switch(core::ptr::addr_of_mut!(MAIN_CONTEXT), user_ctx);
         m3::mark_process_exited(m2_pid, 0);
+        // Reclaim any compositor surfaces left open by the exiting process
+        // (e.g. boot smoke window) so they never bleed into the desktop.
+        {
+            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+            let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+            for s in comp.slots.iter_mut() {
+                if s.active && s.owner_pid == m2_pid {
+                    if s.phys_base != 0 && s.page_count != 0 {
+                        let _ = alloc.free_frames(s.phys_base, s.page_count);
+                    }
+                    *s = win32k::surface::SurfaceMeta::empty();
+                }
+            }
+        }
         m3::ACTIVE_PID.store(4, core::sync::atomic::Ordering::Release);
         serial::write_str(tag);
         serial::write_str(": returned to kernel after std process termination\n");
@@ -18026,6 +18108,10 @@ fn init_desktop_slint() -> ! {
     let mut first_frame = false;
     let mut last_clock_tick: u64 = u64::MAX;
     let mut last_telemetry: u64 = 0;
+    // Unified desktop + ring-3 surface compositor state (async TASKMON.EXE).
+    m3::DESKTOP_SURFACE_MODE.store(true, core::sync::atomic::Ordering::Release);
+    let mut taskmon_pid: u32 = 0;
+    let mut taskmon_drag: Option<(usize, i32, i32)> = None;
     // Cursor present-cost diagnostics: max frame cycles while moving,
     // logged every 300 moved frames and once on arrival
     // (`SLINT: cursor x=.. y=.. frame_cycles=..`) so center/edge/
@@ -18142,7 +18228,34 @@ fn init_desktop_slint() -> ! {
                 prev_btns = edge.buttons;
                 continue;
             }
+            // Route clicks to z-ordered ring-3 surfaces first when Start is closed.
+            let start_open = shell.start_open();
+            let hit_slot = if !start_open {
+                unsafe { (*core::ptr::addr_of!(m3::SURFACE_COMP)).hit_test(edge.x, edge.y) }
+            } else {
+                None
+            };
             if edge.buttons & 1 != 0 && prev_btns & 1 == 0 {
+                if let Some(slot) = hit_slot {
+                    let (sx, sy, sw) = unsafe {
+                        let s = &(*core::ptr::addr_of!(m3::SURFACE_COMP)).slots[slot];
+                        (s.x, s.y, s.width as i32)
+                    };
+                    let lx = edge.x - sx;
+                    let ly = edge.y - sy;
+                    if ly >= 0 && ly < 36 && lx >= 0 && lx < sw.saturating_sub(130) {
+                        taskmon_drag = Some((slot, lx, ly));
+                        unsafe {
+                            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                            comp.focused = Some(slot);
+                            comp.raise_to_top(slot);
+                        }
+                    } else {
+                        let _ = m3::route_ps2_mouse(edge.x, edge.y, edge.buttons, prev_btns);
+                    }
+                    prev_btns = edge.buttons;
+                    continue;
+                }
                 serial::write_str("SLINT: ptr down x=");
                 serial::write_u64_dec(edge.x.max(0) as u64);
                 serial::write_str(" y=");
@@ -18151,6 +18264,16 @@ fn init_desktop_slint() -> ! {
                 shell.pointer_pressed(edge.x, edge.y);
             }
             if edge.buttons & 1 == 0 && prev_btns & 1 != 0 {
+                if taskmon_drag.take().is_some() {
+                    prev_btns = edge.buttons;
+                    shell.request_redraw();
+                    continue;
+                }
+                if hit_slot.is_some() {
+                    let _ = m3::route_ps2_mouse(edge.x, edge.y, edge.buttons, prev_btns);
+                    prev_btns = edge.buttons;
+                    continue;
+                }
                 serial::write_str("SLINT: ptr up x=");
                 serial::write_u64_dec(edge.x.max(0) as u64);
                 serial::write_str(" y=");
@@ -18163,7 +18286,22 @@ fn init_desktop_slint() -> ! {
         let cursor_moved = cur != prev_pos;
         if snip_active {
             snip_cur = cur;
+        } else if let Some((slot, gx, gy)) = taskmon_drag {
+            if cursor_moved {
+                unsafe {
+                    let s = &mut (*core::ptr::addr_of_mut!(m3::SURFACE_COMP)).slots[slot];
+                    if s.active {
+                        s.x = (cur.0 - gx).clamp(0, (fb_w - 64).max(0));
+                        s.y = (cur.1 - gy).clamp(0, (fb_h - 64).max(0));
+                    }
+                }
+                m3::SURFACE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
+                shell.request_redraw();
+            }
         } else if cursor_moved {
+            if !shell.start_open() {
+                let _ = m3::route_ps2_mouse(cur.0, cur.1, prev_btns, prev_btns);
+            }
             shell.pointer_moved(cur.0, cur.1);
         }
 
@@ -18462,7 +18600,99 @@ fn init_desktop_slint() -> ! {
             win32k::copy_damage_to_framebuffer(&mut fb_mem, sink.mem(), &fb_info, full);
         }
 
-        if world_dirty || cursor_moved {
+        // Reap async Task Monitor cleanly if it exited.
+        if taskmon_pid != 0 {
+            let alive = unsafe {
+                (*core::ptr::addr_of!(m3::PROCESS_TABLE))
+                    .iter()
+                    .any(|p| p.pid == taskmon_pid && p.active && !p.exited)
+            };
+            if !alive {
+                let reaped_pid = taskmon_pid;
+                unsafe {
+                    let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                    let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+                    for s in comp.slots.iter_mut() {
+                        if s.active && s.owner_pid == reaped_pid {
+                            if s.phys_base != 0 && s.page_count != 0 {
+                                let _ = alloc.free_frames(s.phys_base, s.page_count);
+                            }
+                            *s = win32k::surface::SurfaceMeta::empty();
+                        }
+                    }
+                }
+                taskmon_pid = 0;
+                taskmon_drag = None;
+                shell.set_monitor_open(false);
+                shell.set_active_win(0);
+                shell.request_redraw();
+                serial::write_str("M5-TASKMON: exited cleanly; desktop dot cleared\n");
+            }
+        }
+
+        // Composite active ring-3 surfaces on top of desktop (under Start menu).
+        let surface_dirty = m3::SURFACE_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel);
+        let surfaces_visible = !shell.start_open()
+            && unsafe {
+                (*core::ptr::addr_of!(m3::SURFACE_COMP))
+                    .slots
+                    .iter()
+                    .any(|s| s.active && s.phys_base != 0)
+            };
+        if surfaces_visible && (world_dirty || surface_dirty || taskmon_drag.is_some()) {
+            unsafe {
+                let comp = &*core::ptr::addr_of!(m3::SURFACE_COMP);
+                let mut order = [0usize; win32k::surface::MAX_SURFACES];
+                let n = comp.z_sorted(&mut order);
+                let bb_u32 = core::slice::from_raw_parts_mut(
+                    sink.mem().as_mut_ptr() as *mut u32,
+                    fb_w as usize * fb_h as usize,
+                );
+                for &slot_idx in &order[..n] {
+                    let s = &comp.slots[slot_idx];
+                    if !s.active || s.phys_base == 0 || s.width == 0 || s.height == 0 {
+                        continue;
+                    }
+                    let src = core::slice::from_raw_parts(
+                        phys_to_va(s.phys_base) as *const u32,
+                        (s.width as usize) * (s.height as usize),
+                    );
+                    win32k::surface::blend_surface_onto_backbuffer(
+                        bb_u32,
+                        fb_w as usize,
+                        fb_h as usize,
+                        src,
+                        s.x,
+                        s.y,
+                        s.width as usize,
+                        s.height as usize,
+                        0,
+                        0,
+                        fb_w,
+                        fb_h,
+                    );
+                    let sx0 = s.x.clamp(0, fb_w);
+                    let sy0 = s.y.clamp(0, fb_h);
+                    let sx1 = (s.x + s.width as i32).clamp(0, fb_w);
+                    let sy1 = (s.y + s.height as i32).clamp(0, fb_h);
+                    if sx1 > sx0 && sy1 > sy0 {
+                        win32k::copy_damage_to_framebuffer(
+                            &mut fb_mem,
+                            sink.mem(),
+                            &fb_info,
+                            win32k::ClipRect {
+                                x: sx0,
+                                y: sy0,
+                                w: sx1 - sx0,
+                                h: sy1 - sy0,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        if world_dirty || surface_dirty || cursor_moved {
             save_cursor_patch(&mut sink, cur.0, cur.1, fb_w, fb_h);
             patch_valid = true;
             win32k::draw_cursor(&mut sink, cur.0, cur.1);
@@ -18755,15 +18985,47 @@ fn init_desktop_slint() -> ! {
                     shell.set_term_status("C:\\ · exit 0");
                 }
                 "monitor" | "taskmgr" | "network" => {
-                    shell.set_active_win(3);
-                    shell.set_monitor_open(true);
-                    shell.set_monitor_min(false);
-                    DESKTOP_SURFACE_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
-                    launch_taskmon_exe();
-                    DESKTOP_SURFACE_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
-                    shell.set_monitor_open(false);
-                    shell.set_active_win(0);
-                    shell.request_redraw();
+                    if taskmon_pid != 0 {
+                        // Already running: raise & focus its surface.
+                        unsafe {
+                            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                            if let Some(slot) = comp
+                                .slots
+                                .iter()
+                                .position(|s| s.active && s.owner_pid == taskmon_pid)
+                            {
+                                comp.focused = Some(slot);
+                                comp.raise_to_top(slot);
+                            }
+                        }
+                        shell.set_active_win(3);
+                        shell.set_monitor_open(true);
+                        shell.set_monitor_min(false);
+                        m3::SURFACE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
+                    } else {
+                        let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
+                        match nt::ssdt::SysServices::create_user_process(
+                            svc,
+                            b"C:\\SYSTEM\\TASKMON.EXE",
+                            b"",
+                            0,
+                        ) {
+                            Ok((_h, pid)) => {
+                                taskmon_pid = pid;
+                                shell.set_active_win(3);
+                                shell.set_monitor_open(true);
+                                shell.set_monitor_min(false);
+                                serial::write_str("M5-TASKMON: spawned async pid=");
+                                serial::write_u64_dec(pid as u64);
+                                serial::write_str("\n");
+                            }
+                            Err(st) => {
+                                serial::write_str("M5-TASKMON: async spawn failed status=0x");
+                                serial::write_u64_hex(st.to_u32() as u64);
+                                serial::write_str("\n");
+                            }
+                        }
+                    }
                 }
                 "notepad" => {
                     shell.set_active_win(4);
@@ -18853,6 +19115,9 @@ fn init_desktop_slint() -> ! {
         }
 
         prev_pos = cur;
+        if taskmon_pid != 0 {
+            let _ = switch_to_ready_peer();
+        }
         core::hint::spin_loop();
     }
 }

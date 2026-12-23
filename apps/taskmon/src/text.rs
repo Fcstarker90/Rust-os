@@ -7,9 +7,9 @@ use crate::win::process::Priority;
 pub fn app_name() -> &'static str {
     "Task Monitor"
 }
-/// The name in the title bar, as rustyfiles writes its own there: lower case.
+/// The name in the title bar.
 pub fn app_wordmark() -> &'static str {
-    "taskmon"
+    "Task Monitor"
 }
 
 // Pages
