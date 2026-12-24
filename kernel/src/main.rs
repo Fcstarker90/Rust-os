@@ -6179,14 +6179,24 @@ impl nt::ssdt::SysServices for KernelSysServices {
 
             // 2. BFS stream-load requested DLL + any missing transitive deps.
             let mut flog = FrameLog::new();
-            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let regions = active_vm_regions_mut();
             let Some(primary_path) = find_dll_83_path(&req_norm) else {
                 serial::write_str("LDR-RUNTIME-MISS: ");
                 serial::write_str(&req_norm);
                 serial::write_str("\n");
                 return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
             };
-            let primary_img = load_pe_streaming_fat32(root, &primary_path, &mut flog, regions)?;
+            let primary_img = match load_pe_streaming_fat32(root, &primary_path, &mut flog, regions) {
+                Ok(img) => img,
+                Err(st) => {
+                    serial::write_str("LDR-RUNTIME-ERR: ");
+                    serial::write_str(&req_norm);
+                    serial::write_str(" st=0x");
+                    serial::write_u64_hex(st.to_u32() as u64);
+                    serial::write_str("\n");
+                    return Err(st);
+                }
+            };
             let primary_base = primary_img.base;
             let first_new_idx = mods.len();
             mods.push(RtMod {

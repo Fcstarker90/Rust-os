@@ -337,16 +337,20 @@ static uint64_t g_self_base = 0;
 #define BUILTIN_WINPROC_ENC(fnid) (((uint64_t)(fnid)) | (0xFFFFull << 16))
 #define IS_BUILTIN_PROC(p) (((p) >> 16) == 0xFFFFull)
 typedef int64_t (*WINPROC_FN)(HWND, uint32_t, uint64_t, int64_t);
+static int g_wndproc_depth = 0;
 static int64_t call_wndproc(uint64_t proc, HWND hwnd, uint32_t msg, uint64_t w, int64_t l, int ansi) {
-    if (!proc) return 0;
+    if (!proc || g_wndproc_depth >= 16) return 0;
+    uint64_t target = proc;
     if (IS_BUILTIN_PROC(proc)) {
         uint32_t fnid = (uint32_t)(proc & 0xFFFF);
         if (fnid >= 17) return 0;
-        uint64_t fn = ansi ? g_builtin_a[fnid] : g_builtin_w[fnid];
-        if (!fn) return 0;
-        return ((WINPROC_FN)fn)(hwnd, msg, w, l);
+        target = ansi ? g_builtin_a[fnid] : g_builtin_w[fnid];
+        if (!target) return 0;
     }
-    return ((WINPROC_FN)proc)(hwnd, msg, w, l);
+    g_wndproc_depth++;
+    int64_t r = ((WINPROC_FN)target)(hwnd, msg, w, l);
+    g_wndproc_depth--;
+    return r;
 }
 static void store_class_entry(uint16_t atom, const WCHAR *name, uint16_t name_len_bytes,
                               uint64_t wndproc, const uint8_t *wc) {
@@ -466,6 +470,36 @@ static GDI_OBJ *find_obj(HANDLE h) {
     return o->used ? o : NULL;
 }
 
+typedef struct _GDI_HANDLE_ENTRY_MIN {
+    uint64_t Object;
+    uint32_t Owner;
+    uint16_t Unique;
+    uint8_t  Type;
+    uint8_t  Flags;
+    uint64_t UserPointer;
+} GDI_HANDLE_ENTRY_MIN;
+_Static_assert(sizeof(GDI_HANDLE_ENTRY_MIN) == 24, "GDI_HANDLE_ENTRY size");
+
+static GDI_HANDLE_ENTRY_MIN g_gdi_table[0x10000];
+
+static inline uint8_t gdi_type_to_nt(uint32_t t) {
+    if (t == GDI_TYPE_BRUSH)  return 0x10; /* NTGDI_OBJ_BRUSH */
+    if (t == GDI_TYPE_PEN)    return 0x30; /* NTGDI_OBJ_PEN */
+    if (t == GDI_TYPE_FONT)   return 0x0A; /* NTGDI_OBJ_FONT */
+    if (t == GDI_TYPE_BITMAP) return 0x09; /* NTGDI_OBJ_BITMAP */
+    return 0x04; /* NTGDI_OBJ_REGION / fallback */
+}
+
+static inline void register_gdi_table_entry(uint64_t h, uint8_t nt_type, void *obj_ptr) {
+    uint16_t idx = (uint16_t)(h & 0xFFFFu);
+    g_gdi_table[idx].Object = (uint64_t)(uintptr_t)obj_ptr;
+    g_gdi_table[idx].Owner = 1;
+    g_gdi_table[idx].Unique = (uint16_t)((nt_type & 0x7Fu) | 0x0100u);
+    g_gdi_table[idx].Type = nt_type;
+    g_gdi_table[idx].Flags = 0;
+    g_gdi_table[idx].UserPointer = 0;
+}
+
 static HANDLE alloc_obj(uint32_t type) {
     for (int i = 1; i < MAX_GDI_OBJS; i++) {
         if (!g_objs[i].used) {
@@ -477,7 +511,9 @@ static HANDLE alloc_obj(uint32_t type) {
             g_objs[i].bm_w = g_objs[i].bm_h = 0;
             g_objs[i].bm_bits = NULL;
             g_objs[i].bm_slot = -1;
-            return (HANDLE)(0xB000u + (uint64_t)i);
+            HANDLE h = (HANDLE)(0xB000u + (uint64_t)i);
+            register_gdi_table_entry(h, gdi_type_to_nt(type), &g_objs[i]);
+            return h;
         }
     }
     return 0;
@@ -573,6 +609,14 @@ BOOL DllMain(void *inst, DWORD reason, void *reserved) {
         g_objs[1].used = 1;
         g_objs[1].type = GDI_TYPE_BRUSH;
         g_objs[1].color = 0xFF3A3A4Cu;
+        /* Wire PEB->GdiSharedHandleTable (PEB+0xF8) per Wine ntgdi.h. */
+        uint64_t peb = 0;
+        __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
+        if (peb) {
+            *(uint64_t *)(uintptr_t)(peb + 0xF8) = (uint64_t)(uintptr_t)g_gdi_table;
+        }
+        register_gdi_table_entry(0xDC01u, 0x01 /* NTGDI_OBJ_DC */, &g_dcs[0]);
+        register_gdi_table_entry(0xB001u, 0x10 /* NTGDI_OBJ_BRUSH */, &g_objs[1]);
     }
     return TRUE;
 }
@@ -654,6 +698,19 @@ uint64_t NtUserCallHwndParam(HWND hwnd, uint64_t param, uint32_t code) {
         while (c && c->parent) { if (c->parent == p) return 1; c = find_wnd(c->parent); }
         return 0;
     }
+    case 14: { /* NtUserCallHwndParam_GetWindowRects: { RECT *rect; BOOL client; UINT dpi; } */
+        if (!w || !param) return 0;
+        uint64_t rect_ptr = *(uint64_t *)(uintptr_t)param;
+        int32_t is_client = *(int32_t *)(uintptr_t)(param + 8);
+        if (!rect_ptr) return 0;
+        int32_t *r = (int32_t *)(uintptr_t)rect_ptr;
+        if (is_client) {
+            r[0] = 0; r[1] = 0; r[2] = w->w; r[3] = w->h;
+        } else {
+            r[0] = w->x; r[1] = w->y; r[2] = w->x + w->w; r[3] = w->y + w->h;
+        }
+        return 1;
+    }
     case 22: return 1; /* MonitorFromWindow: primary monitor */
     case 23: return 1; /* ScreenToClient: identity */
     case 32: { /* NtUserSetWindowStyle: STYLESTRUCT{styleOld, styleNew} */
@@ -685,11 +742,32 @@ BOOL NtUserInitializeClientPfnArrays(void *pfnA, void *pfnW, void *pfnWorker, vo
     return TRUE;
 }
 
+typedef struct _CREATESTRUCTW_MIN {
+    void     *lpCreateParams;
+    HANDLE    hInstance;
+    HANDLE    hMenu;
+    HWND      hwndParent;
+    int32_t   cy;
+    int32_t   cx;
+    int32_t   y;
+    int32_t   x;
+    int32_t   style;
+    const WCHAR *lpszName;
+    const WCHAR *lpszClass;
+    uint32_t  dwExStyle;
+} CREATESTRUCTW_MIN;
+
 BOOL NtUserShowWindow(HWND hwnd, int32_t cmd) {
     WND_ENTRY *w = find_wnd(hwnd);
+    uint64_t wp = (w && w->wndproc) ? w->wndproc : 0;
     if (w) w->visible = (cmd != 0);
+    if (cmd != 0 && wp) {
+        call_wndproc(wp, hwnd, 0x0018 /* WM_SHOWWINDOW */, 1, 0, 0);
+        call_wndproc(wp, hwnd, 0x000F /* WM_PAINT */, 0, 0, 0);
+    }
     if (g_surf_alive && (hwnd == g_main_hwnd || !w)) {
         g_need_paint = 1;
+        draw_titlebar_chrome();
         raw_syscall6(SSDT_GDI_PRESENT_SURFACE, g_surf.handle, 0, 0, g_surf.width, g_surf.height, 0);
     }
     return TRUE;
@@ -766,6 +844,30 @@ HWND NtUserCreateWindowEx(
             raw_syscall6(SSDT_GDI_PRESENT_SURFACE, g_surf.handle, 0, 0, g_surf.width, g_surf.height, 0);
         }
         g_need_paint = 1;
+    }
+    if (wndproc) {
+        WND_ENTRY *we = find_wnd(hwnd);
+        int32_t ew = we ? we->w : w;
+        int32_t eh = we ? we->h : h;
+        CREATESTRUCTW_MIN cs;
+        cs.lpCreateParams = param;
+        cs.hInstance = inst;
+        cs.hMenu = menu;
+        cs.hwndParent = parent;
+        cs.cy = eh;
+        cs.cx = ew;
+        cs.y = we ? we->y : y;
+        cs.x = we ? we->x : x;
+        cs.style = (int32_t)style;
+        cs.lpszName = (window_name && window_name->Buffer) ? window_name->Buffer : NULL;
+        cs.lpszClass = (class_name && class_name->Buffer) ? class_name->Buffer : NULL;
+        cs.dwExStyle = ex_style;
+        int64_t ncr = call_wndproc(wndproc, hwnd, 0x0081 /* WM_NCCREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
+        if (ncr != 0 || is_child) {
+            call_wndproc(wndproc, hwnd, 0x0001 /* WM_CREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
+            call_wndproc(wndproc, hwnd, 0x0005 /* WM_SIZE */, 0,
+                         (int64_t)(((uint32_t)eh << 16) | ((uint32_t)ew & 0xFFFFu)), 0);
+        }
     }
     return hwnd;
 }
@@ -1167,11 +1269,18 @@ int64_t NtUserMessageCall(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lPar
         return call_wndproc((uint64_t)(uintptr_t)result_info, hwnd, msg, wParam, lParam, ansi);
     }
     if (type == 0x029E) { /* NtUserDefWindowProc */
+        if (msg == 0x0081 /* WM_NCCREATE */) return 1;
         if (msg == WM_CLOSE) {
             NtUserDestroyWindow(hwnd);
             return 0;
         }
         return 0;
+    }
+    if (type != 0x02B1 /* NtUserSendMessage */ &&
+        type != 0x02B3 /* NtUserSendMessageTimeout */ &&
+        type != 0x02B7 /* NtUserSendNotifyMessage */ &&
+        type != 0x02B8 /* NtUserSendMessageCallback */) {
+        return 0; /* Do NOT recurse on SpyEnter/SpyExit/GetDispatchParams/etc. */
     }
     WND_ENTRY *w = find_wnd(hwnd);
     uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;

@@ -36,7 +36,7 @@ Objective, measured tracking of genuine Windows x64 compatibility on **Rust-os**
 | `cmd.exe` | Wine 10.0 (unmodified) | CLI | **PASS (partial `dir`)** | `cmd.exe /c echo WIN-CLI-ECHO-OK && dir C:\` loads 13 Wine 10.0 DLLs, prints `WIN-CLI-ECHO-OK`, parses `dir C:\` to `Writing volume for 'C:'` with 0 `DLL-MISSING` (`overflow=0`). Volume-header query (`cannot open device`) not yet backed by `FileFsVolumeInformation` |
 | Third-party CLI `.exe` | Official x64 release | CLI | **NOT_TESTED** | Phase W1 `WIN-CLI-PASS` gate |
 | `notepad.exe` | Wine 10.0 (unmodified) | Win32 GUI | **WINDOW LIVE** | Opens a real `1026×769` compositor surface live on the `1920×1080` desktop via Terminal (`notepad`, 0 shims, `winspool.drv` + `LdrFindResource_U` + 128-slot class table); client area is blank `#1E1E24` awaiting full `User32CallWindowProc` `WM_PAINT`/`EDIT` dispatch (`target/compat_review/win_notepad_live.png`) |
-| `regedit.exe` | Wine 10.0 (unmodified) | Win32 GUI | **PARTIAL** | Streams and runs all `DllMain`s (`pid=108`), then hits a `NULL` fnptr call (`rip=0`) from `0x14000e80a` during runtime `LdrLoadDll` |
+| `regedit.exe` | Wine 10.0 (unmodified) | Win32 GUI | **WINDOW LIVE (partial)** | Fixed `ldr_load_dll` `active_vm_regions_mut()` + `PEB->GdiSharedHandleTable` (`PEB+0xF8`); dynamically loads `comctl32`/`gdi32`/`imm32`/`user32`/`win32u`/`uxtheme`, opens a live **`480×320`** window at `(180,140)`, then faults inside `SetupStatusBar` at `0x1400082b1` (`cr2=0x8`) |
 | `rustyfiles.exe` | `.ref/rustyfiles` (`--release`, 107.3 MiB) | Desktop App | **0 MISSING DLLs** | Streaming loader removes 96 MiB `kheap` ceiling; all 70 imported DLLs are now satisfied by the 60 staged Wine 10.0 `System32` DLLs (`MISSING: []`). Runtime bring-up next |
 
 ## Wine 10.0 API Conformance Suite (`WINETEST.EXE`, 0 Shims, WHPX)
@@ -53,7 +53,8 @@ Built by `tools/build_winetest.py` from `.ref/wine-10.0/dlls/ntdll/tests/` API c
 | `path` | **7** | 0 | 0 | `RtlGetFullPathName_U` (relative/slashes/`file_part`) + `RtlIsDosDeviceName_U` (`CON`/`NUL`/`COM1`/normal) all pass |
 | `sync` | **6** | 0 | 0 | `NtCreateEvent`..`NtOpenEvent` (SSDT `90..=95`), `CreateEventW`/`SetEvent`/`ResetEvent`/`WaitForSingleObject`/`CloseHandle` all pass |
 | `reg` | **2** | 0 | 0 | `LdrGetDllPath`/`RtlReleasePath`, `\Registry\Machine` & relative path normalization in `cm_open_key`, null-DACL in `cm_create_key`; `LoadLibraryA("advapi32.dll")` + `RegOpenKeyExW` + `RegCloseKey` pass |
-| **Total** | **58** | **0** | **0** | All 8 suites green under WHPX (`target/w3-afd-boot.log`, `overflow=0`, 0 shims) |
+| `user32` | **8** | 0 | 0 | `RegisterClassW`, `CreateWindowExW(parent + child EDIT)`, `GetClientRect` (`NtUserCallHwndParam_GetWindowRects`), `PostMessageW`, `PeekMessageW`, `DestroyWindow(child + parent)` all pass |
+| **Total** | **66** | **0** | **0** | All 9 suites green under WHPX (`target/winetest-9suite-pass.log`, `overflow=0`, 0 shims) |
 
 ## Open-Source References (`.ref/`, Git-Ignored, `80.0 MiB` Total)
 

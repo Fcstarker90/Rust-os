@@ -253,6 +253,54 @@ int main(void) {
     }
     end_suite("reg");
 
+    /* --- 9. user32 --- */
+    begin_suite("user32");
+    HMODULE hu32 = LoadLibraryA("user32.dll");
+    typedef ATOM (WINAPI *fn_rcw)(const WNDCLASSW*);
+    typedef HWND (WINAPI *fn_cwex)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+    typedef BOOL (WINAPI *fn_gcr)(HWND, LPRECT);
+    typedef BOOL (WINAPI *fn_dw)(HWND);
+    typedef BOOL (WINAPI *fn_pm)(HWND, UINT, WPARAM, LPARAM);
+    typedef BOOL (WINAPI *fn_pk)(LPMSG, HWND, UINT, UINT, UINT);
+    typedef LRESULT (WINAPI *fn_sm)(HWND, UINT, WPARAM, LPARAM);
+    typedef LRESULT (WINAPI *fn_dwproc)(HWND, UINT, WPARAM, LPARAM);
+    fn_rcw pRegCls = hu32 ? (fn_rcw)GetProcAddress(hu32, "RegisterClassW") : NULL;
+    fn_cwex pCreateW = hu32 ? (fn_cwex)GetProcAddress(hu32, "CreateWindowExW") : NULL;
+    fn_gcr pGetCR = hu32 ? (fn_gcr)GetProcAddress(hu32, "GetClientRect") : NULL;
+    fn_dw pDestroyW = hu32 ? (fn_dw)GetProcAddress(hu32, "DestroyWindow") : NULL;
+    fn_pm pPostM = hu32 ? (fn_pm)GetProcAddress(hu32, "PostMessageW") : NULL;
+    fn_pk pPeekM = hu32 ? (fn_pk)GetProcAddress(hu32, "PeekMessageW") : NULL;
+    fn_sm pSendM = hu32 ? (fn_sm)GetProcAddress(hu32, "SendMessageW") : NULL;
+    fn_dwproc pDefW = hu32 ? (fn_dwproc)GetProcAddress(hu32, "DefWindowProcW") : NULL;
+    if (pRegCls && pCreateW && pGetCR && pDestroyW && pPostM && pPeekM && pSendM && pDefW) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = pDefW;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"WTTestClass";
+        ATOM atom = pRegCls(&wc);
+        CHECK(atom != 0, "RegisterClassW(WTTestClass)");
+        HWND hw = pCreateW(0, L"WTTestClass", L"WT Parent", WS_OVERLAPPEDWINDOW, 40, 40, 320, 200, NULL, NULL, wc.hInstance, NULL);
+        CHECK(hw != NULL, "CreateWindowExW(parent)");
+        if (hw) {
+            RECT rc;
+            memset(&rc, 0, sizeof(rc));
+            CHECK(pGetCR(hw, &rc) != 0 && rc.right > 0 && rc.bottom > 0, "GetClientRect(parent)");
+            HWND hc = pCreateW(0, L"EDIT", L"hi", WS_CHILD | WS_VISIBLE, 10, 10, 180, 24, hw, NULL, wc.hInstance, NULL);
+            CHECK(hc != NULL, "CreateWindowExW(child EDIT)");
+            CHECK(pPostM(hw, WM_USER + 7, 0x1234, 0x5678) != 0, "PostMessageW(WM_USER+7)");
+            MSG msg;
+            memset(&msg, 0, sizeof(msg));
+            BOOL got = pPeekM(&msg, hw, WM_USER + 7, WM_USER + 7, PM_REMOVE);
+            CHECK(got && msg.message == WM_USER + 7 && msg.wParam == 0x1234, "PeekMessageW(WM_USER+7)");
+            if (hc) CHECK(pDestroyW(hc) != 0, "DestroyWindow(child)");
+            CHECK(pDestroyW(hw) != 0, "DestroyWindow(parent)");
+        }
+    } else {
+        SKIP("user32.dll exports unavailable");
+    }
+    end_suite("user32");
+
     printf("WINETEST-SUMMARY: total_pass=%d total_fail=%d total_skip=%d\n", g_pass, g_fail, g_skip);
     return g_fail == 0 ? 0 : 1;
 }
