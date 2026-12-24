@@ -546,6 +546,12 @@ API (ob-backed AFD objects are future work, S15e).
 | 88 | `QUERY_DIRECTORY_FILE_NT` | `NtQueryDirectoryFile`: handle-based wildcard `*`/`?` matching (`w1_match_wildcard_ci`), classes 1/2/3/12 |
 | 89 | `LDR_LOAD_DLL` | `NtLdrLoadDll`: seeds from `PEB.Ldr`, recursively stream-loads missing DLLs via `load_pe_streaming_fat32`, patches IATs/forwarders, returns 64-byte leaf-first `(DllBase, EntryPoint)` records for ring-3 `DllMain` |
 
+### Phase W2: `win32u.dll` Multi-HWND + GDI Expansion (`win32u_pe/win32u.c`, 2026-12-24)
+
+- **`win32u.dll` exports**: `37 / 390` → **`96 / 390` real (294 stubs)** (+59 real exports, −59 stubs).
+- **Window tree & close**: 64-slot parent/child HWND table (`WS_CHILD` shares parent surface; only top-level creates/destroys `SURFACE_INFO`). Crisp titlebar `[X]` chrome; `input_kind::CLOSE` or `[X]` click dispatches `WM_CLOSE` → `NtUserDestroyWindow` → `SSDT_GDI_DESTROY_SURFACE` + `WM_QUIT`.
+- **GDI objects & text**: 128-slot object table (brushes, pens, regions, 4×256×256 memory bitmaps, DIB sections), 16-slot DC state (clip rect, pen/brush/bitmap, `bk_color`/`text_color`/`bk_mode`), `MoveTo`/`LineTo`, `BitBlt`/`StretchBlt`/`StretchDIBitsInternal`, `GetTextMetricsW`/`GetTextExtentExW`, built-in 5×7 glyph renderer in `ExtTextOutW`, caret, menus, and `CF_UNICODETEXT` clipboard.
+
 ---
 
 ## 4. Planned ABI Surfaces (not yet defined — do not invent layouts early)

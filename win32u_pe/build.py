@@ -44,6 +44,27 @@ REAL_EXPORTS = [
     "NtGdiCreateSolidBrush",
     "NtGdiSelectObject",
     "NtGdiFillRgn",
+    # Phase W2: multi-HWND, controls, GDI objects, clipping, bitmaps, text, caret, clipboard, menus
+    "NtUserSetParent", "NtUserGetAncestor", "NtUserMoveWindow", "NtUserSetWindowPos",
+    "NtUserSetFocus", "NtUserSetActiveWindow", "NtUserGetForegroundWindow", "NtUserSetCapture",
+    "NtUserInvalidateRect", "NtUserValidateRect", "NtUserRedrawWindow",
+    "NtUserSetTimer", "NtUserKillTimer", "NtUserSetWindowLong", "NtUserSetWindowLongPtr",
+    "NtUserCreateCaret", "NtUserShowCaret", "NtUserHideCaret",
+    "NtUserOpenClipboard", "NtUserCloseClipboard", "NtUserEmptyClipboard",
+    "NtUserSetClipboardData", "NtUserGetClipboardData", "NtUserIsClipboardFormatAvailable",
+    "NtUserDestroyMenu", "NtUserSetMenu", "NtUserTrackPopupMenuEx",
+    "NtUserChildWindowFromPointEx", "NtUserWindowFromPoint",
+    "NtUserSetCursorPos", "NtUserSetCursor",
+    "NtUserGetKeyState", "NtUserGetAsyncKeyState", "NtUserGetKeyboardState",
+    "NtUserGetQueueStatus", "NtUserMsgWaitForMultipleObjectsEx",
+    "NtUserInitializeClientPfnArrays",
+    "NtGdiCreateCompatibleBitmap", "NtGdiCreateBitmap", "NtGdiCreateDIBSection",
+    "NtGdiStretchBlt", "NtGdiStretchDIBitsInternal", "NtGdiCreatePen",
+    "NtGdiGetTextMetricsW", "NtGdiGetTextExtentExW",
+    "NtGdiMoveTo", "NtGdiLineTo", "NtGdiIntersectClipRect", "NtGdiExtSelectClipRgn",
+    "NtGdiSelectBitmap", "NtGdiCreateRectRgn", "NtGdiSetRectRgn", "NtGdiCombineRgn",
+    "NtGdiFrameRgn", "NtGdiEqualRgn", "NtGdiGetPixel", "NtGdiSetPixel",
+    "NtGdiInvertRgn", "NtGdiExcludeClipRect",
 ]
 
 

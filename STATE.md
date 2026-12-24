@@ -3,6 +3,15 @@
 Read at the start of every session. Update at the end of every finished module.
 ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
+## Phase W2 — `win32u.dll` Expansion & Async Close Fix (2026-12-24, WHPX)
+
+- **`win32u.dll` exports**: `37 / 390` (353 stubs) → **`96 / 390` real (294 stubs)** (+59 real exports, −59 stubs).
+- **Multi-HWND parent/child tree**: 64-slot table (`WS_CHILD` shares parent surface; top-level owns `SURFACE_INFO`), `MoveWindow`/`SetWindowPos`/`SetParent`/`GetAncestor`/`SetFocus`/`SetActiveWindow`/`GetForegroundWindow`/`SetCapture`/`InvalidateRect`/`ValidateRect`/`RedrawWindow`/`SetTimer`/`KillTimer`/`SetWindowLong`/`SetWindowLongPtr`/`ChildWindowFromPointEx`/`WindowFromPoint`, caret, menus, and `CF_UNICODETEXT` clipboard.
+- **Real GDI objects & built-in text**: 128-slot object table (brushes, pens, regions, 4×256×256 offscreen bitmaps, DIB sections), 16-slot DC state (clip rect, pen/brush/bitmap, `bk_color`/`text_color`/`bk_mode`), `MoveTo`/`LineTo`, `BitBlt`/`StretchBlt`/`StretchDIBitsInternal`, `GetTextMetricsW`/`GetTextExtentExW`, and 5×7 glyph renderer in `ExtTextOutW`.
+- **`[X]` close verified under WHPX (`target/w2-close.log` + `target/compat_review/win_stage3c_w2.png`)**: `1920×1080` screendump shows `153,600/153,600` px painted window and `748`-px red `[X]` button; HMP click on `[X]` immediately delivers `WM_CLOSE` → `NtUserDestroyWindow` → `SSDT_GDI_DESTROY_SURFACE` + `WM_QUIT` → clean return to kernel (`frames_freed=256 overflow=0`) and boots straight into desktop.
+- **`rustyfiles.exe` honest streaming audit**: `107.3 MiB` (no longer blocked by 96 MiB `kheap` ceiling); 70 imported DLLs, **12** missing from 45 staged Wine 10.0 DLLs (`cfgmgr32.dll`, `d3d11.dll`, `d3dcompiler_47.dll`, `dcomp.dll`, `dxva2.dll`, `gdiplus.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `oleacc.dll`, `rstrtmgr.dll`, `uiautomationcore.dll`).
+- **Next**: Interactive desktop verification of unmodified `notepad.exe` and `regedit.exe` (via Terminal `spawn_wine_pe_async`) and staging the remaining 12 DLLs for `rustyfiles.exe`.
+
 ## Phase W1 — Windows NT / Win32 Compatibility (2026-12-24, WHPX `WIN-CLI-PASS`)
 
 - **`COMPAT_SCORECARD.md` created**: tracks objective export coverage and unmodified x64 `.exe` test matrix (0 `ldr/src/shim.rs` shims).
