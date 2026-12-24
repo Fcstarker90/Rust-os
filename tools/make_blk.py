@@ -261,7 +261,10 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
     if spc is None:
         spc = 8 if gta3_dir else 1
     bmp_clusters = -(-len(BLOOM_BMP) // (spc * SECTOR))
-    needed = 2 + bmp_clusters + (1 if go_marker else 0) + m4_clusters
+    # Slack for the Stage 3A/3B/3C + System32 entries staged below
+    # (native ntdll/win32u + Wine 10.0 DLLs + stage test exes), which
+    # the tree-based estimate does not count.
+    needed = 2 + bmp_clusters + (1 if go_marker else 0) + m4_clusters + 8192
     if game_children is not None:
         wrapped = [(name83("DESKTOP", ""), True, gta3_dir,
                     [(name83("GTA3", ""), True, gta3_dir, game_children)])]
@@ -465,6 +468,26 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         ent = dir_entry(name83("STAGE3C", "EXE"), fc, os.path.getsize(s3c_exe))
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
         dir_slot += 1
+    sh_exe = os.path.join(s3a_dir, "stdhandle_test.exe")
+    if os.path.isfile(sh_exe):
+        fc = alloc_file(sh_exe)
+        ent = dir_entry(name83("STDHANDL", "EXE"), fc, os.path.getsize(sh_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
+    hello_exe = os.path.join(s3a_dir, "hello_test.exe")
+    if os.path.isfile(hello_exe):
+        fc = alloc_file(hello_exe)
+        ent = dir_entry(name83("HELLO", "EXE"), fc, os.path.getsize(hello_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
+    # Stage 3B Rust: real unmodified dynamically-linked std binary
+    # (user_std_test, -C target-feature=-crt-static) on pure Wine 10.0 DLLs.
+    s3r_exe = os.path.join(repo_root, "user_std_test", "target", "x86_64-pc-windows-gnu", "release", "user_std_test.exe")
+    if os.path.isfile(s3r_exe):
+        fc = alloc_file(s3r_exe)
+        ent = dir_entry(name83("STAGE3BR", "EXE"), fc, os.path.getsize(s3r_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
     sys32_entries = []
     s3a_sys32 = os.path.join(s3a_dir, "system32")
     if os.path.isdir(s3a_sys32):
@@ -484,6 +507,8 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "bcryptprimitives.dll": ("BCRYPTPR", "DLL"),
         "gdi32.dll": ("GDI32", "DLL"),
         "user32.dll": ("USER32", "DLL"),
+        "ws2_32.dll": ("WS2_32", "DLL"),
+        "userenv.dll": ("USERENV", "DLL"),
     }
     if os.path.isdir(wine_sys32):
         for fn, (stem, ext) in wine_83_map.items():
@@ -517,10 +542,10 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         e4 = dir_entry(name83("DESKTOP", ""), desktop_first, 0, attr=0x10)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e4
         dir_slot += 1
-    next_cluster = next_cluster[0]
+    used_end = next_cluster[0]
     # FSInfo free-cluster count (sector 488+4): total data clusters - used.
     total_data_clusters = (total_sectors - data_start) // spc
-    used = next_cluster - 2  # clusters 2..next_cluster-1 allocated
+    used = used_end - 2  # clusters 2..used_end-1 allocated
     free_count = total_data_clusters - used
     struct.pack_into("<I", img, SECTOR + 492, free_count)
     struct.pack_into("<I", img, 7 * SECTOR + 492, free_count)

@@ -67,6 +67,17 @@ int main(void) {
         return 2;
     }
     ShowWindow(hwnd, SW_SHOW);
-    raw_print(out, "STAGE3C-GUI-PASS: real Wine 10.0 user32.dll + gdi32.dll over native win32u.dll + ntdll.dll verified (0 shims)\n");
-    return 0;
+    /* Real message loop: WM_PAINT paints, WM_LBUTTONDOWN clicks
+     * (HMP-injected) and posts quit; WM_DESTROY posts quit. */
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    if (g_painted && g_clicked) {
+        raw_print(out, "STAGE3C-GUI-PASS: WM_PAINT + WM_LBUTTONDOWN verified on Wine 10.0 user32.dll + gdi32.dll over native win32u.dll + ntdll.dll (0 shims)\n");
+        return 0;
+    }
+    raw_print(out, "STAGE3C-FAIL: loop ended without paint+click\n");
+    return 3;
 }

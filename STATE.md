@@ -881,3 +881,21 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
     1. **Loader memory:** `107.3 MiB` executable exceeds `kernel/src/kheap.rs` `HEAP_SIZE = 96 MiB` (needs streaming PE read or `HEAP_SIZE >= 192 MiB` + QEMU `-m 2G`).
     2. **IAT gap (`tools/audit_pe_imports.py`):** **56 DLLs / 816 named imports** — **22 new DLLs** and **466 missing symbols** vs `ldr/src/shim.rs` (top gaps: `user32` +123, `kernel32` +78, `shell32` +43, `propsys` +20, `ws2_32` +20, `crypt32` +19, `advapi32` +16, `wlanapi` +14, `gdi32` +12, `wininet` +12, `shlwapi` +11, `winhttp` +10, `ole32` +9).
     3. **Next step for M5-Part 2:** add streaming PE32+ load (or bump `HEAP_SIZE` + `-m 2G`), add the 22 new shim DLLs + 466 exports to `ldr/src/shim.rs`, wire real VFS directory/file Win32 APIs, apply generic `File Explorer` branding / single-window patches in a fork/wrapper outside read-only `.ref/rustyfiles`, and then remove `explorer-win` from `shell_ui/ui/main.slint`.
+
+## Commit #1 — Stage 3C Complete (2026-12-24) — `STAGE3B-RUST-PASS` + `cm` Registry + `STAGE3C-GUI-PASS` (WHPX, 0 Shims)
+
+- **Root causes fixed:**
+  1. **2-page Win64 `TEB` mapping:** `NtCreateThreadEx`, `run_real_pe_dll_process`, and `init_m2` now allocate & map `0x2000` bytes so Wine's `TlsSlots[64]` (`TEB+0x1480..0x1680`) and `TlsExpansionSlots` (`TEB+0x1780`) are backed by real RAM while static `.tls` stays separate at `TEB+0x058` → `teb_va+0x558`.
+  2. **Standalone Win64 syscall trampolines:** Replaced inline-asm `raw_syscall8` (`ntdll_pe/ntdll.c`) and `raw_syscall6` (`win32u_pe/win32u.c`) with standalone `.text` asm functions after disassembly proved GCC folded `&kiosb` into `%rsp` post-`sub $0x48, %rsp` (`mov %rsp, 0x20(%rsp)`).
+  3. **IO_STATUS_BLOCK translation & `NtReadFile` args:** `ntdll_pe/ntdll.c` now translates kernel `IoStatusBlock` `(info@0, status@8)` ↔ Win64 `IO_STATUS_BLOCK` `(Status@0, Information@8)` and passes `&io_len` pointer in arg 7 for `NtReadFile`.
+  4. **Real `std` threading & filesystem on Wine 10.0 DLLs:** Added `NtCreateFile`/`NtOpenFile` (SSDT 10), `NtCreateThreadEx`/`RtlCreateUserThread` (SSDT 47), `NtResumeThread`/`NtSuspendThread` (SSDT 54/55), `RtlExitUserThread` (wired to `M2_EXIT_THREAD_VA` in `run_real_pe_dll_process`), and `NtWaitForMultipleObjects` (SSDT 57) to `ntdll_pe/ntdll.c` (170 real + 352 traced stubs = 522 exports).
+  5. **`cm` Registry syscalls (SSDT 76–80):** Wired `NtCreateKey`, `NtOpenKeyEx`, `NtEnumerateKey`, `NtEnumerateValueKey`, `NtQueryKey` to `cm::RegistryTree` with pre-populated Windows 11 keys.
+  6. **Duplicate PS/2 init removed:** Removed redundant `ps2_mouse_enable()` in `kernel_main_higher` after `init_m11` had already enabled IRQ12 streaming.
+- **Verified WHPX boot (`target/commit1-boot10.log`, 14 s total, `esp-release.img` freshly rebuilt):**
+  - `M1-PASS: 1`, `M2-PASS: 2` (legacy + `STAGE3B-RUST`), `M3-PASS: 1`, `STAGE3A-PASS: 1`, `STAGE3B-WINE-PASS: 1`, `STDHANDLE-PASS: 1`, `threads joined: 2`, `instant monotonic: 2`, `file=hello: 2`, `STAGE3B-RUST: returned: 1`, `STAGE3C: WM_LBUTTONDOWN: 1`, `STAGE3C-GUI-PASS: 1`, `STAGE3C: returned: 1`, `overflow=0: 10`, `BUGCHECK: 0`, `S16: 0`.
+  - Visual screenshot exported: `target/final_review/stage3c_wine_gui.png` (1920×1080, full 480×320 window painted at `(180, 140)`).
+- **CI parity (all 3 jobs exit 0):**
+  - `cargo +nightly-x86_64-pc-windows-gnu test` (exit 0)
+  - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` (exit 0)
+  - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` (exit 0)
+- **Next task:** Commit #2 — Stage 3D full Wine 10.0 `System32` desktop DLL stack + async arbitrary PE32+ `.exe` launcher on live desktop & Terminal (`STAGE3D-EXE-PASS`).

@@ -112,6 +112,18 @@ pub mod number {
     pub const DEBUG_TRACE_STUB: u64 = 73;
     /// M5: real `GlobalMemoryStatusEx(LPMEMORYSTATUSEX)` backed by `FRAME_ALLOCATOR`.
     pub const GLOBAL_MEMORY_STATUS_EX: u64 = 74;
+    /// NtQueryVirtualMemory (Stage 3B Rust): region info for an address.
+    pub const QUERY_VIRTUAL_MEMORY: u64 = 75;
+    /// NtCreateKey (Stage 3C Registry): create/open a registry key.
+    pub const CREATE_KEY: u64 = 76;
+    /// NtOpenKeyEx (Stage 3C Registry): open a registry key.
+    pub const OPEN_KEY_EX: u64 = 77;
+    /// NtEnumerateKey (Stage 3C Registry): enumerate subkeys.
+    pub const ENUMERATE_KEY: u64 = 78;
+    /// NtEnumerateValueKey (Stage 3C Registry): enumerate values.
+    pub const ENUMERATE_VALUE_KEY: u64 = 79;
+    /// NtQueryKey (Stage 3C Registry): key info (class, counts).
+    pub const QUERY_KEY: u64 = 80;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -209,6 +221,9 @@ pub trait SysServices {
     fn terminate_process(&mut self, handle: u64, exit_status: i32) -> NtStatus;
     /// User-memory backend for probe copies in handlers.
     fn user_mem(&mut self) -> &mut dyn UserMemory;
+    /// Region containing `addr` (base, size, protect, committed) for
+    /// NtQueryVirtualMemory (SSDT 75); None when unmapped.
+    fn vm_region_at(&mut self, addr: u64) -> Option<(u64, u64, u32, bool)>;
     /// Open a registry key by UTF-16 name units; returns (handle, granted).
     fn cm_open_key(&mut self, name_units: &[u16], desired_access: u32) -> KernelResult<(u64, u32)>;
     /// Query a value into kernel scratch `out`; returns (status, required_len).
@@ -221,6 +236,35 @@ pub trait SysServices {
     ) -> (NtStatus, usize);
     /// Set a registry value (data already copied once by the handler).
     fn cm_set_value(&mut self, handle: u64, name_units: &[u16], ty: u32, data: &[u8]) -> NtStatus;
+    /// Create/open a registry key by UTF-16 name units; returns
+    /// (handle, granted, disposition) — disposition 1 = created new,
+    /// 2 = opened existing.
+    fn cm_create_key(
+        &mut self,
+        name_units: &[u16],
+        desired_access: u32,
+    ) -> KernelResult<(u64, u32, u32)>;
+    /// Enumerate the subkey at `index` into kernel scratch `out`;
+    /// returns (status, required_len).
+    fn cm_enumerate_key(
+        &mut self,
+        handle: u64,
+        index: u32,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> (NtStatus, usize);
+    /// Enumerate the value at `index` into kernel scratch `out`;
+    /// returns (status, required_len).
+    fn cm_enumerate_value_key(
+        &mut self,
+        handle: u64,
+        index: u32,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> (NtStatus, usize);
+    /// Query key info (class 0..=3) into kernel scratch `out`;
+    /// returns (status, required_len).
+    fn cm_query_key(&mut self, handle: u64, info_class: u32, out: &mut [u8]) -> (NtStatus, usize);
     /// Read up to `buf.len()` bytes (non-blocking v1 semantics);
     /// returns (status, bytes_filled).
     fn read_file(&mut self, handle: u64, buf: &mut [u8]) -> (NtStatus, usize);
@@ -608,8 +652,14 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::OPEN_KEY, handle_open_key);
     table.register(number::QUERY_VALUE_KEY, handle_query_value_key);
     table.register(number::SET_VALUE_KEY, handle_set_value_key);
+    table.register(number::CREATE_KEY, handle_create_key);
+    table.register(number::OPEN_KEY_EX, handle_open_key_ex);
+    table.register(number::ENUMERATE_KEY, handle_enumerate_key);
+    table.register(number::ENUMERATE_VALUE_KEY, handle_enumerate_value_key);
+    table.register(number::QUERY_KEY, handle_query_key);
     table.register(number::READ_FILE, handle_read_file);
     table.register(number::QUERY_TICK_COUNT, handle_query_tick_count);
+    table.register(number::QUERY_PERFORMANCE_COUNTER, handle_query_performance_counter);
     table.register(number::CREATE_FILE, handle_create_file);
     table.register(number::GET_FILE_SIZE, handle_get_file_size);
     table.register(number::SET_FILE_POINTER, handle_set_file_pointer);
@@ -684,6 +734,7 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::GDI_INJECT_INPUT_EVENT, handle_gdi_inject_input_event);
     table.register(number::DEBUG_TRACE_STUB, handle_debug_trace_stub);
     table.register(number::GLOBAL_MEMORY_STATUS_EX, handle_global_memory_status_ex);
+    table.register(number::QUERY_VIRTUAL_MEMORY, handle_query_virtual_memory);
     table
 }
 
@@ -1562,6 +1613,43 @@ fn handle_global_memory_status_ex(
     services.global_memory_status_ex(request.arg(0))
 }
 
+/// NtQueryVirtualMemory(ProcessHandle, BaseAddress, InfoClass,
+/// Buffer, BufferLength, ReturnLength): fills a Windows x64
+/// MEMORY_BASIC_INFORMATION (88 bytes) for the region containing
+/// the address. Unmapped addresses report MEM_FREE with the
+/// distance to the next mapped region (or the canonical limit).
+fn handle_query_virtual_memory(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let addr = request.arg(1);
+    let buf_ptr = request.arg(3);
+    let buf_len = request.arg(4) as usize;
+    if buf_ptr == 0 || buf_len < 88 {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    let mut mbi = [0u8; 88];
+    if let Some((base, size, protect, committed)) = services.vm_region_at(addr & !0xFFF) {
+        mbi[0..8].copy_from_slice(&addr.to_le_bytes());
+        mbi[8..16].copy_from_slice(&base.to_le_bytes());
+        mbi[16..20].copy_from_slice(&protect.to_le_bytes());
+        mbi[24..32].copy_from_slice(&size.to_le_bytes());
+        mbi[32..36].copy_from_slice(&(if committed { 0x1000u32 } else { 0x20000u32 }).to_le_bytes()); // MEM_COMMIT / MEM_RESERVE
+        mbi[36..40].copy_from_slice(&protect.to_le_bytes());
+        mbi[40..44].copy_from_slice(&0x20000u32.to_le_bytes()); // MEM_PRIVATE
+    } else {
+        let page = addr & !0xFFF;
+        mbi[0..8].copy_from_slice(&page.to_le_bytes());
+        mbi[24..32].copy_from_slice(&0x1000_0000_0000u64.saturating_sub(page).to_le_bytes());
+        mbi[32..36].copy_from_slice(&0x10000u32.to_le_bytes()); // MEM_FREE
+        mbi[36..40].copy_from_slice(&0x04u32.to_le_bytes()); // PAGE_NOACCESS
+    }
+    match copy_to_user(services.user_mem(), buf_ptr, &mbi) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
 fn handle_compat_input(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     NtStatus::from_u32(services.compat_input(
         request.arg(0) as u32,
@@ -1827,6 +1915,159 @@ fn handle_set_value_key(request: &SysRequest, services: &mut dyn SysServices) ->
     services.cm_set_value(handle, &units[..count], ty, &data[..data_size])
 }
 
+/// Parse OBJECT_ATTRIBUTES from a user pointer (48-byte x64 layout).
+fn read_object_attributes(services: &mut dyn SysServices, oa_ptr: u64) -> Option<ObjectAttributes> {
+    let oa: ObjectAttributes = read_user_value(services.user_mem(), oa_ptr).ok()?;
+    if oa.length < 48 || oa.object_name == 0 {
+        return None;
+    }
+    Some(oa)
+}
+
+fn handle_create_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtCreateKey(KeyHandle*, DesiredAccess, ObjectAttributes*,
+    //   TitleIndex, Class*, Options, Disposition*)
+    let handle_out_ptr = request.arg(0);
+    let desired = request.arg(1) as u32;
+    let oa_ptr = request.arg(2);
+    let disposition_ptr = request.arg(6);
+    let Some(oa) = read_object_attributes(services, oa_ptr) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    let (units, count) = match copy_name_units(services, oa.object_name) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    match services.cm_create_key(&units[..count], desired) {
+        Ok((handle, _granted, disposition)) => {
+            if let Err(s) =
+                crate::probe::write_user_value(services.user_mem(), handle_out_ptr, handle)
+            {
+                let _ = services.close_handle(handle);
+                return s;
+            }
+            if disposition_ptr != 0 {
+                if let Err(s) =
+                    crate::probe::write_user_value(services.user_mem(), disposition_ptr, disposition)
+                {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_open_key_ex(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtOpenKeyEx(KeyHandle*, DesiredAccess, ObjectAttributes*, Options)
+    // Same shape as NtOpenKey; Options (arg 3) is accepted and ignored
+    // (no OBJ_* options are modeled).
+    let handle_out_ptr = request.arg(0);
+    let desired = request.arg(1) as u32;
+    let oa_ptr = request.arg(2);
+    let Some(oa) = read_object_attributes(services, oa_ptr) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    let (units, count) = match copy_name_units(services, oa.object_name) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    match services.cm_open_key(&units[..count], desired) {
+        Ok((handle, _granted)) => {
+            match crate::probe::write_user_value(services.user_mem(), handle_out_ptr, handle) {
+                Ok(()) => NtStatus::SUCCESS,
+                Err(s) => {
+                    let _ = services.close_handle(handle);
+                    s
+                }
+            }
+        }
+        Err(s) => s,
+    }
+}
+
+fn handle_enumerate_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtEnumerateKey(KeyHandle, Index, KeyInformationClass, KeyInformation*,
+    //   Length, ResultLength*)
+    let handle = request.arg(0);
+    let index = request.arg(1) as u32;
+    let class = request.arg(2) as u32;
+    let info_ptr = request.arg(3);
+    let length = request.arg(4) as u32;
+    let result_len_ptr = request.arg(5);
+    let mut scratch = [0u8; 1024];
+    let (status, required) = services.cm_enumerate_key(handle, index, class, &mut scratch);
+    if result_len_ptr != 0 {
+        let _ =
+            crate::probe::write_user_value(services.user_mem(), result_len_ptr, required as u32);
+    }
+    if !status.is_success() {
+        return status;
+    }
+    if (length as usize) < required {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    match copy_to_user(services.user_mem(), info_ptr, &scratch[..required]) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_enumerate_value_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtEnumerateValueKey(KeyHandle, Index, KeyInformationClass,
+    //   KeyValueInformation*, Length, ResultLength*)
+    let handle = request.arg(0);
+    let index = request.arg(1) as u32;
+    let class = request.arg(2) as u32;
+    let info_ptr = request.arg(3);
+    let length = request.arg(4) as u32;
+    let result_len_ptr = request.arg(5);
+    let mut scratch = [0u8; 1024];
+    let (status, required) =
+        services.cm_enumerate_value_key(handle, index, class, &mut scratch);
+    if result_len_ptr != 0 {
+        let _ =
+            crate::probe::write_user_value(services.user_mem(), result_len_ptr, required as u32);
+    }
+    if !status.is_success() {
+        return status;
+    }
+    if (length as usize) < required {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    match copy_to_user(services.user_mem(), info_ptr, &scratch[..required]) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
+fn handle_query_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    // NtQueryKey(KeyHandle, KeyInformationClass, KeyInformation*,
+    //   Length, ResultLength*)
+    let handle = request.arg(0);
+    let class = request.arg(1) as u32;
+    let info_ptr = request.arg(2);
+    let length = request.arg(3) as u32;
+    let result_len_ptr = request.arg(4);
+    let mut scratch = [0u8; 1024];
+    let (status, required) = services.cm_query_key(handle, class, &mut scratch);
+    if result_len_ptr != 0 {
+        let _ =
+            crate::probe::write_user_value(services.user_mem(), result_len_ptr, required as u32);
+    }
+    if !status.is_success() {
+        return status;
+    }
+    if (length as usize) < required {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    match copy_to_user(services.user_mem(), info_ptr, &scratch[..required]) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(s) => s,
+    }
+}
+
 fn handle_read_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     // NtReadFile(FileHandle, Event, ApcRoutine, ApcContext,
     //   IoStatusBlock*, Buffer, ByteOffset*, Length*)
@@ -1976,6 +2217,9 @@ mod tests {
         fn user_mem(&mut self) -> &mut dyn UserMemory {
             self
         }
+        fn vm_region_at(&mut self, _addr: u64) -> Option<(u64, u64, u32, bool)> {
+            None
+        }
         fn cm_open_key(&mut self, _name: &[u16], _desired: u32) -> KernelResult<(u64, u32)> {
             if self.alloc_status.is_success() {
                 Ok((0xABC4, 0xC000_0000))
@@ -1997,6 +2241,33 @@ mod tests {
             self.written = data.to_vec();
             let _ = ty;
             NtStatus::SUCCESS
+        }
+        fn cm_create_key(&mut self, _name: &[u16], _desired: u32) -> KernelResult<(u64, u32, u32)> {
+            Ok((0xABC4, 0xC000_0000, 2))
+        }
+        fn cm_enumerate_key(
+            &mut self,
+            _h: u64,
+            _index: u32,
+            _class: u32,
+            out: &mut [u8],
+        ) -> (NtStatus, usize) {
+            out[..4].copy_from_slice(&[9, 9, 9, 9]);
+            (NtStatus::SUCCESS, 4)
+        }
+        fn cm_enumerate_value_key(
+            &mut self,
+            _h: u64,
+            _index: u32,
+            _class: u32,
+            out: &mut [u8],
+        ) -> (NtStatus, usize) {
+            out[..4].copy_from_slice(&[9, 9, 9, 9]);
+            (NtStatus::SUCCESS, 4)
+        }
+        fn cm_query_key(&mut self, _h: u64, _class: u32, out: &mut [u8]) -> (NtStatus, usize) {
+            out[..4].copy_from_slice(&[9, 9, 9, 9]);
+            (NtStatus::SUCCESS, 4)
         }
         fn read_file(&mut self, _h: u64, buf: &mut [u8]) -> (NtStatus, usize) {
             if self.read_eof {

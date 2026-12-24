@@ -27,6 +27,23 @@ REAL_EXPORTS = [
     "NtUserRegisterClassExWOW",
     "NtUserGetClassInfoEx",
     "NtUserGetSystemDpiForProcess",
+    "NtUserPostMessage",
+    "NtUserPostThreadMessage",
+    "NtUserPostQuitMessage",
+    "NtUserDispatchMessage",
+    "NtUserMessageCall",
+    "NtUserTranslateMessage",
+    "NtUserBeginPaint",
+    "NtUserEndPaint",
+    "NtUserGetWindowDC",
+    "NtUserQueryWindow",
+    "NtUserWindowFromDC",
+    "NtGdiRectangle",
+    "NtGdiBitBlt",
+    "NtGdiExtTextOutW",
+    "NtGdiCreateSolidBrush",
+    "NtGdiSelectObject",
+    "NtGdiFillRgn",
 ]
 
 

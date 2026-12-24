@@ -343,7 +343,7 @@ core::arch::global_asm!(
     ".global nt_irq_vec_41",
     "nt_irq_vec_41:",
     "push 41",
-    "jmp nt_irq_common_dispatch",
+    "jmp nt_common_dispatch",
     ".global nt_irq_vec_42",
     "nt_irq_vec_42:",
     "push 42",
@@ -619,6 +619,40 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
         let rip = *frame.add(if has_err { 17 } else { 16 });
         (err, rip)
     };
+    // int 0x29 (Rust panic first-chance breakpoint): pass through
+    // (unhandled first-chance exception) so the panic hook runs.
+    // Dump the PanicInfo (rcx = frame[2]) message for triage.
+    if vector == 0x29 {
+        let info = unsafe { *frame.add(1) };
+        serial::write_str("PANIC info=");
+        serial::write_u64_hex(info);
+        serial::write_str("\n");
+        if info >= 0x10000 && info < 0x0000_8000_0000_0000 {
+            // PanicInfo layout: message: fmt::Arguments (ptr, len),
+            // location: &Location (ptr). Dump first 32 bytes.
+            for i in 0..8u64 {
+                let v = unsafe { *((info + i * 8) as *const u64) };
+                serial::write_str(" ");
+                serial::write_u64_hex(v);
+            }
+            serial::write_str("\n");
+            // info[0] may be a &str (ptr, len) stored inline, or a
+            // &[&str] ptr. Dump 64 bytes at info[0] either way.
+            let p0 = unsafe { *(info as *const u64) };
+            if p0 >= 0x10000 && p0 < 0x0000_8000_0000_0000 {
+                serial::write_str("PANIC bytes @");
+                serial::write_u64_hex(p0);
+                serial::write_str(": ");
+                for i in 0..64u64 {
+                    let b = unsafe { *((p0 + i) as *const u8) };
+                    if b == 0 { break; }
+                    serial::write_byte(b);
+                }
+                serial::write_str("\n");
+            }
+        }
+        return true;
+    }
     // M1/S6 fast path: silent demand-paging for user non-present #PFs.
     if vector == 14 && error_code & 4 != 0 && error_code & 1 == 0 {
         let cr2 = read_cr2();
@@ -650,6 +684,23 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
         serial::write_u64_hex(error_code);
     }
     serial::write_str("\n");
+
+    // User-mode ud2 (Rust panic abort): dump the user stack top so
+    // the panic call chain is identifiable.
+    if vector == 6 && rip >= 0x10000 && rip < 0x0000_8000_0000_0000 {
+        let usp = unsafe { *frame.add(if has_err { 20 } else { 19 }) };
+        serial::write_str("HAL user stack @");
+        serial::write_u64_hex(usp);
+        serial::write_str(":");
+        if usp >= 0x1000 && usp < 0x0000_8000_0000_0000 {
+            for i in 0..48u64 {
+                let v = unsafe { *((usp + i * 8) as *const u64) };
+                serial::write_str(" ");
+                serial::write_u64_hex(v);
+            }
+        }
+        serial::write_str("\n");
+    }
 
     if vector == vector::PAGE_FAULT as u64 {
         // Structured #PF path: CR2 + decode via mm, then deterministic
@@ -811,7 +862,10 @@ pub fn init_cpu_tables(privileged_stack_top: u64) {
             } else {
                 common
             };
-            *entry = IdtEntry::gate(handler, SELECTOR_KERNEL_CODE, 0, TYPE_INTERRUPT_GATE, 0);
+            // Vector 0x29 (first-chance breakpoint, Rust panic path)
+            // must be user-invokable: DPL 3, else ring-3 int 0x29 #GPs.
+            let dpl = if i == 0x29 { 3 } else { 0 };
+            *entry = IdtEntry::gate(handler, SELECTOR_KERNEL_CODE, 0, TYPE_INTERRUPT_GATE, dpl);
         }
 
         let gdt_reg =

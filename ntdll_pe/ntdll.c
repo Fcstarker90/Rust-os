@@ -42,6 +42,11 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_OPEN_KEY           5
 #define SSDT_QUERY_VALUE_KEY    6
 #define SSDT_SET_VALUE_KEY      7
+#define SSDT_CREATE_KEY         76
+#define SSDT_OPEN_KEY_EX        77
+#define SSDT_ENUMERATE_KEY      78
+#define SSDT_ENUMERATE_VALUE_KEY 79
+#define SSDT_QUERY_KEY          80
 #define SSDT_READ_FILE          8
 #define SSDT_QUERY_TICK_COUNT   9
 #define SSDT_CREATE_FILE        10
@@ -59,6 +64,7 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_GET_SYS_TIME_FT    53
 #define SSDT_RESUME_THREAD      54
 #define SSDT_SUSPEND_THREAD     55
+#define SSDT_QUERY_VIRTUAL_MEMORY 75
 #define SSDT_DELAY_EXECUTION    56
 #define SSDT_WAIT_MULTIPLE      57
 #define SSDT_CREATE_USER_PROC   58
@@ -155,32 +161,35 @@ typedef struct _RUNTIME_FUNCTION {
  *   rax = SSDT number
  *   r10 = arg1, rdx = arg2, r8 = arg3, r9 = arg4
  *   [rsp+32] = arg5, [rsp+40] = arg6, [rsp+48] = arg7, [rsp+56] = arg8
+ * Implemented as a real asm function so GCC can never fold %rsp-based
+ * stack-variable addresses across our `sub $0x48, %rsp` frame.
  */
-static inline uint64_t raw_syscall8(
+uint64_t raw_syscall8(
     uint64_t num,
     uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
-{
-    uint64_t ret;
-    register uint64_t r10 __asm__("r10") = a1;
-    register uint64_t rdx __asm__("rdx") = a2;
-    register uint64_t r8  __asm__("r8")  = a3;
-    register uint64_t r9  __asm__("r9")  = a4;
-    __asm__ volatile(
-        "sub $0x48, %%rsp\n\t"
-        "mov %6, 0x20(%%rsp)\n\t"
-        "mov %7, 0x28(%%rsp)\n\t"
-        "mov %8, 0x30(%%rsp)\n\t"
-        "mov %9, 0x38(%%rsp)\n\t"
-        "syscall\n\t"
-        "add $0x48, %%rsp"
-        : "=a"(ret)
-        : "a"(num), "r"(r10), "r"(rdx), "r"(r8), "r"(r9),
-          "r"(a5), "r"(a6), "r"(a7), "r"(a8)
-        : "rcx", "r11", "memory"
-    );
-    return ret;
-}
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8);
+__asm__(
+    ".text\n"
+    ".globl raw_syscall8\n"
+    "raw_syscall8:\n"
+    "mov %rcx, %rax\n"
+    "mov %rdx, %r10\n"
+    "mov %r8,  %rdx\n"
+    "mov %r9,  %r8\n"
+    "mov 0x28(%rsp), %r9\n"
+    "sub $0x48, %rsp\n"
+    "mov 0x78(%rsp), %r11\n"
+    "mov %r11, 0x20(%rsp)\n"
+    "mov 0x80(%rsp), %r11\n"
+    "mov %r11, 0x28(%rsp)\n"
+    "mov 0x88(%rsp), %r11\n"
+    "mov %r11, 0x30(%rsp)\n"
+    "mov 0x90(%rsp), %r11\n"
+    "mov %r11, 0x38(%rsp)\n"
+    "syscall\n"
+    "add $0x48, %rsp\n"
+    "ret\n"
+);
 
 static inline uint64_t raw_syscall6(
     uint64_t num,
@@ -297,6 +306,7 @@ typedef struct _HEAP_BLOCK {
     uint32_t used;
     uint32_t magic;      /* 0x48454150 ("HEAP") */
     struct _HEAP_BLOCK *next;
+    uint64_t _pad;       /* 32-byte header: payloads stay 16-byte aligned */
 } HEAP_BLOCK;
 
 #define HEAP_MAGIC 0x48454150u
@@ -466,16 +476,193 @@ NTSTATUS NtTerminateProcess(HANDLE proc, NTSTATUS exit_status) {
 NTSTATUS ZwTerminateProcess(HANDLE proc, NTSTATUS exit_status) {
     return NtTerminateProcess(proc, exit_status);
 }
+NTSTATUS NtCreateThreadEx(
+    HANDLE *thread_handle,
+    uint32_t desired_access,
+    void *obj_attr,
+    HANDLE process,
+    void *start_address,
+    void *argument,
+    uint32_t create_flags,
+    uint64_t zero_bits,
+    uint64_t stack_size,
+    uint64_t max_stack_size,
+    void *attr_list)
+{
+    (void)obj_attr; (void)process; (void)zero_bits; (void)max_stack_size; (void)attr_list;
+    if (!thread_handle || !start_address) return STATUS_INVALID_PARAMETER;
+    *thread_handle = 0;
+    return (NTSTATUS)raw_syscall8(
+        SSDT_CREATE_THREAD_EX,
+        (uint64_t)thread_handle,
+        0,
+        desired_access,
+        0,
+        (uint64_t)start_address,
+        (uint64_t)argument,
+        (uint64_t)(create_flags & 1u),
+        stack_size);
+}
+
+NTSTATUS RtlCreateUserThread(
+    HANDLE process,
+    void *security_descriptor,
+    BOOLEAN create_suspended,
+    uint32_t stack_zero_bits,
+    uint64_t stack_reserve,
+    uint64_t stack_commit,
+    void *start_address,
+    void *parameter,
+    HANDLE *thread_handle,
+    void *client_id)
+{
+    (void)process; (void)security_descriptor; (void)stack_zero_bits;
+    if (!thread_handle || !start_address) return STATUS_INVALID_PARAMETER;
+    *thread_handle = 0;
+    uint64_t stack_sz = stack_reserve ? stack_reserve : stack_commit;
+    return (NTSTATUS)raw_syscall8(
+        SSDT_CREATE_THREAD_EX,
+        (uint64_t)thread_handle,
+        (uint64_t)client_id,
+        0x1FFFFFu,
+        0,
+        (uint64_t)start_address,
+        (uint64_t)parameter,
+        (uint64_t)(create_suspended ? 1u : 0u),
+        stack_sz);
+}
+
+NTSTATUS NtResumeThread(HANDLE thread, uint32_t *prev_count) {
+    uint32_t res = (uint32_t)raw_syscall4(SSDT_RESUME_THREAD, thread, 0, 0, 0);
+    if (res == 0xFFFFFFFFu) return STATUS_INVALID_HANDLE;
+    if (prev_count) *prev_count = res;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtSuspendThread(HANDLE thread, uint32_t *prev_count) {
+    uint32_t res = (uint32_t)raw_syscall4(SSDT_SUSPEND_THREAD, thread, 0, 0, 0);
+    if (res == 0xFFFFFFFFu) return STATUS_INVALID_HANDLE;
+    if (prev_count) *prev_count = res;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NtTerminateThread(HANDLE thread, NTSTATUS exit_status) {
     return (NTSTATUS)raw_syscall4(SSDT_TERMINATE_THREAD, thread, (uint64_t)(uint32_t)exit_status, 0, 0);
 }
+
+void RtlExitUserThread(NTSTATUS exit_status) {
+    NtTerminateThread((HANDLE)-2, exit_status);
+    for (;;) { __asm__ volatile("pause"); }
+}
+typedef struct _KERNEL_IOSB {
+    uint64_t Information;
+    int32_t  Status;
+    uint32_t Reserved;
+} KERNEL_IOSB;
+
+typedef struct _NT_OBJECT_ATTRIBUTES {
+    uint32_t Length;
+    uint32_t _pad;
+    HANDLE   RootDirectory;
+    UNICODE_STRING *ObjectName;
+    uint32_t Attributes;
+    uint32_t _pad2;
+    void    *SecurityDescriptor;
+    void    *SecurityQualityOfService;
+} NT_OBJECT_ATTRIBUTES;
+
+static uint32_t nt_objname_to_ansi(const NT_OBJECT_ATTRIBUTES *oa, char *out, uint32_t cap) {
+    if (!oa || !oa->ObjectName || !oa->ObjectName->Buffer || cap < 2) return 0;
+    uint32_t chars = oa->ObjectName->Length / 2;
+    const WCHAR *ws = oa->ObjectName->Buffer;
+    uint32_t start = 0;
+    /* Strip \??\ or \\.\ prefix if present */
+    if (chars >= 4 && ws[0] == '\\' && ws[1] == '?' && ws[2] == '?' && ws[3] == '\\') start = 4;
+    else if (chars >= 4 && ws[0] == '\\' && ws[1] == '\\' && ws[2] == '.' && ws[3] == '\\') start = 4;
+    uint32_t o = 0;
+    for (uint32_t i = start; i < chars && o + 1 < cap; i++) {
+        uint16_t c = ws[i];
+        out[o++] = (c < 0x80) ? (char)c : '?';
+    }
+    out[o] = 0;
+    return o;
+}
+
+NTSTATUS NtCreateFile(
+    HANDLE *file_handle,
+    uint32_t desired_access,
+    NT_OBJECT_ATTRIBUTES *oa,
+    IO_STATUS_BLOCK *iosb,
+    int64_t *alloc_size,
+    uint32_t file_attrs,
+    uint32_t share_access,
+    uint32_t create_disposition,
+    uint32_t create_options,
+    void *ea_buffer,
+    uint32_t ea_length)
+{
+    (void)alloc_size; (void)file_attrs; (void)share_access;
+    (void)create_options; (void)ea_buffer; (void)ea_length;
+    if (!file_handle || !oa) return STATUS_INVALID_PARAMETER;
+    char ansi[128];
+    if (nt_objname_to_ansi(oa, ansi, sizeof(ansi)) == 0) {
+        if (iosb) { iosb->Status = STATUS_INVALID_PARAMETER; iosb->Information = 0; }
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Map NT CreateDisposition (0..5) -> kernel SSDT 10 disposition (1..5). */
+    uint32_t disp = 3; /* OPEN_EXISTING */
+    switch (create_disposition) {
+        case 0: disp = 2; break; /* FILE_SUPERSEDE -> CREATE_ALWAYS */
+        case 1: disp = 3; break; /* FILE_OPEN -> OPEN_EXISTING */
+        case 2: disp = 1; break; /* FILE_CREATE -> CREATE_NEW */
+        case 3: disp = 4; break; /* FILE_OPEN_IF -> OPEN_ALWAYS */
+        case 4: disp = 5; break; /* FILE_OVERWRITE -> TRUNCATE_EXISTING */
+        case 5: disp = 2; break; /* FILE_OVERWRITE_IF -> CREATE_ALWAYS */
+        default: disp = 3; break;
+    }
+    uint64_t out_h = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall4(SSDT_CREATE_FILE, (uint64_t)ansi, disp, desired_access, (uint64_t)&out_h);
+    if (st == STATUS_SUCCESS) {
+        *file_handle = (HANDLE)out_h;
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 1; }
+    } else {
+        *file_handle = 0;
+        if (iosb) { iosb->Status = st; iosb->Information = 0; }
+    }
+    return st;
+}
+
+NTSTATUS NtOpenFile(
+    HANDLE *file_handle,
+    uint32_t desired_access,
+    NT_OBJECT_ATTRIBUTES *oa,
+    IO_STATUS_BLOCK *iosb,
+    uint32_t share_access,
+    uint32_t open_options)
+{
+    return NtCreateFile(file_handle, desired_access, oa, iosb, NULL, 0, share_access, 1 /* FILE_OPEN */, open_options, NULL, 0);
+}
+
 NTSTATUS NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK *iosb, void *buf, uint32_t len, int64_t *off, uint32_t *key) {
     (void)ev; (void)apc; (void)ctx; (void)off; (void)key;
-    return (NTSTATUS)raw_syscall8(SSDT_WRITE_FILE, h, 0, 0, 0, (uint64_t)iosb, (uint64_t)buf, len, 0);
+    KERNEL_IOSB kiosb = {0, 0, 0};
+    NTSTATUS st = (NTSTATUS)raw_syscall8(SSDT_WRITE_FILE, h, 0, 0, 0, (uint64_t)&kiosb, (uint64_t)buf, len, 0);
+    if (iosb) {
+        iosb->Status = (NTSTATUS)kiosb.Status;
+        iosb->Information = kiosb.Information;
+    }
+    return st;
 }
 NTSTATUS NtReadFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK *iosb, void *buf, uint32_t len, int64_t *off, uint32_t *key) {
-    (void)ev; (void)apc; (void)ctx; (void)off; (void)key;
-    return (NTSTATUS)raw_syscall8(SSDT_READ_FILE, h, 0, 0, 0, (uint64_t)iosb, (uint64_t)buf, len, 0);
+    (void)ev; (void)apc; (void)ctx; (void)key;
+    KERNEL_IOSB kiosb = {0, 0, 0};
+    uint32_t io_len = len;
+    NTSTATUS st = (NTSTATUS)raw_syscall8(SSDT_READ_FILE, h, 0, 0, 0, (uint64_t)&kiosb, (uint64_t)buf, (uint64_t)off, (uint64_t)&io_len);
+    if (iosb) {
+        iosb->Status = (NTSTATUS)kiosb.Status;
+        iosb->Information = kiosb.Information;
+    }
+    return st;
 }
 NTSTATUS NtOpenKey(HANDLE *out, uint32_t access, void *oa) {
     return (NTSTATUS)raw_syscall4(SSDT_OPEN_KEY, (uint64_t)out, access, (uint64_t)oa, 0);
@@ -486,6 +673,103 @@ NTSTATUS NtQueryValueKey(HANDLE h, UNICODE_STRING *name, uint32_t cls, void *inf
 NTSTATUS NtSetValueKey(HANDLE h, UNICODE_STRING *name, uint32_t ti, uint32_t type, void *data, uint32_t len) {
     return (NTSTATUS)raw_syscall6(SSDT_SET_VALUE_KEY, h, (uint64_t)name, ti, type, (uint64_t)data, len);
 }
+/* UTF-8 -> UTF-16 conversion. Wine kernelbase!MultiByteToWideChar
+ * calls it as (WCHAR *dest, ULONG dest_bytes, CPTABLEINFO *cp,
+ * const char *src) -- detected when arg2 is a small integer --
+ * while the documented 3-arg form passes UNICODE_STRING* /
+ * ANSI_STRING* / Allocate. Both conventions are supported. */
+static NTSTATUS utf8_to_wide(WCHAR *out, uint32_t out_bytes, const uint8_t *p, uint32_t src_len, uint32_t *out_count) {
+    uint32_t i = 0, o = 0;
+    while (i < src_len && p[i]) {
+        uint32_t cp;
+        uint8_t lead = p[i];
+        if (lead < 0x80) { cp = lead; i += 1; }
+        else if ((lead & 0xE0) == 0xC0 && i + 1 < src_len) { cp = ((lead & 0x1F) << 6) | (p[i+1] & 0x3F); i += 2; }
+        else if ((lead & 0xF0) == 0xE0 && i + 2 < src_len) { cp = ((lead & 0x0F) << 12) | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F); i += 3; }
+        else if ((lead & 0xF8) == 0xF0 && i + 3 < src_len) { cp = ((lead & 0x07) << 18) | ((p[i+1] & 0x3F) << 12) | ((p[i+2] & 0x3F) << 6) | (p[i+3] & 0x3F); i += 4; }
+        else { cp = 0xFFFD; i += 1; }
+        if (cp < 0x10000) {
+            if (out && (o + 1) * 2 > out_bytes) return STATUS_BUFFER_TOO_SMALL;
+            if (out) out[o] = (uint16_t)cp;
+            o += 1;
+        } else {
+            cp -= 0x10000;
+            if (out && (o + 2) * 2 > out_bytes) return STATUS_BUFFER_TOO_SMALL;
+            if (out) {
+                out[o] = (uint16_t)(0xD800 + (cp >> 10));
+                out[o + 1] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+            }
+            o += 2;
+        }
+    }
+    if (out_count) *out_count = o;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlUTF8ToUnicodeN(void *a1, void *a2, void *a3, void *a4) {
+    if ((uint64_t)a2 < 0x10000) {
+        /* 4-arg: (WCHAR *dest, ULONG dest_bytes, CPTABLEINFO *, const char *src) */
+        const uint8_t *src = (const uint8_t *)a4;
+        if (!src) return STATUS_INVALID_PARAMETER;
+        uint32_t len = 0;
+        while (src[len]) len++;
+        return utf8_to_wide((WCHAR *)a1, (uint32_t)(uint64_t)a2, src, len, NULL);
+    }
+    /* 3-arg: (UNICODE_STRING *dest, ANSI_STRING *src, BOOLEAN allocate) */
+    UNICODE_STRING *dest = (UNICODE_STRING *)a1;
+    ANSI_STRING *src = (ANSI_STRING *)a2;
+    uint32_t allocate = (uint32_t)(uint64_t)a3;
+    if (!dest || !src || !src->Buffer) return STATUS_INVALID_PARAMETER;
+    if (!dest->Buffer) {
+        if (!allocate) return STATUS_BUFFER_TOO_SMALL;
+        dest->Buffer = (WCHAR *)RtlAllocateHeap(NULL, 0, (uint32_t)src->Length * 2 + 2);
+        if (!dest->Buffer) return STATUS_NO_MEMORY;
+        dest->MaximumLength = (uint16_t)((uint32_t)src->Length * 2 + 2);
+    }
+    uint32_t cnt = 0;
+    NTSTATUS st = utf8_to_wide(dest->Buffer, dest->MaximumLength, (const uint8_t *)src->Buffer, src->Length, &cnt);
+    if (st == STATUS_SUCCESS) dest->Length = (uint16_t)(cnt * 2);
+    return st;
+}
+
+/* Message-table lookup: no message resources are staged, so
+ * honestly report the message as not found. */
+NTSTATUS RtlFindMessage(void *module, uint32_t table_id, uint32_t msg_id, uint32_t *lang, void *out) {
+    (void)module; (void)table_id; (void)msg_id; (void)lang; (void)out;
+    return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
+}
+
+NTSTATUS NtQueryVirtualMemory(HANDLE h, void *addr, uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len) {
+    (void)h; (void)cls; (void)ret_len;
+    return (NTSTATUS)raw_syscall6(SSDT_QUERY_VIRTUAL_MEMORY, (uint64_t)-1, (uint64_t)addr, 0, (uint64_t)buf, len, 0);
+}
+
+NTSTATUS NtQueryPerformanceCounter(int64_t *counter, int64_t *freq);
+
+/* Non-cryptographic PRNG (xorshift64*, seeded from the performance
+ * counter + PEB base) used by Wine bcryptprimitives!ProcessPrng.
+ * Honest degradation: adequate for std::rand seeding; NOT a CSPRNG. */
+static uint64_t g_prng_state = 0;
+BOOLEAN RtlGenRandom(void *buffer, uint32_t length) {
+    if (!buffer || length == 0) return FALSE;
+    if (g_prng_state == 0) {
+        int64_t cnt = 0, freq = 0;
+        NtQueryPerformanceCounter(&cnt, &freq);
+        g_prng_state = (uint64_t)cnt ^ ((uint64_t)get_peb() << 1) ^ 0x9E3779B97F4A7C15ull;
+        if (g_prng_state == 0) g_prng_state = 0x123456789abcdef0ull;
+    }
+    uint8_t *p = (uint8_t *)buffer;
+    uint32_t i = 0;
+    while (i < length) {
+        uint64_t x = g_prng_state;
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+        g_prng_state = x;
+        uint64_t v = x * 0x2545F4914F6CDD1Dull;
+        for (int k = 0; k < 8 && i < length; k++, i++) p[i] = (uint8_t)(v >> (k * 8));
+    }
+    return TRUE;
+}
+
 NTSTATUS NtQuerySystemTime(int64_t *out) {
     if (!out) return STATUS_INVALID_PARAMETER;
     return (NTSTATUS)raw_syscall4(SSDT_GET_SYS_TIME_FT, (uint64_t)out, 0, 0, 0);
@@ -502,6 +786,35 @@ NTSTATUS NtDelayExecution(BOOLEAN alertable, int64_t *interval) {
     }
     return (NTSTATUS)raw_syscall4(SSDT_DELAY_EXECUTION, alertable, ms, 0, 0);
 }
+NTSTATUS NtWaitForMultipleObjects(
+    uint32_t count,
+    const HANDLE *handles,
+    uint32_t wait_type,
+    BOOLEAN alertable,
+    const int64_t *timeout)
+{
+    (void)alertable;
+    if (count == 0 || !handles) return STATUS_INVALID_PARAMETER;
+    uint32_t ms = 0xFFFFFFFFu;
+    if (timeout) {
+        int64_t t = *timeout;
+        if (t < 0) {
+            uint64_t abs_100ns = (uint64_t)(-t);
+            uint64_t m = abs_100ns / 10000ull;
+            ms = (m > 0xFFFFFFFEull) ? 0xFFFFFFFEu : (uint32_t)m;
+        } else {
+            ms = 0;
+        }
+    }
+    /* Kernel WaitAll is arg2 != 0; NT WaitAll is wait_type == 0. */
+    return (NTSTATUS)raw_syscall4(
+        SSDT_WAIT_MULTIPLE,
+        (uint64_t)count,
+        (uint64_t)handles,
+        (uint64_t)(wait_type == 0 ? 1u : 0u),
+        (uint64_t)ms);
+}
+
 NTSTATUS NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, int64_t *timeout) {
     uint64_t ms = timeout ? (uint64_t)((*timeout < 0) ? (-*timeout / 10000ull) : *timeout) : 0xFFFFFFFFull;
     return (NTSTATUS)raw_syscall4(SSDT_WAIT_SINGLE, h, alertable, ms, 0);
@@ -515,6 +828,40 @@ void NtWakeByAddressSingle(void *addr) {
 }
 void NtWakeByAddressAll(void *addr) {
     raw_syscall4(SSDT_WAKE_ADDR_ALL, (uint64_t)addr, 0, 0, 0);
+}
+
+/* kernelbase.dll forwards WakeByAddress{Single,All} to these ntdll
+ * Rtl* names (verified via Wine 10.0 kernelbase export table). */
+void RtlWakeAddressSingle(void *addr) {
+    NtWakeByAddressSingle(addr);
+}
+void RtlWakeAddressAll(void *addr) {
+    NtWakeByAddressAll(addr);
+}
+
+/* Vectored exception handlers: no VEH dispatch is wired yet, so
+ * registration honestly fails (cookie 0) rather than faking a
+ * handler that never fires. Rust std falls back to SEH-free panic
+ * reporting when registration fails. */
+uint64_t RtlAddVectoredExceptionHandler(uint32_t first, void *handler) {
+    (void)first; (void)handler;
+    return 0;
+}
+uint64_t RtlAddVectoredContinueHandler(uint32_t first, void *handler) {
+    (void)first; (void)handler;
+    return 0;
+}
+
+/* Minimal unwind: .pdata-driven frame walking is not wired yet, so
+ * return 0 (end-of-unwind) honestly instead of looping on ControlPc.
+ * Rust std backtraces degrade to a short capture; panics still
+ * terminate the process cleanly. */
+uint64_t RtlVirtualUnwind(uint64_t control_pc, uint64_t image_base,
+                          void *context_record, void *handler_data,
+                          uint64_t *establisher_frame, void *context_record2) {
+    (void)control_pc; (void)image_base; (void)context_record;
+    (void)handler_data; (void)establisher_frame; (void)context_record2;
+    return 0;
 }
 NTSTATUS NtQuerySystemInformation(uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len) {
     return (NTSTATUS)raw_syscall4(SSDT_QUERY_SYS_INFO, cls, (uint64_t)buf, len, (uint64_t)ret_len);
@@ -1272,9 +1619,38 @@ void RtlInitCodePageTable(uint16_t *table_base, void *cp_info) {
 }
 
 NTSTATUS NtCreateKey(HANDLE *out, uint32_t access, void *oa, uint32_t ti, void *cls, uint32_t opts, uint32_t *disp) {
-    (void)access; (void)oa; (void)ti; (void)cls; (void)opts; (void)disp;
-    if (out) *out = 0;
-    return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED (skip registry writes safely) */
+    (void)ti; (void)cls; (void)opts;
+    return (NTSTATUS)raw_syscall8(SSDT_CREATE_KEY, (uint64_t)out, access, (uint64_t)oa, 0, 0, 0, (uint64_t)disp, 0);
+}
+
+NTSTATUS NtOpenKeyEx(HANDLE *out, uint32_t access, void *oa, uint32_t options) {
+    (void)options;
+    return (NTSTATUS)raw_syscall4(SSDT_OPEN_KEY_EX, (uint64_t)out, access, (uint64_t)oa, 0);
+}
+
+NTSTATUS NtEnumerateKey(HANDLE h, uint32_t index, uint32_t cls, void *info, uint32_t len, uint32_t *res) {
+    return (NTSTATUS)raw_syscall6(SSDT_ENUMERATE_KEY, h, index, cls, (uint64_t)info, len, (uint64_t)res);
+}
+
+NTSTATUS NtEnumerateValueKey(HANDLE h, uint32_t index, uint32_t cls, void *info, uint32_t len, uint32_t *res) {
+    return (NTSTATUS)raw_syscall6(SSDT_ENUMERATE_VALUE_KEY, h, index, cls, (uint64_t)info, len, (uint64_t)res);
+}
+
+NTSTATUS NtQueryKey(HANDLE h, uint32_t cls, void *info, uint32_t len, uint32_t *res) {
+    return (NTSTATUS)raw_syscall6(SSDT_QUERY_KEY, h, cls, (uint64_t)info, len, (uint64_t)res, 0);
+}
+
+/* DefWindowProcW/A forwarders (user32.dll -> ntdll.dll). Default
+ * window handling: return 0 (no special processing for the
+ * messages exercised by the Stage 3C GUI test; real default
+ * handling lives in win32u.dll's NtUserMessageCall dispatch). */
+int64_t NtdllDefWindowProc_W(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    (void)hwnd; (void)msg; (void)wp; (void)lp;
+    return 0;
+}
+int64_t NtdllDefWindowProc_A(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    (void)hwnd; (void)msg; (void)wp; (void)lp;
+    return 0;
 }
 
 NTSTATUS RtlOpenCurrentUser(uint32_t access, HANDLE *out) {
@@ -1577,7 +1953,10 @@ NTSTATUS NtQueryVolumeInformationFile(HANDLE file, IO_STATUS_BLOCK *iosb, void *
     if (!info || length < 8) return STATUS_BUFFER_TOO_SMALL;
     mem_zero(info, length);
     if (cls == 4 /* FileFsDeviceInformation */) {
-        *(uint32_t *)((uint8_t *)info + 0) = 0x50; /* FILE_DEVICE_CONSOLE / char-like */
+        /* The std handle is a serial port (COM1), NOT a console:
+         * report FILE_DEVICE_SERIAL_PORT so std's windows::write
+         * takes the WriteFile path instead of WriteConsoleW. */
+        *(uint32_t *)((uint8_t *)info + 0) = 0x2B; /* FILE_DEVICE_SERIAL_PORT */
         *(uint32_t *)((uint8_t *)info + 4) = 0;    /* Characteristics */
         if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 8; }
         return STATUS_SUCCESS;
@@ -1645,10 +2024,44 @@ void *RtlImageNtHeader(void *base) {
     return nt;
 }
 
+void *RtlImageRvaToVa(void *nt_hdr, void *base, uint32_t rva, void **last_sec);
+void *RtlImageDirectoryEntryToData(void *base, uint32_t dir_type, uint32_t dir_size, void **dir_entry) {
+    if (!base || !dir_entry) return NULL;
+    uint8_t *p = (uint8_t *)base;
+    if (p[0] != 'M' || p[1] != 'Z') return NULL;
+    uint32_t e_lfanew = *(uint32_t *)(p + 0x3C);
+    if (e_lfanew == 0 || e_lfanew > 0x10000) return NULL;
+    uint8_t *nt = p + e_lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E') return NULL;
+    /* PE32+ optional header: NumberOfRvaAndSizes at +108, dirs at +112. */
+    uint32_t num_dirs = *(uint32_t *)(nt + 24 + 108);
+    if (dir_type >= num_dirs) return NULL;
+    uint8_t *dirs = nt + 24 + 112;
+    uint8_t *de = dirs + dir_type * 8;
+    uint32_t rva = *(uint32_t *)de;
+    uint32_t size = *(uint32_t *)(de + 4);
+    (void)dir_size; /* Size = sizeof(IMAGE_DATA_DIRECTORY) buffer size. */
+    if (rva == 0) return NULL;
+    if (dir_entry) *dir_entry = de;
+    return RtlImageRvaToVa(nt, base, rva, NULL);
+}
+
 void *RtlImageRvaToVa(void *nt_hdr, void *base, uint32_t rva, void **last_sec) {
-    (void)nt_hdr; (void)last_sec;
-    if (!base) return NULL;
-    return (uint8_t *)base + rva;
+    if (!nt_hdr || !base) return NULL;
+    uint8_t *nt = (uint8_t *)nt_hdr;
+    uint16_t num_sec = *(uint16_t *)(nt + 6);
+    uint16_t opt_sz = *(uint16_t *)(nt + 20);
+    uint8_t *sec = nt + 24 + opt_sz;
+    for (uint16_t i = 0; i < num_sec; i++) {
+        uint32_t vsize = *(uint32_t *)(sec + 8);
+        uint32_t vaddr = *(uint32_t *)(sec + 12);
+        if (rva >= vaddr && rva < vaddr + vsize) {
+            if (last_sec) *last_sec = sec;
+            return (uint8_t *)base + vaddr + (rva - vaddr);
+        }
+        sec += 40;
+    }
+    return NULL;
 }
 
 BOOLEAN RtlCreateUnicodeString(UNICODE_STRING *dst, const WCHAR *src) {

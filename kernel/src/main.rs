@@ -477,6 +477,9 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m3_gpui_smoke();
                 init_stage3a_dll_test();
                 init_stage3b_wine_test();
+                init_stdhandle_test();
+                init_hello_test();
+                init_stage3b_rust_test();
                 init_stage3c_gui_test();
                 init_m5_taskmon();
                 init_m4_apps();
@@ -2188,6 +2191,35 @@ fn alloc_page_flags(protect: u32) -> mm::paging::PageFlags {
     }
 }
 
+/// Resolve a registry key handle to (node_index, granted access).
+/// Lookup order mirrors `cm_query_value`: active process table
+/// first, then the system table. Returns Err(status) on any
+/// resolution failure or non-key handle.
+fn resolve_key_handle(handle: u64) -> ntabi::KernelResult<(usize, u32)> {
+    // SAFETY: manager/table statics; single-CPU syscall context.
+    unsafe {
+        let manager = &*core::ptr::addr_of!(OBJECT_MANAGER);
+        let resolved = {
+            let ptable = &*core::ptr::addr_of!(PROCESS_HANDLE_TABLE);
+            let stable = &*core::ptr::addr_of!(SYSTEM_HANDLE_TABLE);
+            if ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire) != 0 {
+                ptable
+                    .lookup(handle as u32)
+                    .or_else(|_| stable.lookup(handle as u32))
+            } else {
+                stable.lookup(handle as u32)
+            }
+        };
+        let (slot, granted) = resolved?;
+        match manager.body(slot) {
+            Ok(ob::ObjectBody::KeyRef { node_index, .. }) => {
+                Ok((*node_index as usize, granted))
+            }
+            _ => Err(ntabi::NtStatus::INVALID_HANDLE),
+        }
+    }
+}
+
 impl nt::ssdt::SysServices for KernelSysServices {
     fn close_handle(&mut self, handle: u64) -> ntabi::NtStatus {
         // SAFETY: manager/table statics; single-CPU syscall context.
@@ -2287,7 +2319,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
             };
             let (slot, _granted) = match resolved {
                 Ok(v) => v,
-                Err(s) => return s,
+                Err(s) => {
+                    serial::write_str("WF-RESOLVE-FAIL handle=");
+                    serial::write_u64_dec(handle);
+                    serial::write_str(" status=");
+                    serial::write_u64_hex(s.0 as u64);
+                    serial::write_str("\n");
+                    return s;
+                }
             };
             match mgr.body(slot) {
                 Ok(ob::ObjectBody::Device { device_kind: 1 }) => {
@@ -2333,6 +2372,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let (base, size) = match regions.alloc(base_in, req.size, req.alloc_type, req.protect) {
                 Ok(v) => v,
                 Err(s) => {
+                    serial::write_str("ALLOC FAIL size=");
+                    serial::write_u64_dec(req.size);
+                    serial::write_str(" type=");
+                    serial::write_u64_dec(req.alloc_type as u64);
+                    serial::write_str(" status=");
+                    serial::write_u64_hex(s.0 as u64);
+                    serial::write_str("\n");
                     return s;
                 }
             };
@@ -2340,6 +2386,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
             req.size = size;
             ntabi::NtStatus::SUCCESS
         }
+    }
+
+    fn vm_region_at(&mut self, addr: u64) -> Option<(u64, u64, u32, bool)> {
+        // SAFETY: VM_REGIONS statics; syscall context.
+        unsafe { active_vm_regions_mut().find_containing(addr & !0xFFF) }
     }
 
     fn free_vm(
@@ -3400,10 +3451,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 Ok(v) => v,
                 Err(s) => return s,
             };
-            // TEB page: reserve + map one RW frame, fill Win64 fields.
+            // TEB pages (2 x 4 KiB = 8 KiB): Win64 TlsSlots[64] live at
+            // TEB+0x1480..0x1680 and TlsExpansionSlots at TEB+0x1780.
             let (teb_va, _) = match regions.alloc(
                 None,
-                0x1000,
+                0x2000,
                 nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT,
                 nt::vm::protect::PAGE_READWRITE,
             ) {
@@ -3416,6 +3468,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             // at stack_top-8; the rest of the stack is demand-paged.
             map_new_rw_page(root, stack_base + stack_sz - 0x1000, &mut flog);
             map_new_rw_page(root, teb_va, &mut flog);
+            map_new_rw_page(root, teb_va + 0x1000, &mut flog);
             let tid = 512 + idx as u32;
             init_m2_teb(root, teb_va, stack_base, stack_sz, tid);
             let start_slot = &mut (*core::ptr::addr_of_mut!(M2_THREAD_STARTS))[idx];
@@ -4173,6 +4226,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let _ = va_mem.write(peb_va + 0x18, &(peb_va + 0x100).to_le_bytes());
             let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
             let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+            let _ = va_mem.write(peb_va + 0xB8, &1u32.to_le_bytes()); // NumberOfProcessors
             let _ = va_mem.write(peb_va + 0xE8, &1u32.to_le_bytes());
             let _ = va_mem.write(peb_va + 0xEC, &1u32.to_le_bytes());
             let _ = va_mem.write(peb_va + 0xF0, &(peb_va + 0x30).to_le_bytes());
@@ -4504,6 +4558,46 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         }
                         ntabi::NtStatus::INFO_LENGTH_MISMATCH
                     }
+                }
+            }
+            23 => {
+                // SystemEntropyInformation: fill the caller buffer with
+                // non-cryptographic PRNG bytes (xorshift64* seeded from
+                // the LAPIC tick + frame stats; adequate for
+                // ProcessPrng/std rand seeding, NOT a CSPRNG).
+                if buf_ptr == 0 || buf_len == 0 {
+                    return ntabi::NtStatus::INVALID_PARAMETER;
+                }
+                let mut state = (self.tick_count_ms() as u64)
+                    .wrapping_mul(0x9E3779B97F4A7C15)
+                    ^ free_frames
+                    ^ total_frames.wrapping_mul(0x2545F4914F6CDD1D);
+                if state == 0 {
+                    state = 0x123456789abcdef0;
+                }
+                let mut scratch = alloc::vec![0u8; buf_len as usize];
+                let mut i = 0usize;
+                while i < scratch.len() {
+                    let mut x = state;
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    state = x;
+                    let v = x.wrapping_mul(0x2545F4914F6CDD1D);
+                    for k in 0..8 {
+                        if i >= scratch.len() {
+                            break;
+                        }
+                        scratch[i] = (v >> (k * 8)) as u8;
+                        i += 1;
+                    }
+                }
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, buf_len);
+                }
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &scratch) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
                 }
             }
             _ => ntabi::NtStatus::NOT_IMPLEMENTED,
@@ -4857,9 +4951,12 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // SAFETY: statics; single-CPU syscall context.
         unsafe {
             loop {
-                if DESKTOP_SURFACE_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
-                    ps2_drain_to_surfaces();
-                }
+                // Drain PS/2 into surface queues unconditionally:
+                // the hit-test routes only to active surfaces, so
+                // this is safe during harness runs too (previously
+                // gated on DESKTOP_SURFACE_ACTIVE, which starved
+                // ring-3 message loops before the desktop started).
+                ps2_drain_to_surfaces();
                 let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
                 if !comp.slots[slot].active {
                     return ntabi::NtStatus::INVALID_HANDLE;
@@ -4874,9 +4971,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
                     return ntabi::NtStatus::TIMEOUT;
                 }
-                if !switch_to_ready_peer() {
-                    m3::syscall_idle_hlt();
-                }
+                // Park in hlt (interrupts enabled inside) so the
+                // PS/2 IRQ drains the next packet; do NOT yield to
+                // a peer — switch_to_ready_peer can resume the
+                // harness thread and end the ring-3 run early.
+                m3::syscall_idle_hlt();
             }
         }
     }
@@ -5538,6 +5637,201 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
         }
     }
+
+    fn cm_create_key(
+        &mut self,
+        name_units: &[u16],
+        desired_access: u32,
+    ) -> ntabi::KernelResult<(u64, u32, u32)> {
+        let name = cm::tree::decode_utf16_lossy(name_units)?;
+        // SAFETY: registry static; single-CPU syscall context.
+        let created = unsafe {
+            let tree = &mut *core::ptr::addr_of_mut!(REGISTRY_TREE);
+            let existed = tree.find_key(name.as_str()).is_some();
+            tree.create_key_path(name.as_str())?;
+            !existed
+        };
+        // Open the (now existing) key; disposition: 1 created, 2 opened.
+        match self.cm_open_key(name_units, desired_access) {
+            Ok((handle, granted)) => Ok((handle, granted, if created { 1 } else { 2 })),
+            Err(s) => Err(s),
+        }
+    }
+
+    fn cm_enumerate_key(
+        &mut self,
+        handle: u64,
+        index: u32,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> (ntabi::NtStatus, usize) {
+        let (node_idx, granted) = match resolve_key_handle(handle) {
+            Ok(v) => v,
+            Err(s) => return (s, 0),
+        };
+        if granted & se::acl::access_mask::GENERIC_READ == 0 {
+            return (ntabi::NtStatus::ACCESS_DENIED, 0);
+        }
+        // SAFETY: registry static; single-CPU syscall context.
+        unsafe {
+            let tree = &*core::ptr::addr_of!(REGISTRY_TREE);
+            let Ok(node) = tree.node(node_idx) else {
+                return (ntabi::NtStatus::INVALID_HANDLE, 0);
+            };
+            // Walk children to the `index`-th subkey.
+            let mut cur = node.first_child;
+            let mut i = 0u32;
+            while let Some(idx) = cur {
+                if i == index {
+                    let Ok(child) = tree.node(idx) else {
+                        return (ntabi::NtStatus::INVALID_HANDLE, 0);
+                    };
+                    let name_bytes = child.name.as_bytes().len();
+                    let (required, header) = match info_class {
+                        0 => (4 + name_bytes, 4usize), // KEY_BASIC_INFORMATION
+                        1 => (8 + name_bytes, 8usize), // KEY_NODE_INFORMATION
+                        _ => return (ntabi::NtStatus::INVALID_PARAMETER, 0),
+                    };
+                    if out.len() < required {
+                        return (ntabi::NtStatus::BUFFER_TOO_SMALL, required);
+                    }
+                    if info_class == 0 {
+                        out[0..4].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                    } else {
+                        out[0..8].copy_from_slice(&0u64.to_le_bytes()); // LastWriteTime
+                        out[8..12].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                    }
+                    out[header..header + name_bytes]
+                        .copy_from_slice(&child.name.as_bytes()[..name_bytes]);
+                    return (ntabi::NtStatus::SUCCESS, required);
+                }
+                i += 1;
+                cur = tree.node(idx).ok().and_then(|n| n.next_sibling);
+            }
+            (ntabi::NtStatus::NO_MORE_ENTRIES, 0)
+        }
+    }
+
+    fn cm_enumerate_value_key(
+        &mut self,
+        handle: u64,
+        index: u32,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> (ntabi::NtStatus, usize) {
+        let (node_idx, granted) = match resolve_key_handle(handle) {
+            Ok(v) => v,
+            Err(s) => return (s, 0),
+        };
+        if granted & se::acl::access_mask::GENERIC_READ == 0 {
+            return (ntabi::NtStatus::ACCESS_DENIED, 0);
+        }
+        // SAFETY: registry static; single-CPU syscall context.
+        unsafe {
+            let tree = &*core::ptr::addr_of!(REGISTRY_TREE);
+            let Ok(node) = tree.node(node_idx) else {
+                return (ntabi::NtStatus::INVALID_HANDLE, 0);
+            };
+            if (index as usize) >= node.value_count {
+                return (ntabi::NtStatus::NO_MORE_ENTRIES, 0);
+            }
+            let value = &node.values[index as usize];
+            let name_bytes = value.name.as_bytes().len();
+            let (required, header) = match info_class {
+                0 => (12 + name_bytes, 12usize), // KEY_VALUE_BASIC_INFORMATION
+                1 => (8 + value.data_len, 8usize), // KEY_VALUE_PARTIAL_INFORMATION
+                2 => (16 + name_bytes + value.data_len, 16usize), // KEY_VALUE_FULL_INFORMATION
+                _ => return (ntabi::NtStatus::INVALID_PARAMETER, 0),
+            };
+            if out.len() < required {
+                return (ntabi::NtStatus::BUFFER_TOO_SMALL, required);
+            }
+            match info_class {
+                0 => {
+                    out[0..4].copy_from_slice(&0u32.to_le_bytes()); // TitleIndex
+                    out[4..8].copy_from_slice(&value.ty.to_le_bytes());
+                    out[8..12].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                    out[12..12 + name_bytes]
+                        .copy_from_slice(&value.name.as_bytes()[..name_bytes]);
+                }
+                1 => {
+                    out[0..4].copy_from_slice(&value.ty.to_le_bytes());
+                    out[4..8].copy_from_slice(&(value.data_len as u32).to_le_bytes());
+                    out[8..8 + value.data_len]
+                        .copy_from_slice(&value.data[..value.data_len]);
+                }
+                _ => {
+                    out[0..4].copy_from_slice(&0u32.to_le_bytes()); // TitleIndex
+                    out[4..8].copy_from_slice(&value.ty.to_le_bytes());
+                    out[8..12].copy_from_slice(&(value.data_len as u32).to_le_bytes());
+                    out[12..16].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                    out[16..16 + name_bytes]
+                        .copy_from_slice(&value.name.as_bytes()[..name_bytes]);
+                    out[16 + name_bytes..16 + name_bytes + value.data_len]
+                        .copy_from_slice(&value.data[..value.data_len]);
+                }
+            }
+            let _ = header;
+            (ntabi::NtStatus::SUCCESS, required)
+        }
+    }
+
+    fn cm_query_key(&mut self, handle: u64, info_class: u32, out: &mut [u8]) -> (ntabi::NtStatus, usize) {
+        let (node_idx, granted) = match resolve_key_handle(handle) {
+            Ok(v) => v,
+            Err(s) => return (s, 0),
+        };
+        if granted & se::acl::access_mask::GENERIC_READ == 0 {
+            return (ntabi::NtStatus::ACCESS_DENIED, 0);
+        }
+        // SAFETY: registry static; single-CPU syscall context.
+        unsafe {
+            let tree = &*core::ptr::addr_of!(REGISTRY_TREE);
+            let Ok(node) = tree.node(node_idx) else {
+                return (ntabi::NtStatus::INVALID_HANDLE, 0);
+            };
+            let mut subkeys: u32 = 0;
+            let mut cur = node.first_child;
+            while let Some(idx) = cur {
+                subkeys += 1;
+                cur = tree.node(idx).ok().and_then(|n| n.next_sibling);
+            }
+            let name_bytes = node.name.as_bytes().len();
+            let required = match info_class {
+                0 => 24usize, // KEY_BASIC_INFORMATION (no name)
+                1 => 24 + name_bytes, // KEY_NODE_INFORMATION
+                2 => 24usize, // KEY_FULL_INFORMATION
+                _ => return (ntabi::NtStatus::INVALID_PARAMETER, 0),
+            };
+            if out.len() < required {
+                return (ntabi::NtStatus::BUFFER_TOO_SMALL, required);
+            }
+            match info_class {
+                0 => {
+                    out[0..8].copy_from_slice(&0u64.to_le_bytes()); // LastWriteTime
+                    out[8..12].copy_from_slice(&subkeys.to_le_bytes());
+                    out[12..16].copy_from_slice(&(node.value_count as u32).to_le_bytes());
+                    out[16..20].copy_from_slice(&0u32.to_le_bytes()); // Reserved
+                }
+                1 => {
+                    out[0..8].copy_from_slice(&0u64.to_le_bytes());
+                    out[8..12].copy_from_slice(&subkeys.to_le_bytes());
+                    out[12..16].copy_from_slice(&(node.value_count as u32).to_le_bytes());
+                    out[16..20].copy_from_slice(&0u32.to_le_bytes());
+                    out[20..24].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                    out[24..24 + name_bytes]
+                        .copy_from_slice(&node.name.as_bytes()[..name_bytes]);
+                }
+                _ => {
+                    out[0..8].copy_from_slice(&0u64.to_le_bytes());
+                    out[8..12].copy_from_slice(&subkeys.to_le_bytes());
+                    out[12..16].copy_from_slice(&(node.value_count as u32).to_le_bytes());
+                    out[16..20].copy_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            (ntabi::NtStatus::SUCCESS, required)
+        }
+    }
 }
 
 static mut KERNEL_SERVICES: KernelSysServices = KernelSysServices {
@@ -5856,7 +6150,12 @@ fn switch_to_ready_peer() -> bool {
             .iter()
             .copied()
             .find(|&c| {
+                // Ring-3 threads never yield to the harness thread
+                // (id 1): only NtTerminateProcess resumes it. Yielding
+                // to it ends the ring-3 run early (STAGE3C message
+                // loop parked in gdi_poll_input_event).
                 c != cur
+                    && !(cur >= 100 && c == 1)
                     && matches!(
                         (&*core::ptr::addr_of!(SCHEDULER)).state_of(ke::ThreadId(c)),
                         Ok(ke::scheduler::ThreadState::Ready)
@@ -5896,7 +6195,12 @@ fn switch_to_ready_peer_locked(cur: u32) -> bool {
             .iter()
             .copied()
             .find(|&c| {
+                // Ring-3 threads never yield to the harness thread
+                // (id 1): only NtTerminateProcess resumes it. Yielding
+                // to it ends the ring-3 run early (STAGE3C message
+                // loop parked in gdi_poll_input_event).
                 c != cur
+                    && !(cur >= 100 && c == 1)
                     && matches!(
                         (&*core::ptr::addr_of!(SCHEDULER)).state_of(ke::ThreadId(c)),
                         Ok(ke::scheduler::ThreadState::Ready)
@@ -5956,14 +6260,15 @@ fn init_m2_teb(root: u64, teb_va: u64, stack_base: u64, stack_size: u64, tid: u3
         w64(teb_va + 0x30, teb_va, &mut va_mem); // NtTib.Self
         w64(teb_va + 0x40, 1, &mut va_mem); // ClientId.UniqueProcess
         w64(teb_va + 0x48, tid as u64, &mut va_mem); // ClientId.UniqueThread
-        w64(teb_va + 0x58, teb_va + 0x558, &mut va_mem); // ThreadLocalStoragePointer
+        w64(teb_va + 0x58, teb_va + 0x558, &mut va_mem); // ThreadLocalStoragePointer (static .tls array)
         w64(
             teb_va + 0x60,
             M2_PEB_VA.load(core::sync::atomic::Ordering::Relaxed),
             &mut va_mem,
         ); // PEB
-        // Static TLS: one block per template, copied into
-        // TEB.TlsSlots[index] (TEB+0x558 + index*8).
+        // Static TLS: one block per template, indexed via
+        // TEB.ThreadLocalStoragePointer (TEB+0x558 + index*8) so it
+        // never collides with Wine's dynamic TlsSlots (TEB+0x1480).
         let count = *core::ptr::addr_of!(M2_TLS_COUNT);
         for idx in 0..count.min(16) {
             let (template_va, size, align) =
@@ -8637,6 +8942,18 @@ fn init_stage3b_wine_test() {
     run_real_pe_dll_process("STAGE3B", "STAGE3B.EXE", "stage3b.exe");
 }
 
+fn init_stdhandle_test() {
+    run_real_pe_dll_process("STDHANDLE", "STDHANDL.EXE", "stdhandle.exe");
+}
+
+fn init_hello_test() {
+    run_real_pe_dll_process("HELLO", "HELLO.EXE", "hello.exe");
+}
+
+fn init_stage3b_rust_test() {
+    run_real_pe_dll_process("STAGE3B-RUST", "STAGE3BR.EXE", "stage3b_rust.exe");
+}
+
 fn init_stage3c_gui_test() {
     run_real_pe_dll_process("STAGE3C", "STAGE3C.EXE", "stage3c.exe");
 }
@@ -8935,6 +9252,9 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         let _ = va_mem.write(peb_va + 0x18, &ldr_va.to_le_bytes());
         let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
         let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+        // PEB.NumberOfProcessors (@0xB8): Wine SystemFunction036 sizes
+        // its SystemEntropyInformation request from this field.
+        let _ = va_mem.write(peb_va + 0xB8, &1u32.to_le_bytes());
         // PEB.TlsBitmap (@0x78) -> RTL_BITMAP { SizeOfBitMap=64, Buffer=peb+0x80 }
         // (exact Wine 10.0 / Win64 PEB offset used by kernelbase!TlsAlloc).
         let tls_bm_va = peb_va + 0x3000;
@@ -8975,10 +9295,11 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
 
         let teb_va = regions
-            .alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)
+            .alloc(None, 0x2000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)
             .expect("Stage3A TEB")
             .0;
         map_new_rw_page(root, teb_va, &mut flog);
+        map_new_rw_page(root, teb_va + 0x1000, &mut flog);
         init_m2_teb(root, teb_va, stack_base, 0x10_0000, 101);
 
         // Emit topological DllMain(DLL_PROCESS_ATTACH) -> exe entry bootstrap stub.
@@ -9062,7 +9383,12 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             core::ptr::addr_of_mut!(M2_MAIN_SYSCALL_STACK) as u64 + 64 * 1024;
         let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         let _ = sched.add_thread(ke::ThreadId(101), 16, true);
+        // Block the harness thread (1) so the tick hook never
+        // preempts the ring-3 run back to MAIN_CONTEXT; only
+        // NtTerminateProcess resumes it (terminate-resume below).
+        // (switch_to(101) alone would leave 1 Ready.)
         let _ = sched.switch_to(ke::ThreadId(101));
+        let _ = sched.block(ke::ThreadId(1));
         (*core::ptr::addr_of_mut!(MAIN_CONTEXT)).cr3 = hal::cpu::read_cr3();
         nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
         CURRENT_USER_ID.store(101, core::sync::atomic::Ordering::Relaxed);
@@ -9075,16 +9401,30 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         }
         serial::write_str(tag);
         serial::write_str(": entering ring 3 (real PE DLLs)\n");
+        // Wire worker-thread return address to ntdll!RtlExitUserThread
+        // so returning from a spawned thread proc terminates cleanly.
+        if let Some(nt_m) = mods.iter().find(|m| m.norm_name.eq_ignore_ascii_case("ntdll.dll")) {
+            if let Ok(Some(exit_va)) = ldr::find_export(
+                &mut va_mem,
+                nt_m.base,
+                nt_m.info.directories[ldr::pe::img::DIRECTORY_EXPORT],
+                "RtlExitUserThread",
+            ) {
+                M2_EXIT_THREAD_VA.store(exit_va, core::sync::atomic::Ordering::Release);
+            }
+        }
         ke::context::context_switch(
             core::ptr::addr_of_mut!(MAIN_CONTEXT),
             &mut ut.context as *mut ke::context::KernelContext,
         );
+        M2_EXIT_THREAD_VA.store(0, core::sync::atomic::Ordering::Release);
         serial::write_str(tag);
         serial::write_str(": returned to kernel\n");
 
         // Teardown cleanly.
         let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         let _ = sched.block(ke::ThreadId(101));
+        let _ = sched.wake(ke::ThreadId(1));
         let _ = sched.mark_running(ke::ThreadId(1));
         *core::ptr::addr_of_mut!(USER_THREAD) = None;
         let _ = regions.free(stack_base, 0, nt::vm::alloc_type::MEM_RELEASE);
@@ -9401,8 +9741,9 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         // WindowTitle (0xB0) stays empty (zeroed page).
         set_us(params_va + 0xC0, 0x70, &mut va_mem); // DesktopName
         M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
-        let teb_va = own(regions, 0x1000).expect("M2 TEB reservation");
+        let teb_va = own(regions, 0x2000).expect("M2 TEB reservation");
         map_new_rw_page(root, teb_va, &mut flog);
+        map_new_rw_page(root, teb_va + 0x1000, &mut flog);
         init_m2_teb(root, teb_va, stack_base, 0x20_0000, 101);
 
         // --- Main user thread (101) + ring-3 entry ---
@@ -9948,6 +10289,51 @@ fn init_m9(kernel_load_base: u64) {
                 serial::write_str(" nodes=");
                 serial::write_u64_dec(tree.node_count as u64);
                 serial::write_str("\n");
+                // Pre-populate the essential Windows keys Wine
+                // advapi32 reads at startup (Stage 3C Registry).
+                // Created nodes get a null-DACL SYSTEM descriptor
+                // (fail-closed otherwise); values use REG_SZ/REG_DWORD.
+                let mut set_sz = |tree: &mut cm::RegistryTree, path: &str, name: &str, val: &str| {
+                    if let Ok(idx) = tree.create_key_path(path) {
+                        if let Ok(node) = tree.node_mut(idx) {
+                            if node.security.is_none() {
+                                node.security = Some(se::acl::SecurityDescriptor::null_dacl(
+                                    se::Sid::local_system(),
+                                ));
+                            }
+                            let mut utf16 = [0u16; 128];
+                            let mut n = 0usize;
+                            for ch in val.chars() {
+                                let mut enc = [0u16; 2];
+                                for &u in ch.encode_utf16(&mut enc).iter() {
+                                    if n < utf16.len() {
+                                        utf16[n] = u;
+                                        n += 1;
+                                    }
+                                }
+                            }
+                            let mut bytes = [0u8; 256];
+                            let blen = n * 2;
+                            for i in 0..n {
+                                bytes[i * 2..i * 2 + 2]
+                                    .copy_from_slice(&utf16[i].to_le_bytes());
+                            }
+                            let _ = node.set_value(
+                                cm::tree::NameBuf::from_str(name).unwrap_or_default(),
+                                cm::tree::reg_type::REG_SZ,
+                                &bytes[..blen],
+                            );
+                        }
+                    }
+                };
+                set_sz(tree, "\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "ProductName", "RustOs");
+                set_sz(tree, "\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentVersion", "10.0");
+                set_sz(tree, "\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "ACP", "1252");
+                set_sz(tree, "\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "OEMCP", "437");
+                set_sz(tree, "\\SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", "install-language", "0409");
+                set_sz(tree, "\\Control Panel\\International", "sLanguage", "en-US");
+                set_sz(tree, "\\Control Panel\\International", "Locale", "00000409");
+                set_sz(tree, "\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", "1");
             }
             Err(s) => {
                 serial::write_str("CM BUGCHECK: hive parse failed ");
