@@ -2364,9 +2364,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     if idx < 16 {
                         if let Some(ep) = eps[idx].take() {
                             if ep.sock_handle != 0 {
-                                let stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
                                 let table = &mut *core::ptr::addr_of_mut!(NET_SOCKETS);
-                                let _ = net::afd::afd_close(stack, table, ep.sock_handle);
+                                if let Some(vs) = (*core::ptr::addr_of_mut!(VIRTIO_STACK)).as_mut() {
+                                    let _ = net::afd::afd_close(vs, table, ep.sock_handle);
+                                } else {
+                                    let stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
+                                    let _ = net::afd::afd_close(stack, table, ep.sock_handle);
+                                }
                             }
                             return ntabi::NtStatus::SUCCESS;
                         }
@@ -4208,8 +4212,21 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let Some(ep) = eps.get_mut(idx).and_then(|o| o.as_mut()) else {
                 return Err(ntabi::NtStatus::INVALID_HANDLE);
             };
-            let stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
             let table = &mut *core::ptr::addr_of_mut!(NET_SOCKETS);
+            let virtio_opt = (*core::ptr::addr_of_mut!(VIRTIO_STACK)).as_mut();
+            let lo_stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
+            // Helper macro dispatches AFD ops onto live VIRTIO_STACK when present,
+            // falling back to loopback NET_STACK if VirtIO-Net was not probed.
+            macro_rules! with_net_stack {
+                ($s:ident => $body:expr) => {
+                    if let Some($s) = virtio_opt {
+                        $body
+                    } else {
+                        let $s = lo_stack;
+                        $body
+                    }
+                };
+            }
             match ioctl {
                 IOCTL_AFD_WINE_CREATE => {
                     if in_buf.len() < 12 {
@@ -4222,9 +4239,9 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         return Err(ntabi::NtStatus::NOT_SUPPORTED);
                     }
                     let sh = if sock_type == 2 {
-                        net::afd::afd_socket_udp(stack, table)
+                        with_net_stack!(stack => net::afd::afd_socket_udp(stack, table))
                     } else {
-                        net::afd::afd_socket_tcp::<net::LoopbackLink>(table)
+                        net::afd::afd_socket_tcp::<VirtioLinkAdapter>(table)
                     }
                     .map_err(|e| e.to_ntstatus())?;
                     ep.sock_handle = sh;
@@ -4248,7 +4265,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     }
                     let sa = net::afd::SockAddrIn::parse(&in_buf[4..20], 16)
                         .map_err(|e| e.to_ntstatus())?;
-                    net::afd::afd_bind(stack, table, ep.sock_handle, &sa)
+                    with_net_stack!(stack => net::afd::afd_bind(stack, table, ep.sock_handle, &sa))
                         .map_err(|e| e.to_ntstatus())?;
                     ep.local_addr = sa;
                     if out_buf.len() >= 16 {
@@ -4269,7 +4286,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         return Err(ntabi::NtStatus::INVALID_PARAMETER);
                     }
                     let port = ep.local_addr.port();
-                    net::afd::afd_listen(stack, table, ep.sock_handle, port)
+                    with_net_stack!(stack => net::afd::afd_listen(stack, table, ep.sock_handle, port))
                         .map_err(|e| e.to_ntstatus())?;
                     Ok(0)
                 }
@@ -4279,8 +4296,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     }
                     let sa = net::afd::SockAddrIn::parse(&in_buf[8..24], 16)
                         .map_err(|e| e.to_ntstatus())?;
-                    net::afd::afd_connect(stack, table, ep.sock_handle, &sa, ep.local_port_seq)
-                        .map_err(|e| e.to_ntstatus())?;
+                    with_net_stack!(stack => {
+                        let res = net::afd::afd_connect(stack, table, ep.sock_handle, &sa, ep.local_port_seq);
+                        for _ in 0..8 {
+                            let _ = stack.poll_once();
+                        }
+                        res
+                    })
+                    .map_err(|e| e.to_ntstatus())?;
                     Ok(0)
                 }
                 IOCTL_AFD_WINE_SENDMSG => {
@@ -4309,13 +4332,17 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     if dlen > 0 && dptr != 0 {
                         nt::probe::copy_from_user(self.user_mem(), dptr, &mut payload[..dlen])?;
                     }
-                    let n = net::afd::afd_send(
-                        stack,
-                        table,
-                        ep.sock_handle,
-                        &payload[..dlen],
-                        udp_dst.as_ref(),
-                    )
+                    let n = with_net_stack!(stack => {
+                        let r = net::afd::afd_send(
+                            stack,
+                            table,
+                            ep.sock_handle,
+                            &payload[..dlen],
+                            udp_dst.as_ref(),
+                        );
+                        let _ = stack.poll_once();
+                        r
+                    })
                     .map_err(|e| e.to_ntstatus())?;
                     Ok(n)
                 }
@@ -4335,8 +4362,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let dptr = u64::from_le_bytes(wbuf[8..16].try_into().unwrap());
                     let mut rx = [0u8; 1400];
                     let mut from = None;
-                    let n = net::afd::afd_recv(stack, table, ep.sock_handle, &mut rx[..dlen], &mut from)
-                        .map_err(|e| e.to_ntstatus())?;
+                    let n = with_net_stack!(stack => {
+                        for _ in 0..8 {
+                            let _ = stack.poll_once();
+                        }
+                        net::afd::afd_recv(stack, table, ep.sock_handle, &mut rx[..dlen], &mut from)
+                    })
+                    .map_err(|e| e.to_ntstatus())?;
                     if n > 0 && dptr != 0 {
                         nt::probe::copy_to_user(self.user_mem(), dptr, &rx[..n])?;
                     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a standalone WinSock2 x64 compatibility test binary (`WINNETTEST.EXE`).
+r"""Build a standalone WinSock2 x64 compatibility test binary (`WINNETTEST.EXE`).
 
 Exercises unmodified Wine 10.0 `ws2_32.dll` -> native `ntdll.dll!NtDeviceIoControlFile`
 (SSDT 96) -> `\Device\Afd\Endpoint` -> `net::afd` with 0 `ldr/src/shim.rs` shims.

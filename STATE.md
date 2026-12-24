@@ -11,6 +11,10 @@ ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
 - **`M2_MAIN_IRQ_STACK` `#PF` fix (`kernel/src/main.rs`)**: root cause of intermittent `0x20f7a8` `kPF` was `TSS.RSP0` pointing at `USER_THREAD_STACK` top (colliding with thread 101's saved context/`iretq` frame during ring-3 timer IRQs). Added dedicated 16 KiB `M2_MAIN_IRQ_STACK` → **5/5 consecutive WHPX boots green** (`M3-PASS`, `WINETEST`, `SLINT: first frame presented`, `0` `#PF`s, `BUGCHECK: 0`).
 - **`TEB.StaticUnicodeString` fix (`kernel/src/main.rs::init_m2_teb`)**: initialized `TEB+0x1258` (`UNICODE_STRING`) pointing to `TEB+0x1268` (261 WCHARs, per `.ref/wine-10.0/include/winternl.h:553-554`). Fixes `kernelbase!file_name_AtoW` across all `*A` Win32 APIs (`GetModuleHandleA("ntdll.dll")` now passes!).
+- **2026-12-24 (Commit #2 — `\Device\Afd` wired to `VIRTIO_STACK` + Docs Sync)**:
+  - `kernel/src/main.rs`: `device_io_control_file` and `close_handle` (`0x7000..0x7100`) now dispatch onto live `VIRTIO_STACK` (`VirtioLinkAdapter`) with `poll_once()` pumping RX/TX on `CONNECT`/`SENDMSG`/`RECVMSG`, falling back to `NET_STACK` if VirtIO-Net is absent.
+  - Note: `WINNET.EXE` runs during boot before `init_m12` initializes VirtIO-Net; live `connect()`/DNS HTTP `GET` should run after `init_m12` (e.g. from Terminal).
+  - `5/5` consecutive WHPX boots green (`5798e88`, `BUGCHECK: 0`, `~10.8s` each); `WINETEST` **`66 pass / 0 fail / 0 skip`** (`overflow=0`).
 - **2026-12-24 (Commit #2 — `WINNET-AFD-PASS` + Docs Sync)**:
   - Added `tools/build_winnettest.py` (`WINNET.EXE`, linked purely against `ws2_32.dll` + `kernel32.dll`, 0 shims) and staged into `blk-test.img`.
   - WHPX verified (`target/winnet-test.log`, `overflow=0`): Wine 10.0 `ws2_32.dll` → `ntdll.dll!NtDeviceIoControlFile` (SSDT `96`) → `\Device\Afd\Endpoint`: `WSAStartup(0x0202) rc=0`, `socket(UDP)=0x7000`, `socket(TCP)=0x7010`, `bind(UDP:54321) rc=0`, `connect(10.0.2.2:80)` returned `WSAEINVAL` (`10022`, `NET_STACK` on loopback; full VirtIO-Net/DNS HTTP GET queued next).
