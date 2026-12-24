@@ -928,3 +928,17 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
 - **Honest `File Explorer` (`rustyfiles.exe`) blocker:** Upstream `.ref/rustyfiles` compiles cleanly (`target/rf_probe/release/rustyfiles.exe`, **107.3 MiB**), but exceeds `kernel/src/kheap.rs`'s `96 MiB` `HEAP_SIZE` and imports **56 DLLs / 816 symbols** (incl. `wlanapi`, `wininet`, `winhttp`, `propsys`, `wintrust`). Kept the existing Slint Explorer active rather than substituting a silent clone.
 - **CI parity (all 3 jobs exit 0):** `cargo test` (exit 0), `ntoskrnl --release` (exit 0), `uefi-bootloader` (exit 0); `blk-test.img` (321 MiB) and `esp-release.img` freshly rebuilt.
 - **Next task:** Commit #4 — Desktop WHPX self-test & screenshots + GTA III WHPX check; Commit #5 — GTA San Andreas (`gta_sa.exe`) audit & `d3d9_sw.rs` / WOW64 streaming.
+
+## Commit #4 — Autonomous WHPX Desktop Self-Test & `gta_sa.exe` Audit (2026-12-24)
+
+- **Added `tools/self_test_final.py`** (1920×1080 headless WHPX autonomous desktop self-test via HMP `mouse_move` / `mouse_button` / `sendkey` / `screendump`).
+- **Live WHPX desktop verification (`target/self-test-final.log`):**
+  - **WHPX desktop boot time:** **`12.7 s`** (`M1-PASS: 1`, `M2-PASS: 2`, `M3-PASS: 1`, `STAGE3A-PASS: 1`, `STAGE3B-WINE-PASS: 1`, `STAGE3C-GUI-PASS: 1`, `SLINT: first frame presented: 1`, `BUGCHECK: 0`, `S16: 0`, `overflow=0: 10`).
+  - **Cursor sweep across wallpaper, icons & all 3 dock pills:** 0 phantom clicks.
+  - **`target/final_review/explorer_clean_c.png`:** clean `C:\` listing (no legacy `HYPR*`/`BUSYWORK` exes; `SYSTEM/`, `WINDOWS/`, `DESKTOP/`, `STAGE3*.EXE`).
+  - **`target/final_review/desktop_all_apps.png`:** fixed Terminal input bar cleanly readable (`C:\> stage3c.exe` above `C:\ · exit 0`), `started pid=108` live Wine 10.0 `STAGE3C.EXE` window composited on top of Explorer + Terminal with clean 3-island dock.
+  - **`target/final_review/desktop_after_close.png`:** captured after clicking live Wine 10.0 window (note: async window click close did not teardown within 1.2 s; tracked as honest follow-up).
+- **`GTA san andreas\gta_sa.exe` PE32 audit (unencrypted v1.0 US):**
+  - `PE32` (`machine=0x14C`, `magic=0x10B`, `base=0x0040_0000`, `entry=0x0042_4570`, `size=0x0117_7000`, `11` sections, `14,383,616` bytes on disk, total directory **`4.66 GiB`**).
+  - Static IAT imports (9 DLLs): `WINMM.dll`, `vorbisfile.dll`, `WS2_32.dll`, `EAX.DLL`, `KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, `ADVAPI32.dll`, `ole32.dll` (runtime loads `d3d9.dll`, `dinput8.dll`, `dsound.dll`, `ogg.dll`, `vorbis.dll`).
+- **Next task:** Commit #5 — `win32k/src/d3d9_sw.rs` software D3D9 skeleton sharing `d3d8_sw.rs`, optional `--gtasa-go` flags in `make_blk.py`/`boot_test.py`, final docs + CI parity + detached windowed WHPX launch.
