@@ -1506,15 +1506,16 @@ static uint64_t find_export_in_pe(uint64_t base, const char *sym, uint32_t ordin
 
 static int dll_name_matches(const UNICODE_STRING *entry_base, const UNICODE_STRING *query) {
     if (!entry_base || !entry_base->Buffer || !query || !query->Buffer) return 0;
-    uint32_t qlen = query->Length / 2;
+    uint32_t orig_len = query->Length / 2;
     const WCHAR *qb = query->Buffer;
-    /* Strip any directory prefix from query. */
-    for (uint32_t i = 0; i < qlen; i++) {
-        if (qb[i] == L'\\' || qb[i] == L'/') {
-            qb = query->Buffer + i + 1;
-            qlen = (query->Length / 2) - (i + 1);
-            i = (uint32_t)-1;
-            continue;
+    uint32_t qlen = orig_len;
+    /* Strip any directory prefix from query (backward scan). */
+    for (uint32_t i = orig_len; i > 0; i--) {
+        WCHAR ch = query->Buffer[i - 1];
+        if (ch == L'\\' || ch == L'/') {
+            qb = query->Buffer + i;
+            qlen = orig_len - i;
+            break;
         }
     }
     uint32_t elen = entry_base->Length / 2;

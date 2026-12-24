@@ -48,9 +48,9 @@ Built by `tools/build_winetest.py` from `.ref/wine-10.0/dlls/ntdll/tests/` API c
 | `rtlbitmap` | 0 | 0 | 1 | Skipped because `GetModuleHandleA("ntdll.dll")` returned `NULL` (`LdrGetDllHandle` / `PEB.Ldr` seeding gap in `run_real_pe_dll_process`) |
 | `rtlstr` | 0 | 0 | 1 | Same `GetModuleHandleA("ntdll.dll")` root cause |
 | `heap` | **7** | 0 | 0 | `GetProcessHeap`, `HeapAlloc(HEAP_ZERO_MEMORY)`, `HeapSize`, `HeapReAlloc` data preserve, `HeapFree` all pass |
-| `virtual` | **5** | 2 | 0 | `VirtualAlloc`/`VirtualProtect`/`VirtualFree` pass; `VirtualQuery` (`NtQueryVirtualMemory`) returned `< sizeof(MBI)` / non-`MEM_COMMIT` |
-| `file` | **5** | 1 | 0 | `CreateFileW`/`GetFileSizeEx`/`ReadFile`/`CloseHandle` pass on `C:\HELLO.TXT`; `GetVolumeInformationW("C:\\")` returned `FALSE` |
-| **Total** | **17** | **4** | **2** | Plus `GetModuleHandleA("ntdll.dll")` pre-suite assert (`-1` in suite subtotal) |
+| `virtual` | **7** | 0 | 0 | `VirtualAlloc`/`VirtualQuery` (`MBI=48`, `MEM_COMMIT`/`MEM_RESERVE`/`PAGE_NOACCESS` fixed)/`VirtualProtect`/`VirtualFree` all pass |
+| `file` | **8** | 0 | 0 | `CreateFileW`/`GetFileSizeEx`/`ReadFile`/`CloseHandle` + `GetVolumeInformationW("C:\\")` (`"RUSTOS"`, `0x52555354`, `"FAT32"`) all pass |
+| **Total** | **22** | **1** | **2** | Plus `GetModuleHandleA("ntdll.dll")` pre-suite assert (`LdrGetDllHandle` finds `ntdll.dll`; issue is in `GetModuleHandleExW` path) |
 
 ## Open-Source References (`.ref/`, Git-Ignored, `80.0 MiB` Total)
 

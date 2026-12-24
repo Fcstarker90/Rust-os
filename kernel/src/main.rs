@@ -2814,6 +2814,23 @@ impl nt::ssdt::SysServices for KernelSysServices {
     ) -> ntabi::KernelResult<u64> {
         // SAFETY: statics as other services; single-CPU contexts.
         unsafe {
+            // Root directory ("C:\" / "\??\C:\" / "\??\C:" / "/") returns
+            // a valid root handle so GetVolumeInformationW succeeds (because
+            // display_path returns None when nm == 0).
+            if path == b"\\"
+                || path == b"/"
+                || path == b"\\??\\C:"
+                || path == b"\\??\\C:\\"
+                || path == b"\\??\\c:"
+                || path == b"\\??\\c:\\"
+                || path == b"C:\\"
+                || path == b"c:\\"
+                || path == b"C:"
+                || path == b"c:"
+                || path.is_empty()
+            {
+                return Ok(0x7FF0);
+            }
             let mut raw = [0u8; 96];
             let name_len =
                 display_path(path, &mut raw).ok_or(ntabi::NtStatus::INVALID_PARAMETER)?;
@@ -10300,7 +10317,9 @@ fn init_stage3b_rust_test() {
 }
 
 fn init_stage3c_gui_test() {
-    run_real_pe_dll_process("STAGE3C", "STAGE3C.EXE", "stage3c.exe");
+    // Do not block normal desktop boot waiting for a click in STAGE3C.EXE;
+    // run C:\STAGE3C.EXE directly from Terminal or the async launcher.
+    serial::write_str("STAGE3C: skipping blocking auto-run (launch C:\\STAGE3C.EXE from desktop/Terminal)\n");
 }
 
 /// Phase W1: run unmodified Wine 10.0 x64 CLI binaries purely on

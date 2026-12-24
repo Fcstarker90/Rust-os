@@ -1737,7 +1737,7 @@ fn handle_global_memory_status_ex(
 
 /// NtQueryVirtualMemory(ProcessHandle, BaseAddress, InfoClass,
 /// Buffer, BufferLength, ReturnLength): fills a Windows x64
-/// MEMORY_BASIC_INFORMATION (88 bytes) for the region containing
+/// MEMORY_BASIC_INFORMATION (48 bytes on Win64) for the region containing
 /// the address. Unmapped addresses report MEM_FREE with the
 /// distance to the next mapped region (or the canonical limit).
 fn handle_query_virtual_memory(
@@ -1747,16 +1747,17 @@ fn handle_query_virtual_memory(
     let addr = request.arg(1);
     let buf_ptr = request.arg(3);
     let buf_len = request.arg(4) as usize;
-    if buf_ptr == 0 || buf_len < 88 {
+    if buf_ptr == 0 || buf_len < 48 {
         return NtStatus::BUFFER_TOO_SMALL;
     }
-    let mut mbi = [0u8; 88];
+    let mut mbi = [0u8; 48];
     if let Some((base, size, protect, committed)) = services.vm_region_at(addr & !0xFFF) {
-        mbi[0..8].copy_from_slice(&addr.to_le_bytes());
+        let page = addr & !0xFFF;
+        mbi[0..8].copy_from_slice(&page.to_le_bytes());
         mbi[8..16].copy_from_slice(&base.to_le_bytes());
         mbi[16..20].copy_from_slice(&protect.to_le_bytes());
         mbi[24..32].copy_from_slice(&size.to_le_bytes());
-        mbi[32..36].copy_from_slice(&(if committed { 0x1000u32 } else { 0x20000u32 }).to_le_bytes()); // MEM_COMMIT / MEM_RESERVE
+        mbi[32..36].copy_from_slice(&(if committed { 0x1000u32 } else { 0x2000u32 }).to_le_bytes()); // MEM_COMMIT / MEM_RESERVE
         mbi[36..40].copy_from_slice(&protect.to_le_bytes());
         mbi[40..44].copy_from_slice(&0x20000u32.to_le_bytes()); // MEM_PRIVATE
     } else {
@@ -1764,7 +1765,7 @@ fn handle_query_virtual_memory(
         mbi[0..8].copy_from_slice(&page.to_le_bytes());
         mbi[24..32].copy_from_slice(&0x1000_0000_0000u64.saturating_sub(page).to_le_bytes());
         mbi[32..36].copy_from_slice(&0x10000u32.to_le_bytes()); // MEM_FREE
-        mbi[36..40].copy_from_slice(&0x04u32.to_le_bytes()); // PAGE_NOACCESS
+        mbi[36..40].copy_from_slice(&0x01u32.to_le_bytes()); // PAGE_NOACCESS
     }
     match copy_to_user(services.user_mem(), buf_ptr, &mbi) {
         Ok(()) => NtStatus::SUCCESS,
