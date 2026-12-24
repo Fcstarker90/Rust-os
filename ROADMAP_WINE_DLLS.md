@@ -56,8 +56,9 @@ All existing milestones (`M1-PASS` → `M5` `Task Monitor` + frozen desktop + GT
 - Stage Wine `sechost.dll`, `advapi32.dll`, `bcrypt.dll`, `bcryptprimitives.dll`, `gdi32.dll`, `user32.dll`, `msvcrt.dll` into `C:\Windows\System32\`.
 - Gate: `STAGE3C-GUI-PASS` — unmodified Win32 GUI `.exe` (`STAGE3C_GUI.EXE`) running purely on real Wine `user32.dll` + `gdi32.dll` over native `win32u.dll` + `ntdll.dll`.
 
-### Stage 3D — Retire `ldr/src/shim.rs` + Unmodified Win32 GUI Apps
-- Retire per-app synthetic shims once native `ntdll.dll` + `win32u.dll` + Wine PE DLLs cover `user_std_test`, `Task Monitor`, and unmodified `rustyfiles.exe` / Win32 GUI apps.
+### Stage 3D / Phase W1–W3 — Status (2026-12-24)
+- **Completed:** True streaming PE32+ loader (`load_pe_streaming_fat32`), SSDTs `81..=89` (incl. `NtLdrLoadDll`, sections, pipes, `FileRenameInformation`), `ntdll.dll` at **`193 / 541` real**, `win32u.dll` at **`96 / 390` real**, `[X]` close teardown (`overflow=0`), **60 Wine 10.0 `System32` DLLs** staged (including `dnsapi.dll`, `mswsock.dll`, `nsi.dll`, and all 12 DLLs needed by `rustyfiles.exe` — **0 missing DLLs**), `_Static_assert` Win64 ABI checks, 4 clean `.ref/` checkouts (80.0 MiB), and `WINETEST.EXE` conformance harness.
+- **Next (Phase W3+):** Wire `\Device\Afd` `NtDeviceIoControlFile` onto `net/src/stack.rs` (TCP/UDP/DNS) for `WIN-NET-PASS`, fix `WINETEST` failures (`LdrGetDllHandle`/`PEB.Ldr`, `VirtualQuery` `MEM_COMMIT`, `GetVolumeInformationW`), run interactive HMP verification of `notepad.exe`/`regedit.exe`, and bring up `rustyfiles.exe` runtime.
 
 ---
 

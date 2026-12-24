@@ -63,6 +63,22 @@ CORE_DLLS = [
     "powrprof.dll",
     "wtsapi32.dll",
     "secur32.dll",
+    # Phase W3: WinSock/DNS + final 12 DLLs needed by rustyfiles.exe
+    "dnsapi.dll",
+    "mswsock.dll",
+    "nsi.dll",
+    "cfgmgr32.dll",
+    "d3d11.dll",
+    "d3dcompiler_47.dll",
+    "dcomp.dll",
+    "dxva2.dll",
+    "gdiplus.dll",
+    "mf.dll",
+    "mfplat.dll",
+    "mfreadwrite.dll",
+    "oleacc.dll",
+    "rstrtmgr.dll",
+    "uiautomationcore.dll",
 ]
 
 

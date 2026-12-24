@@ -16,6 +16,10 @@ license-clean snippets with attribution recorded here.
 
 | Repository | License | Copyright | Use in Rust-os |
 |---|---|---|---|
+| `winsiderss/phnt` | MIT | System Informer contributors | **`.ref/phnt`** (3.7 MiB, `tools/fetch_refs.py`): Authoritative Windows 10/11 internal NT headers (`ntpebteb.h`, `ntpsapi.h`, `ntmmapi.h`, `ntioapi.h`, `ntregapi.h`, `ntexapi.h`, `ntldr.h`, `ntrtl.h`). |
+| `wine-mirror/wine` (`wine-10.0`) | LGPL-2.1-or-later | Wine Project | **`.ref/wine-10.0`** (55.8 MiB, sparse): `include/`, `dlls/{ntdll,win32u,kernelbase,kernel32,user32,gdi32,ws2_32}/` + conformance `tests/`. |
+| `reactos/reactos` | GPL-2.0-or-later / LGPL-2.1 | ReactOS Foundation | **`.ref/reactos`** (14.6 MiB, sparse): `ntoskrnl/{mm,ob,ps,config,io}/`, `win32ss/{user/ntuser,gdi/ntgdi}/`, `drivers/network/afd/`. |
+| `microsoft/terminal` | MIT | Microsoft Corporation | **`.ref/ms-terminal`** (5.8 MiB, sparse): `src/host/` (`conhost` / ConDrv semantics reference). |
 | `gelenmedya/rustyfiles` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: HyperGlass / Fluent tokens, dock/Start/Explorer geometry, Quick Look + dual-pane UX. |
 | `gelenmedya/hypertask` | MIT | Copyright (c) 2026 denfry | **Built (M4 + M5-Part 1)**: `apps/taskmon` compiles the full upstream `hypertask` crate against the `rf-gpui` rev `554c317` bridge (`crates/rf_bridge/`) with generic **Task Monitor** branding and stages to `C:\SYSTEM\TASKMON.EXE`; `apps/hypertask` (M4) compiles `src/format.rs` + `src/procs/heat.rs` directly via `gpui_ntos`. |
 | `gelenmedya/inalterm` | MIT | Copyright (c) 2026 Özer Güzel (gelenmedya) | Design reference: terminal chrome, ConPTY status strip, agent-friendly layout. |

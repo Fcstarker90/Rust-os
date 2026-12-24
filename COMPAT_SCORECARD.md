@@ -8,7 +8,7 @@ Objective, measured tracking of genuine Windows x64 compatibility on **Rust-os**
 |---|---:|---:|---:|---|
 | `C:\Windows\System32\ntdll.dll` | 170 / 534 real | **193 / 541 real** | **348** | **+23 real, −16 stubs** |
 | `C:\Windows\System32\win32u.dll` | 37 / 390 real | **96 / 390 real** | **294** | **+59 real, −59 stubs** |
-| Staged Wine 10.0 `System32` DLLs | 32 | **45** | — | +13 W2 desktop/dialog DLLs |
+| Staged Wine 10.0 `System32` DLLs | 32 | **60** (63 total incl. native `ntdll`, `test_a`, `test_b`) | +28 (incl. `dnsapi`, `mswsock`, `nsi` + 12 `rustyfiles` DLLs) |
 | Staged Wine 10.0 x64 `.exe`s | 0 | **5** | — | `cmd`, `notepad`, `regedit`, `hostname`, `whoami` |
 
 ## Kernel Architectural Limits
@@ -37,7 +37,7 @@ Objective, measured tracking of genuine Windows x64 compatibility on **Rust-os**
 | Third-party CLI `.exe` | Official x64 release | CLI | **NOT_TESTED** | Phase W1 `WIN-CLI-PASS` gate |
 | `notepad.exe` | Wine 10.0 (unmodified) | Win32 GUI | **QUEUED** | Staged in `C:\Windows\System32\NOTEPAD.EXE` (all 9 DLLs incl. `comdlg32.dll` now staged) |
 | `regedit.exe` | Wine 10.0 (unmodified) | Win32 GUI | **QUEUED** | Staged in `C:\Windows\System32\REGEDIT.EXE` (all 5 DLLs staged) |
-| `rustyfiles.exe` | `.ref/rustyfiles` (`--release`, 107.3 MiB) | Desktop App | **BLOCKED (12 DLLs)** | Streaming loader removes 96 MiB `kheap` ceiling; PE import audit shows 70 imported DLLs with **12** missing from 45 staged Wine 10.0 DLLs: `cfgmgr32.dll`, `d3d11.dll`, `d3dcompiler_47.dll`, `dcomp.dll`, `dxva2.dll`, `gdiplus.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `oleacc.dll`, `rstrtmgr.dll`, `uiautomationcore.dll` |
+| `rustyfiles.exe` | `.ref/rustyfiles` (`--release`, 107.3 MiB) | Desktop App | **0 MISSING DLLs** | Streaming loader removes 96 MiB `kheap` ceiling; all 70 imported DLLs are now satisfied by the 60 staged Wine 10.0 `System32` DLLs (`MISSING: []`). Runtime bring-up next |
 
 ## Wine 10.0 API Conformance Suite (`WINETEST.EXE`, 0 Shims, WHPX)
 
