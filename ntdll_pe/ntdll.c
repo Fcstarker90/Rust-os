@@ -56,6 +56,12 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_QUERY_INFO_FILE    87
 #define SSDT_QUERY_DIR_FILE_NT  88
 #define SSDT_LDR_LOAD_DLL       89
+#define SSDT_CREATE_EVENT       90
+#define SSDT_SET_EVENT          91
+#define SSDT_RESET_EVENT        92
+#define SSDT_PULSE_EVENT        93
+#define SSDT_QUERY_EVENT        94
+#define SSDT_OPEN_EVENT         95
 #define SSDT_READ_FILE          8
 #define SSDT_QUERY_TICK_COUNT   9
 #define SSDT_CREATE_FILE        10
@@ -2628,5 +2634,191 @@ NTSTATUS RtlRetrieveNtUserPfn(void **a, void **w, void **wk) {
 
 NTSTATUS LdrAddRefDll(uint32_t flags, void *base) {
     (void)flags; (void)base;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrGetDllPath(const WCHAR *module, uint32_t flags, WCHAR **path, WCHAR **unknown) {
+    (void)module; (void)flags;
+    if (!path) return STATUS_INVALID_PARAMETER;
+    static const WCHAR def_path[] = {
+        'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2',0
+    };
+    void *buf = RtlAllocateHeap(NULL, 0, sizeof(def_path));
+    if (!buf) return STATUS_NO_MEMORY;
+    for (uint32_t i = 0; i < sizeof(def_path) / sizeof(WCHAR); i++) {
+        ((WCHAR *)buf)[i] = def_path[i];
+    }
+    *path = (WCHAR *)buf;
+    if (unknown) *unknown = NULL;
+    return STATUS_SUCCESS;
+}
+
+void RtlReleasePath(WCHAR *path) {
+    if (path) RtlFreeHeap(NULL, 0, path);
+}
+
+NTSTATUS NtCreateEvent(void **out_handle, uint32_t access, const void *attr,
+                       uint32_t event_type, BOOLEAN initial_state) {
+    (void)access; (void)attr;
+    if (!out_handle) return STATUS_INVALID_PARAMETER;
+    return (NTSTATUS)raw_syscall4(SSDT_CREATE_EVENT, (uint64_t)out_handle,
+                                  (uint64_t)event_type, (uint64_t)(initial_state ? 1 : 0), 0);
+}
+
+NTSTATUS NtOpenEvent(void **out_handle, uint32_t access, const void *attr) {
+    (void)access;
+    if (!out_handle) return STATUS_INVALID_PARAMETER;
+    return (NTSTATUS)raw_syscall4(SSDT_OPEN_EVENT, (uint64_t)out_handle,
+                                  (uint64_t)access, (uint64_t)attr, 0);
+}
+
+NTSTATUS NtSetEvent(void *handle, int32_t *prev_state) {
+    return (NTSTATUS)raw_syscall4(SSDT_SET_EVENT, (uint64_t)handle, (uint64_t)prev_state, 0, 0);
+}
+
+NTSTATUS NtResetEvent(void *handle, int32_t *prev_state) {
+    return (NTSTATUS)raw_syscall4(SSDT_RESET_EVENT, (uint64_t)handle, (uint64_t)prev_state, 0, 0);
+}
+
+NTSTATUS NtClearEvent(void *handle) {
+    return (NTSTATUS)raw_syscall4(SSDT_RESET_EVENT, (uint64_t)handle, 0, 0, 0);
+}
+
+NTSTATUS NtPulseEvent(void *handle, int32_t *prev_state) {
+    return (NTSTATUS)raw_syscall4(SSDT_PULSE_EVENT, (uint64_t)handle, (uint64_t)prev_state, 0, 0);
+}
+
+NTSTATUS NtQueryEvent(void *handle, uint32_t info_class, void *info,
+                      uint32_t info_len, uint32_t *ret_len) {
+    (void)info_class;
+    return (NTSTATUS)raw_syscall4(SSDT_QUERY_EVENT, (uint64_t)handle, (uint64_t)info,
+                                  (uint64_t)info_len, (uint64_t)ret_len);
+}
+
+/* ---- PE resource lookup (LdrFindResource_U / LdrAccessResource) ----
+ * In-process walk of the module's IMAGE_RESOURCE_DIRECTORY. Signatures
+ * per .ref/phnt/ntldr.h:917-960. Needed by Wine user32 LoadStringW /
+ * FindResource (notepad died with "Failed to load string" without it). */
+typedef struct { uint32_t OffsetToData; uint32_t Size; uint32_t CodePage; uint32_t Reserved; } RES_DATA_ENTRY;
+
+/* Resource directory VA/size for a loaded module base, or NULL. */
+static uint8_t *res_dir(uint8_t *base, uint32_t *out_size) {
+    if (!base || *(uint16_t *)base != 0x5A4D) return NULL; /* MZ */
+    uint32_t e_lfanew = *(uint32_t *)(base + 0x3C);
+    if (e_lfanew == 0 || e_lfanew > 0x10000) return NULL;
+    uint8_t *nt = base + e_lfanew;
+    if (*(uint32_t *)nt != 0x00004550) return NULL; /* PE\0\0 */
+    uint16_t nsects = *(uint16_t *)(nt + 6);
+    uint16_t optsz = *(uint16_t *)(nt + 20);
+    uint8_t *opt = nt + 24;
+    uint16_t magic = *(uint16_t *)opt;
+    uint32_t dd_off = (magic == 0x20B) ? 112 : 96; /* PE32+ vs PE32 */
+    uint32_t rva = *(uint32_t *)(opt + dd_off + 2 * 8);
+    uint32_t sz = *(uint32_t *)(opt + dd_off + 2 * 8 + 4);
+    (void)nsects;
+    if (!rva || !sz) return NULL;
+    if (out_size) *out_size = sz;
+    return base + rva;
+}
+
+/* Match one directory entry name against a path element: numeric ids
+ * compare low 16 bits; named entries compare wide strings (path element
+ * is then a WCHAR*). */
+static int res_name_match(uint8_t *base, uint32_t entry_name, uint64_t wanted) {
+    if (entry_name & 0x80000000u) {
+        uint16_t *str = (uint16_t *)(base + (entry_name & 0x7FFFFFFFu));
+        uint32_t len = *(uint16_t *)str;
+        const uint16_t *want = (const uint16_t *)(uint64_t)wanted;
+        if (wanted < 0x10000) return 0;
+        for (uint32_t i = 0; i < len; i++) {
+            if (str[1 + i] != want[i]) return 0;
+        }
+        return want[len] == 0;
+    }
+    return ((entry_name & 0xFFFFu) == (uint32_t)(wanted & 0xFFFFu));
+}
+
+/* Entry offsets are relative to the resource directory start (root),
+ * not the image base (Wine ntdll/resource.c find_entry_by_name). */
+static NTSTATUS res_find_level(uint8_t *root, uint8_t *dir, uint64_t wanted,
+                               int last_level, int allow_fallback, void **out) {
+    uint16_t named = *(uint16_t *)(dir + 12);
+    uint16_t ids = *(uint16_t *)(dir + 14);
+    uint32_t total = (uint32_t)named + ids;
+    if (total == 0 || total > 4096) return (NTSTATUS)0xC0000034; /* OBJECT_NAME_NOT_FOUND */
+    uint8_t *first = NULL;
+    for (uint32_t i = 0; i < total; i++) {
+        uint8_t *e = dir + 16 + i * 8;
+        uint32_t name = *(uint32_t *)e;
+        uint32_t off = *(uint32_t *)(e + 4);
+        if (!first) first = e;
+        if (res_name_match(root, name, wanted)) {
+            if ((off & 0x80000000u) && !last_level) {
+                *out = root + (off & 0x7FFFFFFFu);
+                return STATUS_SUCCESS;
+            }
+            if (!(off & 0x80000000u) && last_level) {
+                *out = root + off; /* data entry VA */
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    if (allow_fallback && first) {
+        uint32_t off = *(uint32_t *)(first + 4);
+        if ((off & 0x80000000u) && !last_level) {
+            *out = root + (off & 0x7FFFFFFFu);
+            return STATUS_SUCCESS;
+        }
+        if (!(off & 0x80000000u) && last_level) {
+            *out = root + off;
+            return STATUS_SUCCESS;
+        }
+    }
+    return (NTSTATUS)0xC0000034;
+}
+
+NTSTATUS LdrFindResourceDirectory(void *dll_handle, const uint64_t *path, uint32_t count, void **dir_out) {
+    uint8_t *base = (uint8_t *)dll_handle;
+    if (!base || !path || !dir_out || count == 0 || count > 4) return (NTSTATUS)0xC000000D;
+    uint8_t *dir = res_dir(base, NULL);
+    if (!dir) return (NTSTATUS)0xC0000034;
+    void *cur = dir;
+    for (uint32_t lvl = 0; lvl < count; lvl++) {
+        int last = (lvl == count - 1);
+        NTSTATUS st = res_find_level(dir, (uint8_t *)cur, path[lvl], last, 1, &cur);
+        if (st != STATUS_SUCCESS) return st;
+        if (last) {
+            /* cur holds the found node VA; return the root directory. */
+            *dir_out = (void *)dir;
+            return STATUS_SUCCESS;
+        }
+    }
+    *dir_out = cur;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrFindResource_U(void *dll_handle, const uint64_t *path, uint32_t count, RES_DATA_ENTRY **entry_out) {
+    uint8_t *base = (uint8_t *)dll_handle;
+    if (!base || !path || !entry_out || count == 0 || count > 4) return (NTSTATUS)0xC000000D;
+    uint8_t *dir = res_dir(base, NULL);
+    if (!dir) return (NTSTATUS)0xC0000034;
+    void *cur = dir;
+    for (uint32_t lvl = 0; lvl < count; lvl++) {
+        int last = (lvl == count - 1);
+        /* Language level (last) falls back to any language (real loader
+         * picks the user-default language; modules here carry neutral). */
+        NTSTATUS st = res_find_level(dir, (uint8_t *)cur, path[lvl], last, 1, &cur);
+        if (st != STATUS_SUCCESS) return st;
+    }
+    *entry_out = (RES_DATA_ENTRY *)cur;
+    if (!*entry_out) return (NTSTATUS)0xC0000034;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrAccessResource(void *dll_handle, RES_DATA_ENTRY *entry, void **buffer, uint32_t *length) {
+    if (!entry) return (NTSTATUS)0xC000000D;
+    uint8_t *base = (uint8_t *)dll_handle;
+    if (buffer) *buffer = base ? (void *)(base + entry->OffsetToData) : (void *)(uint64_t)entry->OffsetToData;
+    if (length) *length = entry->Size;
     return STATUS_SUCCESS;
 }

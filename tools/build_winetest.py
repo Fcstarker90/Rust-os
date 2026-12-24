@@ -243,6 +243,7 @@ int main(void) {
     if (pRegOpen && pRegClose) {
         HKEY hk = NULL;
         LONG rc = pRegOpen(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &hk);
+        if (rc != 0) printf("  RegOpenKeyExW rc=%ld hk=%p\n", rc, hk);
         CHECK(rc == 0 && hk != NULL, "RegOpenKeyExW(CurrentVersion)");
         if (rc == 0 && hk) {
             CHECK(pRegClose(hk) == 0, "RegCloseKey");

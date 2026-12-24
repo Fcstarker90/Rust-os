@@ -12,7 +12,7 @@ use crate::probe::{copy_from_user, copy_to_user, probe_range, read_user_value};
 use ntabi::{KernelResult, NtStatus};
 
 /// Maximum SSDT slots.
-pub const SSDT_SIZE: usize = 96;
+pub const SSDT_SIZE: usize = 128;
 
 /// Frozen syscall numbers (ABI_MAP.md §1).
 pub mod number {
@@ -138,6 +138,13 @@ pub mod number {
     pub const QUERY_DIRECTORY_FILE_NT: u64 = 88;
     /// Phase W1: runtime recursive streaming `LdrLoadDll` (leaf-first ring-3 DllMain).
     pub const LDR_LOAD_DLL: u64 = 89;
+    /// Phase W2/W3: NT Event objects (`NtCreateEvent`..`NtOpenEvent`, SSDT 90..=95).
+    pub const CREATE_EVENT: u64 = 90;
+    pub const SET_EVENT: u64 = 91;
+    pub const RESET_EVENT: u64 = 92;
+    pub const PULSE_EVENT: u64 = 93;
+    pub const QUERY_EVENT: u64 = 94;
+    pub const OPEN_EVENT: u64 = 95;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -699,6 +706,29 @@ pub trait SysServices {
     ) -> KernelResult<(u64, usize)> {
         Err(NtStatus::NOT_IMPLEMENTED)
     }
+    /// NT Event object syscalls (SSDT 90..=95).
+    fn nt_create_event(
+        &mut self,
+        _manual_reset: bool,
+        _initial_state: bool,
+    ) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    fn nt_set_event(&mut self, _handle: u64) -> KernelResult<i32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    fn nt_reset_event(&mut self, _handle: u64) -> KernelResult<i32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    fn nt_pulse_event(&mut self, _handle: u64) -> KernelResult<i32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    fn nt_query_event(&mut self, _handle: u64) -> KernelResult<(u32, i32)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Observability hook invoked before every dispatch (default no-op;
+    /// the kernel logs a bounded trace for async desktop threads).
+    fn trace_syscall(&mut self, _number: u64, _args: [u64; 8]) {}
 }
 
 /// In/out parameters for `NtAllocateVirtualMemory` (copied once from
@@ -840,6 +870,12 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::QUERY_INFORMATION_FILE, handle_query_information_file);
     table.register(number::QUERY_DIRECTORY_FILE_NT, handle_query_directory_file_nt);
     table.register(number::LDR_LOAD_DLL, handle_ldr_load_dll);
+    table.register(number::CREATE_EVENT, handle_create_event);
+    table.register(number::SET_EVENT, handle_set_event);
+    table.register(number::RESET_EVENT, handle_reset_event);
+    table.register(number::PULSE_EVENT, handle_pulse_event);
+    table.register(number::QUERY_EVENT, handle_query_event);
+    table.register(number::OPEN_EVENT, handle_open_event);
     table
 }
 
@@ -852,6 +888,10 @@ pub fn dispatch(table: &Ssdt, request: &SysRequest, services: &mut dyn SysServic
     if idx >= SSDT_SIZE {
         return NtStatus::INVALID_SYSTEM_SERVICE;
     }
+    services.trace_syscall(request.number, [
+        request.arg(0), request.arg(1), request.arg(2), request.arg(3),
+        request.arg(4), request.arg(5), request.arg(6), request.arg(7),
+    ]);
     match table.entries[idx] {
         Some(handler) => handler(request, services),
         None => NtStatus::INVALID_SYSTEM_SERVICE,
@@ -2516,6 +2556,107 @@ fn handle_ldr_load_dll(request: &SysRequest, services: &mut dyn SysServices) -> 
     }
 }
 
+/// `NtCreateEvent` (SSDT 90): (out_handle*, event_type, initial_state).
+/// `event_type`: 0 = NotificationEvent (manual-reset), 1 = SynchronizationEvent (auto-reset).
+fn handle_create_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_h = request.arg(0);
+    let event_type = request.arg(1) as u32;
+    let initial_state = (request.arg(2) & 0xFF) != 0;
+    if out_h == 0 || event_type > 1 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let manual_reset = event_type == 0;
+    match services.nt_create_event(manual_reset, initial_state) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_h, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
+}
+
+/// `NtSetEvent` (SSDT 91): (handle, prev_state_out*).
+fn handle_set_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let prev_out = request.arg(1);
+    match services.nt_set_event(handle) {
+        Ok(prev) => {
+            if prev_out != 0 {
+                if let Err(s) = crate::probe::write_user_value(services.user_mem(), prev_out, prev) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtResetEvent` (SSDT 92): (handle, prev_state_out*).
+fn handle_reset_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let prev_out = request.arg(1);
+    match services.nt_reset_event(handle) {
+        Ok(prev) => {
+            if prev_out != 0 {
+                if let Err(s) = crate::probe::write_user_value(services.user_mem(), prev_out, prev) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtPulseEvent` (SSDT 93): (handle, prev_state_out*).
+fn handle_pulse_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let prev_out = request.arg(1);
+    match services.nt_pulse_event(handle) {
+        Ok(prev) => {
+            if prev_out != 0 {
+                if let Err(s) = crate::probe::write_user_value(services.user_mem(), prev_out, prev) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtQueryEvent` (SSDT 94): (handle, info_buf*, info_len, ret_len*).
+fn handle_query_event(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let buf_ptr = request.arg(1);
+    let buf_len = request.arg(2) as usize;
+    let ret_len_ptr = request.arg(3);
+    if buf_ptr == 0 || buf_len < 8 {
+        return NtStatus::INFO_LENGTH_MISMATCH;
+    }
+    match services.nt_query_event(handle) {
+        Ok((etype, state)) => {
+            let mut out = [0u8; 8];
+            out[0..4].copy_from_slice(&etype.to_le_bytes());
+            out[4..8].copy_from_slice(&state.to_le_bytes());
+            if let Err(s) = copy_to_user(services.user_mem(), buf_ptr, &out) {
+                return s;
+            }
+            if ret_len_ptr != 0 {
+                let _ = crate::probe::write_user_value(services.user_mem(), ret_len_ptr, 8u32);
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtOpenEvent` (SSDT 95): named events not yet registered globally.
+fn handle_open_event(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::OBJECT_NAME_NOT_FOUND
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3121,7 +3262,7 @@ mod tests {
             NtStatus::INVALID_SYSTEM_SERVICE
         );
         assert_eq!(
-            dispatch(&SYSCALLS, &req(95, [0; 8]), &mut svc),
+            dispatch(&SYSCALLS, &req(96, [0; 8]), &mut svc),
             NtStatus::INVALID_SYSTEM_SERVICE
         );
     }

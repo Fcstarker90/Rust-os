@@ -906,6 +906,13 @@ static mut COMPAT_KSTACKS: [CompatKStack; 4] = [
 static mut COMPAT_SEMS: [(u32, u32, bool); 16] = [(0, 0, false); 16];
 /// (manual_reset, signaled, used) event table.
 static mut COMPAT_EVENTS: [(bool, bool, bool); 16] = [(false, false, false); 16];
+/// NT Event objects (`NtCreateEvent`..`NtQueryEvent`, handles 0x2600..0x2A00).
+/// Tuple: (manual_reset, signaled, used).
+static mut NT_EVENTS: [(bool, bool, bool); 64] = [(false, false, false); 64];
+/// Bounded SSDT trace counter for async desktop threads (tid >= 512).
+static mut SYSCALL_TRACE_COUNT: u32 = 0;
+/// Non-zero once a `spawn_wine_pe_async` child exists; enables the trace.
+static mut SYSCALL_TRACE_PID: u32 = 0;
 /// Bounded serial log counter for compat thread switches.
 static mut COMPAT_SWITCH_LOG_COUNT: u32 = 0;
 /// Currently-running compat thread (-1 = launcher kernel context).
@@ -2316,6 +2323,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let idx = ((handle - 0x2400) / 16) as usize;
                     let events = &mut *core::ptr::addr_of_mut!(COMPAT_EVENTS);
                     if idx < 16 && events[idx].2 {
+                        events[idx] = (false, false, false);
+                        return ntabi::NtStatus::SUCCESS;
+                    }
+                }
+                if (0x2600..0x2A00).contains(&handle) && handle % 16 == 0 {
+                    let idx = ((handle - 0x2600) / 16) as usize;
+                    let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+                    if idx < 64 && events[idx].2 {
                         events[idx] = (false, false, false);
                         return ntabi::NtStatus::SUCCESS;
                     }
@@ -3791,6 +3806,34 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 }
             }
         }
+        if (0x2600..0x2A00).contains(&handle) && handle % 16 == 0 {
+            let idx = ((handle - 0x2600) / 16) as usize;
+            let deadline_us = if timeout_ms == u32::MAX {
+                u64::MAX
+            } else {
+                m3::qpc_microseconds().saturating_add((timeout_ms as u64).saturating_mul(1000))
+            };
+            unsafe {
+                let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+                if idx >= 64 || !events[idx].2 {
+                    return 0xFFFF_FFFF; // WAIT_FAILED
+                }
+                loop {
+                    if events[idx].1 {
+                        if !events[idx].0 {
+                            events[idx].1 = false; // auto-reset on wake
+                        }
+                        return 0; // WAIT_OBJECT_0
+                    }
+                    if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
+                        return 0x102; // WAIT_TIMEOUT
+                    }
+                    if !switch_to_ready_peer() {
+                        m3::syscall_idle_hlt();
+                    }
+                }
+            }
+        }
         if handle == 0x5001 {
             // M1 event handle.
             return if self.m1_wait_event(handle, timeout_ms).is_success() {
@@ -3994,6 +4037,91 @@ impl nt::ssdt::SysServices for KernelSysServices {
             ntabi::NtStatus::SUCCESS
         }
     }
+
+    fn nt_create_event(
+        &mut self,
+        manual_reset: bool,
+        initial_state: bool,
+    ) -> ntabi::KernelResult<u64> {
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+            let Some(idx) = events.iter().position(|e| !e.2) else {
+                return Err(ntabi::NtStatus::NO_MEMORY);
+            };
+            events[idx] = (manual_reset, initial_state, true);
+            Ok(0x2600 + (idx as u64) * 16)
+        }
+    }
+
+    fn nt_set_event(&mut self, handle: u64) -> ntabi::KernelResult<i32> {
+        if !(0x2600..0x2A00).contains(&handle) || handle % 16 != 0 {
+            return Err(ntabi::NtStatus::INVALID_HANDLE);
+        }
+        let idx = ((handle - 0x2600) / 16) as usize;
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+            if idx >= 64 || !events[idx].2 {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let prev = events[idx].1 as i32;
+            events[idx].1 = true;
+            Ok(prev)
+        }
+    }
+
+    fn nt_reset_event(&mut self, handle: u64) -> ntabi::KernelResult<i32> {
+        if !(0x2600..0x2A00).contains(&handle) || handle % 16 != 0 {
+            return Err(ntabi::NtStatus::INVALID_HANDLE);
+        }
+        let idx = ((handle - 0x2600) / 16) as usize;
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+            if idx >= 64 || !events[idx].2 {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let prev = events[idx].1 as i32;
+            events[idx].1 = false;
+            Ok(prev)
+        }
+    }
+
+    fn nt_pulse_event(&mut self, handle: u64) -> ntabi::KernelResult<i32> {
+        if !(0x2600..0x2A00).contains(&handle) || handle % 16 != 0 {
+            return Err(ntabi::NtStatus::INVALID_HANDLE);
+        }
+        let idx = ((handle - 0x2600) / 16) as usize;
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let events = &mut *core::ptr::addr_of_mut!(NT_EVENTS);
+            if idx >= 64 || !events[idx].2 {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let prev = events[idx].1 as i32;
+            events[idx].1 = false;
+            Ok(prev)
+        }
+    }
+
+    fn nt_query_event(&mut self, handle: u64) -> ntabi::KernelResult<(u32, i32)> {
+        if !(0x2600..0x2A00).contains(&handle) || handle % 16 != 0 {
+            return Err(ntabi::NtStatus::INVALID_HANDLE);
+        }
+        let idx = ((handle - 0x2600) / 16) as usize;
+        // SAFETY: single-CPU syscall context.
+        unsafe {
+            let events = &*core::ptr::addr_of!(NT_EVENTS);
+            if idx >= 64 || !events[idx].2 {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let etype = if events[idx].0 { 0u32 } else { 1u32 };
+            Ok((etype, events[idx].1 as i32))
+        }
+    }
+
+    fn trace_syscall(&mut self, _number: u64, _args: [u64; 8]) {}
 
     fn set_event_compat(&mut self, handle: u64, set_not_reset: bool) -> bool {
         // SAFETY: statics; single-CPU syscall context.
@@ -4213,6 +4341,10 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     } else if let Some(pslot) = m3::proc_handle_to_slot(h) {
                         let p = &(*core::ptr::addr_of!(m3::PROCESS_TABLE))[pslot];
                         !p.active || p.exited
+                    } else if (0x2600..0x2A00).contains(&h) && h % 16 == 0 {
+                        let eslot = ((h - 0x2600) / 16) as usize;
+                        let ev = &(*core::ptr::addr_of!(NT_EVENTS))[eslot];
+                        ev.2 && ev.1
                     } else if h == 0x5001 {
                         (*core::ptr::addr_of!(M1_EVENT)).is_signaled()
                     } else {
@@ -6383,9 +6515,31 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // (syscall entry is FMASK-masked; smoke is boot-sequential).
         unsafe {
             let tree = &*core::ptr::addr_of!(REGISTRY_TREE);
-            let node_idx = tree
-                .find_key(name.as_str())
-                .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)?;
+            let mut node_idx_opt = tree.find_key(name.as_str());
+            if node_idx_opt.is_none() {
+                let raw = name.as_str();
+                // Strip Wine/NT \Registry\Machine or \Registry\User prefix
+                // (case-insensitive), and also accept relative paths under
+                // a root handle (e.g. "SOFTWARE\\Microsoft\\...").
+                let lower = raw.to_ascii_lowercase();
+                let stripped = if let Some(rest) = lower.strip_prefix("\\registry\\machine") {
+                    Some(&raw[raw.len() - rest.len()..])
+                } else if let Some(rest) = lower.strip_prefix("\\registry\\user") {
+                    Some(&raw[raw.len() - rest.len()..])
+                } else {
+                    None
+                };
+                if let Some(s) = stripped {
+                    let s = if s.is_empty() { "\\" } else { s };
+                    node_idx_opt = tree.find_key(s);
+                } else if !raw.starts_with('\\') && !raw.is_empty() {
+                    let mut abs = alloc::string::String::with_capacity(raw.len() + 1);
+                    abs.push('\\');
+                    abs.push_str(raw);
+                    node_idx_opt = tree.find_key(abs.as_str());
+                }
+            }
+            let node_idx = node_idx_opt.ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)?;
             let desc = tree.node(node_idx)?.security.as_ref();
             let token = (*core::ptr::addr_of!(SYSTEM_TOKEN))
                 .as_ref()
@@ -6570,7 +6724,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
         let created = unsafe {
             let tree = &mut *core::ptr::addr_of_mut!(REGISTRY_TREE);
             let existed = tree.find_key(name.as_str()).is_some();
-            tree.create_key_path(name.as_str())?;
+            let idx = tree.create_key_path(name.as_str())?;
+            if let Ok(node) = tree.node_mut(idx) {
+                if node.security.is_none() {
+                    node.security = Some(se::acl::SecurityDescriptor::null_dacl(
+                        se::Sid::local_system(),
+                    ));
+                }
+            }
             !existed
         };
         // Open the (now existing) key; disposition: 1 created, 2 opened.
@@ -7268,7 +7429,7 @@ static mut PROCESS_HANDLE_TABLE: ob::HandleTable = ob::HandleTable::new(100);
 /// freed wholesale on return. Overflow beyond capacity leaks
 /// (counted in `overflow`) — bounded launches stay well under.
 struct FrameLog {
-    ranges: [(u64, u64); 1024],
+    ranges: [(u64, u64); 256],
     count: usize,
     overflow: bool,
 }
@@ -7276,7 +7437,7 @@ struct FrameLog {
 impl FrameLog {
     const fn new() -> Self {
         Self {
-            ranges: [(0, 0); 1024],
+            ranges: [(0, 0); 256],
             count: 0,
             overflow: false,
         }
@@ -11376,6 +11537,10 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
             flog.count as u64,
         )
         .ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+        // SAFETY: single-CPU desktop context; enables bounded SSDT trace.
+        unsafe {
+            *core::ptr::addr_of_mut!(SYSCALL_TRACE_PID) = pid;
+        }
         let _ = va_mem.write(teb_va + 0x08, &(stack_base + 0x10_0000).to_le_bytes());
         let _ = va_mem.write(teb_va + 0x10, &stack_base.to_le_bytes());
         let _ = va_mem.write(teb_va + 0x30, &teb_va.to_le_bytes());
@@ -11394,8 +11559,16 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         }
         let dep_lists: Vec<Vec<usize>> = mods.iter().map(|m| m.deps.clone()).collect();
         let init_order = ldr::loader::topological_init_order(&dep_lists);
-        let mut sc: Vec<u8> = Vec::with_capacity(256);
+        // DllMain trace markers (SSDT 120, r10 = module index; 0xFF = stub
+        // entry, 0xFE = all DllMains done) logged by trace_syscall.
+        let mut marker = |sc: &mut Vec<u8>, idx: u32| {
+            sc.extend_from_slice(&[0x49, 0xC7, 0xC2]);
+            sc.extend_from_slice(&idx.to_le_bytes());
+            sc.extend_from_slice(&[0xB8, 120, 0, 0, 0, 0x0F, 0x05]);
+        };
+        let mut sc: Vec<u8> = Vec::with_capacity(512);
         sc.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        marker(&mut sc, 0xFF);
         for &mi in &init_order {
             if !mods[mi].is_dll || mods[mi].entry_va == 0 {
                 continue;
@@ -11407,7 +11580,9 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
             sc.extend_from_slice(&[0x48, 0xB8]);
             sc.extend_from_slice(&mods[mi].entry_va.to_le_bytes());
             sc.extend_from_slice(&[0xFF, 0xD0]);
+            marker(&mut sc, mi as u32);
         }
+        marker(&mut sc, 0xFE);
         sc.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
         sc.extend_from_slice(&[0x48, 0xB8]);
         sc.extend_from_slice(&exe_img.entry_va.to_le_bytes());
@@ -17860,13 +18035,22 @@ fn term_exec(
             }
         }
         _ => {
-            // Stage 3D: allow typing any PE32+ .exe path directly in Terminal.
-            if cmd.len() >= 4
-                && cmd[cmd.len() - 4..].eq_ignore_ascii_case(b".exe")
-            {
+            // Stage 3D: allow typing any PE32+ .exe path (or notepad/regedit/cmd) in Terminal.
+            let mapped_exe: Option<&[u8]> = if cmd.eq_ignore_ascii_case(b"notepad") {
+                Some(b"C:\\Windows\\System32\\NOTEPAD.EXE")
+            } else if cmd.eq_ignore_ascii_case(b"regedit") {
+                Some(b"C:\\Windows\\System32\\REGEDIT.EXE")
+            } else if cmd.eq_ignore_ascii_case(b"cmd") {
+                Some(b"C:\\Windows\\System32\\CMD.EXE")
+            } else if cmd.len() >= 4 && cmd[cmd.len() - 4..].eq_ignore_ascii_case(b".exe") {
+                Some(cmd)
+            } else {
+                None
+            };
+            if let Some(exe_path) = mapped_exe {
                 // SAFETY: single-CPU desktop loop.
                 let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
-                match nt::ssdt::SysServices::create_user_process(svc, cmd, rest, 0) {
+                match nt::ssdt::SysServices::create_user_process(svc, exe_path, rest, 0) {
                     Ok((_h, pid)) => {
                         let mut buf = [0u8; 56];
                         let mut bn = 0usize;

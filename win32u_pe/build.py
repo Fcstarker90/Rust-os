@@ -11,6 +11,8 @@ REAL_EXPORTS = [
     "NtUserCallOneParam",
     "NtUserCallNoParam",
     "NtUserCallTwoParam",
+    "NtUserCallHwnd",
+    "NtUserCallHwndParam",
     "NtUserShowWindow",
     "NtUserCreateWindowEx",
     "NtUserDestroyWindow",

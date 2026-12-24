@@ -317,7 +317,7 @@ static POSTED_MSG g_posted[32];
 static int g_posted_head = 0;
 static int g_posted_tail = 0;
 
-/* Class registration table (up to 16 classes) */
+/* Class registration table (128 classes: comctl32 + app + builtins) */
 typedef struct _CLASS_ENTRY {
     uint16_t atom;
     uint64_t wndproc;
@@ -325,9 +325,87 @@ typedef struct _CLASS_ENTRY {
     uint16_t name_len;
     uint8_t  wc[128];
 } CLASS_ENTRY;
-static CLASS_ENTRY g_classes[16];
+static CLASS_ENTRY g_classes[128];
 static int g_class_count = 0;
 static uint16_t g_next_atom = 0xC001;
+/* Wine user32 builtin procs (NtUserInitializeClientPfnArrays, fnid index
+ * per .ref/wine-10.0/include/ntuser.h enum ntuser_client_procs). */
+static uint64_t g_builtin_a[17];
+static uint64_t g_builtin_w[17];
+static int g_builtins_registered = 0;
+static uint64_t g_self_base = 0;
+#define BUILTIN_WINPROC_ENC(fnid) (((uint64_t)(fnid)) | (0xFFFFull << 16))
+#define IS_BUILTIN_PROC(p) (((p) >> 16) == 0xFFFFull)
+typedef int64_t (*WINPROC_FN)(HWND, uint32_t, uint64_t, int64_t);
+static int64_t call_wndproc(uint64_t proc, HWND hwnd, uint32_t msg, uint64_t w, int64_t l, int ansi) {
+    if (!proc) return 0;
+    if (IS_BUILTIN_PROC(proc)) {
+        uint32_t fnid = (uint32_t)(proc & 0xFFFF);
+        if (fnid >= 17) return 0;
+        uint64_t fn = ansi ? g_builtin_a[fnid] : g_builtin_w[fnid];
+        if (!fn) return 0;
+        return ((WINPROC_FN)fn)(hwnd, msg, w, l);
+    }
+    return ((WINPROC_FN)proc)(hwnd, msg, w, l);
+}
+static void store_class_entry(uint16_t atom, const WCHAR *name, uint16_t name_len_bytes,
+                              uint64_t wndproc, const uint8_t *wc) {
+    if (g_class_count >= 128) return;
+    CLASS_ENTRY *e = &g_classes[g_class_count++];
+    e->atom = atom;
+    e->wndproc = wndproc;
+    e->name_len = name_len_bytes;
+    for (int i = 0; i < 64; i++) e->name[i] = 0;
+    if (name) {
+        int n = name_len_bytes / 2;
+        if (n > 63) n = 63;
+        for (int i = 0; i < n; i++) e->name[i] = name[i];
+    }
+    for (int i = 0; i < 128; i++) e->wc[i] = wc ? wc[i] : 0;
+}
+/* Register Wine builtin classes (win32u/class.c builtin_classes[]) with
+ * BUILTIN_WINPROC-encoded procs so NtUserCallWindowProc dispatch via the
+ * client pfn arrays reaches Wine user32's real control procs. */
+static void ensure_builtin_classes(void) {
+    if (g_builtins_registered) return;
+    g_builtins_registered = 1;
+    struct { const char *name; uint16_t atom; uint32_t fnid; uint32_t style; uint32_t extra; } tbl[] = {
+        { "ScrollBar", 0, 0, 0x8003, 32 },
+        { "", 32768, 2, 0x4103, 8 },        /* PopupMenu */
+        { "", 32769, 3, 0x0002, 0 },        /* Desktop */
+        { "", 32772, 5, 0, 0 },             /* IconTitle */
+        { "Button", 0, 7, 0x800B, 24 },
+        { "ComboBox", 0, 8, 0x8023, 8 },
+        { "ComboLBox", 0, 9, 0x0082, 8 },
+        { "", 32770, 10, 0x0083, 30 },      /* Dialog */
+        { "Edit", 0, 11, 0x0000, 8 },
+        { "ListBox", 0, 12, 0x8002, 8 },
+        { "MDIClient", 0, 13, 0x1246, 16 },
+        { "Static", 0, 14, 0x8021, 16 },
+        { "IME", 0, 15, 0, 16 },
+    };
+    for (unsigned t = 0; t < sizeof(tbl) / sizeof(tbl[0]); t++) {
+        uint8_t wc[128];
+        for (int i = 0; i < 128; i++) wc[i] = 0;
+        *(uint32_t *)(wc + 0) = 80;
+        *(uint32_t *)(wc + 4) = tbl[t].style;
+        *(uint64_t *)(wc + 8) = BUILTIN_WINPROC_ENC(tbl[t].fnid);
+        *(uint32_t *)(wc + 20) = tbl[t].extra;
+        *(uint64_t *)(wc + 24) = g_self_base;
+        *(uint64_t *)(wc + 40) = 32512; /* IDC_ARROW */
+        WCHAR wname[64];
+        int wn = 0;
+        for (const char *p = tbl[t].name; *p && wn < 63; p++) wname[wn++] = (WCHAR)(unsigned char)*p;
+        uint16_t atom = tbl[t].atom ? tbl[t].atom : g_next_atom++;
+        store_class_entry(atom, tbl[t].name[0] ? wname : NULL,
+                          tbl[t].name[0] ? (uint16_t)(wn * 2) : 0,
+                          BUILTIN_WINPROC_ENC(tbl[t].fnid), wc);
+    }
+}
+static int class_name_is_atom(UNICODE_STRING *name) {
+    return name && name->Length == 0 && name->Buffer && (uint64_t)(uintptr_t)name->Buffer < 0x10000
+        && (uint64_t)(uintptr_t)name->Buffer != 0;
+}
 
 /* -------------------------------------------------------------------------
  * GDI object & DC tables (brushes, pens, regions, bitmaps, DC state)
@@ -484,7 +562,8 @@ static int class_name_match(const WCHAR *name, uint16_t name_len, const WCHAR *o
 }
 
 BOOL DllMain(void *inst, DWORD reason, void *reserved) {
-    (void)inst; (void)reason; (void)reserved;
+    (void)reason; (void)reserved;
+    g_self_base = (uint64_t)(uintptr_t)inst;
     if (reason == 1 /* DLL_PROCESS_ATTACH */) {
         g_dcs[0].used = 1;
         g_dcs[0].is_mem = 0;
@@ -501,13 +580,91 @@ BOOL DllMain(void *inst, DWORD reason, void *reserved) {
 /* -------------------------------------------------------------------------
  * Core NtUser* exports
  * ------------------------------------------------------------------------- */
+uint32_t NtUserGetSystemMetrics(int32_t idx);
 uint64_t NtUserCallOneParam(uint64_t param, uint32_t code) {
-    if (code == 0x11) {
+    /* Codes per .ref/wine-10.0/include/ntuser.h (NtUserCallOneParam enum). */
+    switch (code) {
+    case 2: return 0x4D01; /* CreateMenu: opaque menu handle */
+    case 6: /* GetClipCursor: RECT* = full 1920x1080 screen */
+        if (param) { int32_t *r = (int32_t *)(uintptr_t)param; r[0] = 0; r[1] = 0; r[2] = 1920; r[3] = 1080; }
+        return 1;
+    case 7: /* GetCursorPos: POINT* = last known cursor (0,0 pre-input) */
+        if (param) { int32_t *p = (int32_t *)(uintptr_t)param; p[0] = 0; p[1] = 0; }
+        return 1;
+    case 14: return NtUserGetSystemMetrics((int32_t)param);
+    case 16: return 1; /* MessageBeep: no audio device */
+    case 17: /* PostQuitMessage */
         g_quit_code = (uint32_t)param;
         g_quit_posted = 1;
         return 1;
+    case 19: return 1; /* ReplyMessage */
+    default: return 0;
     }
-    return 0;
+}
+
+/* NtUserCallHwnd codes per ntuser.h enum (ActivateOtherWindow=0 ...). */
+uint64_t NtUserCallHwnd(HWND hwnd, uint32_t code) {
+    WND_ENTRY *w = find_wnd(hwnd);
+    switch (code) {
+    case 2: return 1; /* DrawMenuBar: no menu bar surface */
+    case 4: return 96; /* GetDpiForWindow */
+    case 5: return (uint64_t)(uintptr_t)hwnd; /* GetLastActivePopup */
+    case 7: return w ? (uint64_t)(uintptr_t)w->parent : 0; /* GetParent */
+    case 12: return w ? w->text_len : 0; /* GetWindowTextLengthW */
+    case 13: return w ? 1 : 0; /* IsWindow */
+    case 14: return (w && w->enabled) ? 1 : 0;
+    case 15: return w ? 1 : 0; /* IsWindowUnicode */
+    case 16: return (w && w->visible) ? 1 : 0;
+    case 17: if (w) { g_focus_hwnd = hwnd; g_active_hwnd = hwnd; } return w ? 1 : 0;
+    case 20: return (uint64_t)(uintptr_t)hwnd; /* GetFullWindowHandle */
+    case 21: return w ? 1 : 0; /* IsCurrentProcessWindow (single-process shell) */
+    case 22: return w ? 1 : 0; /* IsCurrentThreadWindow */
+    default: return 0;
+    }
+}
+
+/* NtUserCallHwndParam codes per ntuser.h enum (ClientToScreen=0 ...,
+ * NtUserSetWindowStyle=32). */
+uint64_t NtUserCallHwndParam(HWND hwnd, uint64_t param, uint32_t code) {
+    WND_ENTRY *w = find_wnd(hwnd);
+    switch (code) {
+    case 0: return 1; /* ClientToScreen: identity (screen == client coords) */
+    case 1: { /* EnableWindow: returns previous state */
+        if (!w) return 0;
+        uint64_t prev = w->enabled ? 1 : 0;
+        w->enabled = param ? 1 : 0;
+        return prev;
+    }
+    case 2: /* GetChildRect: window rect relative to parent */
+        if (w && param) { int32_t *r = (int32_t *)(uintptr_t)param; r[0] = w->x; r[1] = w->y; r[2] = w->x + w->w; r[3] = w->y + w->h; return 1; }
+        return 0;
+    case 10: case 11: case 12: case 13: /* GetWindowLong(W)(Ptr): style slots */
+        if (!w) return 0;
+        switch ((int32_t)param) {
+        case -16: return w->style; /* GWL_STYLE */
+        case -20: return w->ex_style; /* GWL_EXSTYLE */
+        case -21: return w->user_data; /* GWLP_USERDATA */
+        case -4: return w->wndproc; /* GWLP_WNDPROC */
+        case -8: return (uint64_t)g_self_base; /* GWLP_HINSTANCE (approx) */
+        default: return 0;
+        }
+    case 18: { /* IsChild: walk parent chain */
+        HWND p = param ? (HWND)(uintptr_t)param : 0;
+        WND_ENTRY *c = w;
+        while (c && c->parent) { if (c->parent == p) return 1; c = find_wnd(c->parent); }
+        return 0;
+    }
+    case 22: return 1; /* MonitorFromWindow: primary monitor */
+    case 23: return 1; /* ScreenToClient: identity */
+    case 32: { /* NtUserSetWindowStyle: STYLESTRUCT{styleOld, styleNew} */
+        uint32_t *s = (uint32_t *)(uintptr_t)param;
+        if (!s || !w) return 0;
+        s[0] = w->style;
+        w->style = s[1];
+        return 1;
+    }
+    default: return 0;
+    }
 }
 
 uint64_t NtUserCallNoParam(uint32_t code) {
@@ -521,7 +678,10 @@ uint64_t NtUserCallTwoParam(uint64_t a, uint64_t b, uint32_t code) {
 }
 
 BOOL NtUserInitializeClientPfnArrays(void *pfnA, void *pfnW, void *pfnWorker, void *hMod) {
-    (void)pfnA; (void)pfnW; (void)pfnWorker; (void)hMod;
+    (void)pfnWorker; (void)hMod;
+    /* ntuser_client_func_ptr is uint64_t[1] on x64: 17 entries each. */
+    if (pfnA) { const uint64_t *s = (const uint64_t *)pfnA; for (int i = 0; i < 17; i++) g_builtin_a[i] = s[i]; }
+    if (pfnW) { const uint64_t *s = (const uint64_t *)pfnW; for (int i = 0; i < 17; i++) g_builtin_w[i] = s[i]; }
     return TRUE;
 }
 
@@ -546,9 +706,13 @@ HWND NtUserCreateWindowEx(
     HWND hwnd = g_next_hwnd++;
     uint64_t wndproc = 0;
     if (class_name && class_name->Buffer) {
+        ensure_builtin_classes();
         for (int i = 0; i < g_class_count; i++) {
-            if (class_name_match(class_name->Buffer, class_name->Length,
-                                 g_classes[i].name, g_classes[i].name_len)) {
+            int match = class_name_is_atom(class_name)
+                ? (g_classes[i].atom == (uint16_t)(uint64_t)(uintptr_t)class_name->Buffer)
+                : class_name_match(class_name->Buffer, class_name->Length,
+                                   g_classes[i].name, g_classes[i].name_len);
+            if (match) {
                 wndproc = g_classes[i].wndproc;
                 break;
             }
@@ -991,21 +1155,28 @@ int64_t NtUserDispatchMessage(MSG *msg) {
     WND_ENTRY *w = find_wnd(msg->hwnd);
     uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
     if (!wp) return 0;
-    typedef int64_t (*WNDPROC)(HWND, uint32_t, uint64_t, int64_t);
-    return ((WNDPROC)wp)(msg->hwnd, msg->message, msg->wParam, msg->lParam);
+    return call_wndproc(wp, msg->hwnd, msg->message, msg->wParam, msg->lParam, 0);
 }
 
-int64_t NtUserMessageCall(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lParam, uint32_t flags) {
-    (void)flags;
-    if (msg == WM_CLOSE) {
-        NtUserDestroyWindow(hwnd);
+/* Wine signature: NtUserMessageCall(hwnd, msg, wParam, lParam, result_info, type, ansi)
+ * with type codes from ntuser.h (DefWindowProc=0x029e, CallWindowProc=0x02ab,
+ * SendMessage=0x02b1). result_info carries the target proc for CallWindowProc. */
+int64_t NtUserMessageCall(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lParam,
+                          void *result_info, uint32_t type, BOOL ansi) {
+    if (type == 0x02AB) { /* NtUserCallWindowProc */
+        return call_wndproc((uint64_t)(uintptr_t)result_info, hwnd, msg, wParam, lParam, ansi);
+    }
+    if (type == 0x029E) { /* NtUserDefWindowProc */
+        if (msg == WM_CLOSE) {
+            NtUserDestroyWindow(hwnd);
+            return 0;
+        }
         return 0;
     }
     WND_ENTRY *w = find_wnd(hwnd);
     uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
     if (!wp) return 0;
-    typedef int64_t (*WNDPROC)(HWND, uint32_t, uint64_t, int64_t);
-    return ((WNDPROC)wp)(hwnd, msg, wParam, lParam);
+    return call_wndproc(wp, hwnd, msg, wParam, lParam, ansi);
 }
 
 BOOL NtUserTranslateMessage(MSG *msg) {
@@ -1083,12 +1254,27 @@ uint16_t NtUserRegisterClassExWOW(
     void *class_menu, uint32_t fnid, uint32_t flags, uint32_t *wow
 ) {
     (void)version; (void)class_menu; (void)fnid; (void)flags; (void)wow;
-    uint16_t atom = g_next_atom++;
-    if (wc && g_class_count < 16) {
+    ensure_builtin_classes();
+    uint16_t atom = class_name_is_atom(name)
+        ? (uint16_t)(uint64_t)(uintptr_t)name->Buffer : g_next_atom++;
+    if (wc && g_class_count < 128) {
+        /* Re-registering an existing name/atom replaces the old entry. */
+        for (int i = 0; i < g_class_count; i++) {
+            int exists = class_name_is_atom(name)
+                ? (g_classes[i].atom == atom)
+                : (name && name->Buffer && class_name_match(name->Buffer, name->Length,
+                                                            g_classes[i].name, g_classes[i].name_len));
+            if (exists) {
+                g_classes[i].wndproc = *(uint64_t *)((uint8_t *)wc + 8);
+                const uint8_t *src = (const uint8_t *)wc;
+                for (int j = 0; j < 128; j++) g_classes[i].wc[j] = src[j];
+                return atom;
+            }
+        }
         CLASS_ENTRY *e = &g_classes[g_class_count++];
         e->atom = atom;
         e->wndproc = *(uint64_t *)((uint8_t *)wc + 8);
-        if (name && name->Buffer && name->Length <= sizeof(e->name)) {
+        if (name && name->Buffer && !class_name_is_atom(name) && name->Length <= sizeof(e->name)) {
             for (int i = 0; i < (int)(name->Length / 2); i++) e->name[i] = name->Buffer[i];
             e->name_len = name->Length;
         } else {
@@ -1103,8 +1289,12 @@ uint16_t NtUserRegisterClassExWOW(
 BOOL NtUserGetClassInfoEx(HANDLE inst, UNICODE_STRING *name, void *wc, void *menu, BOOL ansi) {
     (void)inst; (void)menu; (void)ansi;
     if (!name || !name->Buffer) return FALSE;
+    ensure_builtin_classes();
     for (int i = 0; i < g_class_count; i++) {
-        if (class_name_match(name->Buffer, name->Length, g_classes[i].name, g_classes[i].name_len)) {
+        int match = class_name_is_atom(name)
+            ? (g_classes[i].atom == (uint16_t)(uint64_t)(uintptr_t)name->Buffer)
+            : class_name_match(name->Buffer, name->Length, g_classes[i].name, g_classes[i].name_len);
+        if (match) {
             if (wc) {
                 uint8_t *dst = (uint8_t *)wc;
                 for (int j = 0; j < 128; j++) dst[j] = g_classes[i].wc[j];

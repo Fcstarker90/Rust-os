@@ -337,7 +337,10 @@ pub fn normalize_dll_name(name: &str) -> String {
     for b in base.bytes() {
         out.push(b.to_ascii_lowercase() as char);
     }
-    if !out.ends_with(".dll") && !out.ends_with(".exe") {
+    // Append `.dll` only when the name carries no extension at all;
+    // names like `winspool.drv` (imported verbatim by Wine comdlg32)
+    // must stay extension-exact or the staged `WINSPOOL.DRV` is missed.
+    if !out.contains('.') {
         out.push_str(".dll");
     }
     out
@@ -873,6 +876,11 @@ mod tests {
         );
         assert_eq!(resolve_api_set("kernel32.dll"), None);
         assert_eq!(map_dll_name("api-ms-win-crt-stdio-l1-1-0"), "ucrtbase.dll");
+        // Extension-carrying names stay verbatim (Wine comdlg32 imports
+        // `winspool.drv`, staged as WINSPOOL.DRV; appending `.dll` missed it).
+        assert_eq!(map_dll_name("winspool.drv"), "winspool.drv");
+        assert_eq!(map_dll_name("WINSPOOL.DRV"), "winspool.drv");
+        assert_eq!(map_dll_name("NTDLL"), "ntdll.dll");
     }
 
     #[test]
