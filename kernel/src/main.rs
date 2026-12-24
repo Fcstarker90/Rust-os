@@ -909,6 +909,18 @@ static mut COMPAT_EVENTS: [(bool, bool, bool); 16] = [(false, false, false); 16]
 /// NT Event objects (`NtCreateEvent`..`NtQueryEvent`, handles 0x2600..0x2A00).
 /// Tuple: (manual_reset, signaled, used).
 static mut NT_EVENTS: [(bool, bool, bool); 64] = [(false, false, false); 64];
+/// Phase W3: `\Device\Afd\Endpoint` handle table (`0x7000 + slot * 16`).
+#[derive(Clone, Copy)]
+struct AfdEndpoint {
+    sock_handle: u64, // net::SocketTable handle (0 until IOCTL_AFD_WINE_CREATE)
+    family: i32,
+    sock_type: i32,
+    protocol: i32,
+    local_addr: net::afd::SockAddrIn,
+    local_port_seq: u16,
+}
+static mut AFD_ENDPOINTS: [Option<AfdEndpoint>; 16] = [None; 16];
+static mut AFD_NEXT_PORT: u16 = 49152;
 /// Bounded SSDT trace counter for async desktop threads (tid >= 512).
 static mut SYSCALL_TRACE_COUNT: u32 = 0;
 /// Non-zero once a `spawn_wine_pe_async` child exists; enables the trace.
@@ -2335,6 +2347,20 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         return ntabi::NtStatus::SUCCESS;
                     }
                 }
+                if (0x7000..0x7100).contains(&handle) && handle % 16 == 0 {
+                    let idx = ((handle - 0x7000) / 16) as usize;
+                    let eps = &mut *core::ptr::addr_of_mut!(AFD_ENDPOINTS);
+                    if idx < 16 {
+                        if let Some(ep) = eps[idx].take() {
+                            if ep.sock_handle != 0 {
+                                let stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
+                                let table = &mut *core::ptr::addr_of_mut!(NET_SOCKETS);
+                                let _ = net::afd::afd_close(stack, table, ep.sock_handle);
+                            }
+                            return ntabi::NtStatus::SUCCESS;
+                        }
+                    }
+                }
                 if (0x3000..0x3040).contains(&handle) && handle % 16 == 0 {
                     let idx = ((handle - 0x3000) / 16) as usize;
                     let slots = &*core::ptr::addr_of!(COMPAT_SLOTS);
@@ -2845,6 +2871,25 @@ impl nt::ssdt::SysServices for KernelSysServices {
     ) -> ntabi::KernelResult<u64> {
         // SAFETY: statics as other services; single-CPU contexts.
         unsafe {
+            // Phase W3: `\Device\Afd` / `\Device\Afd\Endpoint` for Wine ws2_32.dll.
+            if path.len() >= 11 && path[..11].eq_ignore_ascii_case(b"\\device\\afd") {
+                let eps = &mut *core::ptr::addr_of_mut!(AFD_ENDPOINTS);
+                let Some(idx) = eps.iter().position(|e| e.is_none()) else {
+                    return Err(ntabi::NtStatus::INSUFFICIENT_RESOURCES);
+                };
+                let port_p = &mut *core::ptr::addr_of_mut!(AFD_NEXT_PORT);
+                let p = *port_p;
+                *port_p = if p >= 65000 { 49152 } else { p + 1 };
+                eps[idx] = Some(AfdEndpoint {
+                    sock_handle: 0,
+                    family: 2,
+                    sock_type: 1,
+                    protocol: 6,
+                    local_addr: net::afd::SockAddrIn::new([0, 0, 0, 0], 0),
+                    local_port_seq: p,
+                });
+                return Ok(0x7000 + (idx as u64) * 16);
+            }
             // Root directory ("C:\" / "\??\C:\" / "\??\C:" / "/") returns
             // a valid root handle so GetVolumeInformationW succeeds (because
             // display_path returns None when nm == 0).
@@ -4122,6 +4167,179 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     fn trace_syscall(&mut self, _number: u64, _args: [u64; 8]) {}
+
+    fn device_io_control_file(
+        &mut self,
+        handle: u64,
+        ioctl: u32,
+        in_buf: &[u8],
+        out_buf: &mut [u8],
+    ) -> ntabi::KernelResult<usize> {
+        // Wine 10.0 AFD IOCTLs (.ref/wine-10.0/include/wine/afd.h).
+        const IOCTL_AFD_BIND: u32 = (1 << 16) | (0x800 << 2) | 3;
+        const IOCTL_AFD_LISTEN: u32 = (1 << 16) | (0x802 << 2) | 3;
+        const IOCTL_AFD_POLL: u32 = (1 << 16) | (0x809 << 2);
+        const IOCTL_AFD_GETSOCKNAME: u32 = (1 << 16) | (0x80B << 2) | 3;
+        const IOCTL_AFD_WINE_CREATE: u32 = (0x12 << 16) | (200 << 2);
+        const IOCTL_AFD_WINE_CONNECT: u32 = (0x12 << 16) | (203 << 2);
+        const IOCTL_AFD_WINE_SHUTDOWN: u32 = (0x12 << 16) | (204 << 2);
+        const IOCTL_AFD_WINE_RECVMSG: u32 = (0x12 << 16) | (205 << 2);
+        const IOCTL_AFD_WINE_SENDMSG: u32 = (0x12 << 16) | (206 << 2);
+        const IOCTL_AFD_WINE_GET_INFO: u32 = (0x12 << 16) | (218 << 2);
+
+        if !(0x7000..0x7100).contains(&handle) || handle % 16 != 0 {
+            return Err(ntabi::NtStatus(0xC000_0010)); // STATUS_INVALID_DEVICE_REQUEST
+        }
+        let idx = ((handle - 0x7000) / 16) as usize;
+        // SAFETY: statics; single-CPU syscall context.
+        unsafe {
+            let eps = &mut *core::ptr::addr_of_mut!(AFD_ENDPOINTS);
+            let Some(ep) = eps.get_mut(idx).and_then(|o| o.as_mut()) else {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            };
+            let stack = &mut *core::ptr::addr_of_mut!(NET_STACK);
+            let table = &mut *core::ptr::addr_of_mut!(NET_SOCKETS);
+            match ioctl {
+                IOCTL_AFD_WINE_CREATE => {
+                    if in_buf.len() < 12 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let family = i32::from_le_bytes(in_buf[0..4].try_into().unwrap());
+                    let sock_type = i32::from_le_bytes(in_buf[4..8].try_into().unwrap());
+                    let protocol = i32::from_le_bytes(in_buf[8..12].try_into().unwrap());
+                    if family != net::afd::AF_INET as i32 {
+                        return Err(ntabi::NtStatus::NOT_SUPPORTED);
+                    }
+                    let sh = if sock_type == 2 {
+                        net::afd::afd_socket_udp(stack, table)
+                    } else {
+                        net::afd::afd_socket_tcp::<net::LoopbackLink>(table)
+                    }
+                    .map_err(|e| e.to_ntstatus())?;
+                    ep.sock_handle = sh;
+                    ep.family = family;
+                    ep.sock_type = sock_type;
+                    ep.protocol = protocol;
+                    Ok(0)
+                }
+                IOCTL_AFD_WINE_GET_INFO => {
+                    if out_buf.len() < 12 {
+                        return Err(ntabi::NtStatus::INFO_LENGTH_MISMATCH);
+                    }
+                    out_buf[0..4].copy_from_slice(&ep.family.to_le_bytes());
+                    out_buf[4..8].copy_from_slice(&ep.sock_type.to_le_bytes());
+                    out_buf[8..12].copy_from_slice(&ep.protocol.to_le_bytes());
+                    Ok(12)
+                }
+                IOCTL_AFD_BIND => {
+                    if in_buf.len() < 20 || ep.sock_handle == 0 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let sa = net::afd::SockAddrIn::parse(&in_buf[4..20], 16)
+                        .map_err(|e| e.to_ntstatus())?;
+                    net::afd::afd_bind(stack, table, ep.sock_handle, &sa)
+                        .map_err(|e| e.to_ntstatus())?;
+                    ep.local_addr = sa;
+                    if out_buf.len() >= 16 {
+                        out_buf[..16].copy_from_slice(&sa.to_bytes());
+                        return Ok(16);
+                    }
+                    Ok(0)
+                }
+                IOCTL_AFD_GETSOCKNAME => {
+                    if out_buf.len() < 16 {
+                        return Err(ntabi::NtStatus::INFO_LENGTH_MISMATCH);
+                    }
+                    out_buf[..16].copy_from_slice(&ep.local_addr.to_bytes());
+                    Ok(16)
+                }
+                IOCTL_AFD_LISTEN => {
+                    if ep.sock_handle == 0 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let port = ep.local_addr.port();
+                    net::afd::afd_listen(stack, table, ep.sock_handle, port)
+                        .map_err(|e| e.to_ntstatus())?;
+                    Ok(0)
+                }
+                IOCTL_AFD_WINE_CONNECT => {
+                    if in_buf.len() < 24 || ep.sock_handle == 0 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let sa = net::afd::SockAddrIn::parse(&in_buf[8..24], 16)
+                        .map_err(|e| e.to_ntstatus())?;
+                    net::afd::afd_connect(stack, table, ep.sock_handle, &sa, ep.local_port_seq)
+                        .map_err(|e| e.to_ntstatus())?;
+                    Ok(0)
+                }
+                IOCTL_AFD_WINE_SENDMSG => {
+                    if in_buf.len() < 32 || ep.sock_handle == 0 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let addr_ptr = u64::from_le_bytes(in_buf[0..8].try_into().unwrap());
+                    let addr_len = u32::from_le_bytes(in_buf[8..12].try_into().unwrap());
+                    let count = u32::from_le_bytes(in_buf[20..24].try_into().unwrap());
+                    let bufs_ptr = u64::from_le_bytes(in_buf[24..32].try_into().unwrap());
+                    if count == 0 || bufs_ptr == 0 {
+                        return Ok(0);
+                    }
+                    let udp_dst = if addr_ptr != 0 && addr_len == 16 {
+                        let mut ab = [0u8; 16];
+                        nt::probe::copy_from_user(self.user_mem(), addr_ptr, &mut ab)?;
+                        Some(net::afd::SockAddrIn::parse(&ab, 16).map_err(|e| e.to_ntstatus())?)
+                    } else {
+                        None
+                    };
+                    let mut wbuf = [0u8; 16];
+                    nt::probe::copy_from_user(self.user_mem(), bufs_ptr, &mut wbuf)?;
+                    let dlen = (u32::from_le_bytes(wbuf[0..4].try_into().unwrap()) as usize).min(1400);
+                    let dptr = u64::from_le_bytes(wbuf[8..16].try_into().unwrap());
+                    let mut payload = [0u8; 1400];
+                    if dlen > 0 && dptr != 0 {
+                        nt::probe::copy_from_user(self.user_mem(), dptr, &mut payload[..dlen])?;
+                    }
+                    let n = net::afd::afd_send(
+                        stack,
+                        table,
+                        ep.sock_handle,
+                        &payload[..dlen],
+                        udp_dst.as_ref(),
+                    )
+                    .map_err(|e| e.to_ntstatus())?;
+                    Ok(n)
+                }
+                IOCTL_AFD_WINE_RECVMSG => {
+                    if in_buf.len() < 48 || ep.sock_handle == 0 {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    let addr_ptr = u64::from_le_bytes(in_buf[8..16].try_into().unwrap());
+                    let count = u32::from_le_bytes(in_buf[36..40].try_into().unwrap());
+                    let bufs_ptr = u64::from_le_bytes(in_buf[40..48].try_into().unwrap());
+                    if count == 0 || bufs_ptr == 0 {
+                        return Ok(0);
+                    }
+                    let mut wbuf = [0u8; 16];
+                    nt::probe::copy_from_user(self.user_mem(), bufs_ptr, &mut wbuf)?;
+                    let dlen = (u32::from_le_bytes(wbuf[0..4].try_into().unwrap()) as usize).min(1400);
+                    let dptr = u64::from_le_bytes(wbuf[8..16].try_into().unwrap());
+                    let mut rx = [0u8; 1400];
+                    let mut from = None;
+                    let n = net::afd::afd_recv(stack, table, ep.sock_handle, &mut rx[..dlen], &mut from)
+                        .map_err(|e| e.to_ntstatus())?;
+                    if n > 0 && dptr != 0 {
+                        nt::probe::copy_to_user(self.user_mem(), dptr, &rx[..n])?;
+                    }
+                    if let (Some(sa), true) = (from, addr_ptr != 0) {
+                        let _ = nt::probe::copy_to_user(self.user_mem(), addr_ptr, &sa.to_bytes());
+                    }
+                    Ok(n)
+                }
+                IOCTL_AFD_WINE_SHUTDOWN => Ok(0),
+                IOCTL_AFD_POLL => Ok(out_buf.len()),
+                _ => Err(ntabi::NtStatus(0xC000_0010)),
+            }
+        }
+    }
 
     fn set_event_compat(&mut self, handle: u64, set_not_reset: bool) -> bool {
         // SAFETY: statics; single-CPU syscall context.

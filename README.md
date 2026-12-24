@@ -15,8 +15,8 @@
   <img src="https://img.shields.io/badge/platform-x86__64%20UEFI-B88CFF" alt="x86_64 UEFI">
   <img src="https://img.shields.io/badge/accel-WHPX%20%2F%20TCG-2ea043" alt="WHPX accelerated">
   <img src="https://img.shields.io/badge/Wine%2010.0-60%20System32%20DLLs-2ea043" alt="60 Wine 10.0 System32 DLLs">
-  <img src="https://img.shields.io/badge/ntdll-193%20%2F%20541%20real-informational" alt="ntdll 193 / 541 real">
-  <img src="https://img.shields.io/badge/win32u-96%20%2F%20390%20real-informational" alt="win32u 96 / 390 real">
+  <img src="https://img.shields.io/badge/ntdll-205%20%2F%20544%20real-informational" alt="ntdll 205 / 544 real">
+  <img src="https://img.shields.io/badge/win32u-98%20%2F%20390%20real-informational" alt="win32u 98 / 390 real">
 </p>
 
 Rust-OS is a from-scratch, clean-room `#![no_std]` Rust reimplementation of a Windows NT-compatible
@@ -33,8 +33,8 @@ unmodified LGPL-2.1 Wine 10.0 PE32+ user-mode DLLs directly on top of our native
 flowchart TB
     APPS["Unmodified Windows x64 PE32+ Apps<br/>hostname.exe · whoami.exe · cmd.exe · notepad.exe · regedit.exe · Rust std"]
     WINE["Real Wine 10.0 User-Mode PE32+ DLLs (LGPL-2.1, C:\Windows\System32)<br/>60 staged DLLs: kernel32 · kernelbase · ucrtbase · user32 · gdi32 · advapi32 · ws2_32 · d3d11 · gdiplus"]
-    GATE["Native Rust-OS Gateways (GPL-3.0-only, 0 external deps)<br/>ntdll.dll (193 / 541 real) · win32u.dll (96 / 390 real)"]
-    KERN["Rust-OS NT Kernel (ntoskrnl, #![no_std], SSDT 0..89)<br/>hal · mm (PFN/VMM/kheap/streaming PE) · ke · ps (PEB/TEB/TLS) · ob · se · cm · io · fs (FAT32) · net · win32k"]
+    GATE["Native Rust-OS Gateways (GPL-3.0-only, 0 external deps)<br/>ntdll.dll (205 / 544 real) · win32u.dll (98 / 390 real)"]
+    KERN["Rust-OS NT Kernel (ntoskrnl, #![no_std], SSDT 0..96)<br/>hal · mm (PFN/VMM/kheap/streaming PE) · ke · ps (PEB/TEB/TLS) · ob · se · cm · io · fs (FAT32) · net (AFD) · win32k"]
     BOOT["UEFI Bootloader (x86_64-unknown-uefi) · QEMU (WHPX / TCG)"]
 
     APPS --> WINE --> GATE --> KERN --> BOOT
@@ -73,8 +73,8 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 
 | Metric | Baseline (2026-12-24) | Current | Remaining Stubs |
 |---|---:|---:|---:|
-| `C:\Windows\System32\ntdll.dll` | 170 / 534 real | **193 / 541 real** | **348** |
-| `C:\Windows\System32\win32u.dll` | 37 / 390 real | **96 / 390 real** | **294** |
+| `C:\Windows\System32\ntdll.dll` | 170 / 534 real | **205 / 544 real** | **339** |
+| `C:\Windows\System32\win32u.dll` | 37 / 390 real | **98 / 390 real** | **292** |
 | Staged Wine 10.0 `System32` DLLs | 32 | **60** (63 total incl. native `ntdll`, `test_a`, `test_b`) | — |
 | Staged Wine 10.0 x64 `.exe`s | 0 | **5** (`cmd`, `notepad`, `regedit`, `hostname`, `whoami`) | — |
 | `rustyfiles.exe` (107.3 MiB) missing DLLs | 12 missing + 96 MiB cap | **0 missing DLLs** (streaming loader) | Runtime bring-up next |
@@ -86,8 +86,9 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 | `hostname.exe` | ✅ **PASS** | Delay-loads `user32.dll` + deps via SSDT 89 (`overflow=0`) |
 | `whoami.exe` | ✅ **PASS** | `secur32.dll` + 7 DLLs (`overflow=0`) |
 | `cmd.exe` | ✅ **PASS (partial `dir`)** | Prints `WIN-CLI-ECHO-OK`, parses `dir C:\` cleanly (`overflow=0`) |
-| `WINETEST.EXE` | 🚧 **50 pass / 1 fail / 1 skip** | `rtlbitmap` 10/10, `rtlstr` 9/9, `heap` 7/7, `virtual` 7/7, `file` 8/8, `path` 7/7 (`sync` `CreateEventW` & `reg` next) |
-| `notepad.exe` / `regedit.exe` | 📋 **STAGED** | Present in `C:\Windows\System32\`; ready for interactive desktop launch |
+| `WINETEST.EXE` | ✅ **58 pass / 0 fail / 0 skip** | All 8 suites green under WHPX (`rtlbitmap`, `rtlstr`, `heap`, `virtual`, `file`, `path`, `sync`, `reg`, `overflow=0`) |
+| `notepad.exe` | 🚧 **WINDOW LIVE** | Real `1026×769` compositor surface live on desktop (`WM_PAINT`/`EDIT` dispatch next) |
+| `regedit.exe` | 🚧 **PARTIAL** | Loads cleanly; hits NULL fnptr call at `0x14000e80a` during runtime `LdrLoadDll` |
 | `rustyfiles.exe` (107.3 MiB) | 📋 **0 MISSING DLLs** | All 70 imported DLLs satisfied by 60 staged Wine DLLs; runtime bring-up next |
 
 ### Milestone Checklist
@@ -108,7 +109,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 |---|---|---|
 | M0–M15 core OS | ✅ Complete | Higher-half kernel, GDT/IDT/APIC/ACPI, PFN/VMM/pools, scheduler + preemption, OB/SE, SSDT, PE32/PE32+ loader, FAT32 on RAM-disk **and** VirtIO-Blk, CM registry, DHCP/ARP/TCP/UDP over VirtIO-Net |
 | Stage 2 M1–M2 | ✅ Verified | `M1-PASS` + `M2-PASS` (demand paging, SSE, Win64 `PEB`/`TEB`/TLS, genuine Rust `std` PE32+ binary in ring-3) |
-| Stage 3A–3C & W1–W2 | ✅ Verified | Native `ntdll.dll` (193/541) + `win32u.dll` (96/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–89 + `WIN-CLI-PASS` |
+| Stage 3A–3C & W1–W3 | ✅ Verified | Native `ntdll.dll` (205/544) + `win32u.dll` (98/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–96 (`Nt*Event`, `NtDeviceIoControlFile` `\Device\Afd`) + `WINETEST` 58/58 + `WIN-CLI-PASS` |
 | Desktop shell & GUI | ✅ Complete | Persistent 1920×1080 graphical desktop (`SLINT: first frame presented` verified via screendump) |
 | GTA III (Phase 2.1) | ✅ Playable | Zero-GDB boot → Liberty City (`state=9`); software D3D8 rasterizer (SSDT 41); 172/172 imports resolve |
 | Phases 2–4 | 📋 Planned | Full Win32/desktop apps, GTA: San Andreas → GTA IV → GTA V, one-click emulation hub (NES/PS1/PS2/ANYPS5), native APK support |

@@ -62,6 +62,7 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_PULSE_EVENT        93
 #define SSDT_QUERY_EVENT        94
 #define SSDT_OPEN_EVENT         95
+#define SSDT_DEVICE_IO_CONTROL  96
 #define SSDT_READ_FILE          8
 #define SSDT_QUERY_TICK_COUNT   9
 #define SSDT_CREATE_FILE        10
@@ -1840,10 +1841,17 @@ BOOLEAN RtlValidateHeap(void *heap, uint32_t flags, const void *ptr) {
 NTSTATUS NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK *iosb,
                                uint32_t ioctl, void *in_buf, uint32_t in_len,
                                void *out_buf, uint32_t out_len) {
-    (void)h; (void)ev; (void)apc; (void)apc_ctx; (void)ioctl;
-    (void)in_buf; (void)in_len; (void)out_buf; (void)out_len;
-    if (iosb) { iosb->Status = (NTSTATUS)0xC0000010; iosb->Information = 0; }
-    return (NTSTATUS)0xC0000010; /* STATUS_INVALID_DEVICE_REQUEST */
+    (void)ev; (void)apc; (void)apc_ctx;
+    uint64_t info = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall8(SSDT_DEVICE_IO_CONTROL, (uint64_t)h, (uint64_t)ioctl,
+                                         (uint64_t)in_buf, (uint64_t)in_len,
+                                         (uint64_t)out_buf, (uint64_t)out_len,
+                                         (uint64_t)&info, 0);
+    if (iosb) {
+        iosb->Status = st;
+        iosb->Information = info;
+    }
+    return st;
 }
 
 /* Real delay-load resolver used by Wine 10.0 and modern MSVC/MinGW x64 binaries. */

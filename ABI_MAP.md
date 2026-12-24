@@ -545,6 +545,13 @@ API (ob-backed AFD objects are future work, S15e).
 | 87 | `QUERY_INFORMATION_FILE` | `NtQueryInformationFile`: `FileBasicInformation`(4), `FileStandardInformation`(5), `FileNameInformation`(9), `FilePositionInformation`(14) |
 | 88 | `QUERY_DIRECTORY_FILE_NT` | `NtQueryDirectoryFile`: handle-based wildcard `*`/`?` matching (`w1_match_wildcard_ci`), classes 1/2/3/12 |
 | 89 | `LDR_LOAD_DLL` | `NtLdrLoadDll`: seeds from `PEB.Ldr`, recursively stream-loads missing DLLs via `load_pe_streaming_fat32`, patches IATs/forwarders, returns 64-byte leaf-first `(DllBase, EntryPoint)` records for ring-3 `DllMain` |
+| 90 | `CREATE_EVENT` | `NtCreateEvent(out_handle*, event_type, initial_state)` → `NT_EVENTS` handle `0x2600..0x2A00` (`0`=manual-reset, `1`=auto-reset) |
+| 91 | `SET_EVENT` | `NtSetEvent(handle, prev_state_out*)` → sets event signaled, returns prior state |
+| 92 | `RESET_EVENT` | `NtResetEvent(handle, prev_state_out*)` / `NtClearEvent` → clears event state |
+| 93 | `PULSE_EVENT` | `NtPulseEvent(handle, prev_state_out*)` → pulses and resets event state |
+| 94 | `QUERY_EVENT` | `NtQueryEvent(handle, info_buf*, info_len, ret_len*)` → writes 8-byte `EVENT_BASIC_INFORMATION` |
+| 95 | `OPEN_EVENT` | `NtOpenEvent` → returns `STATUS_OBJECT_NAME_NOT_FOUND` (global named events pending) |
+| 96 | `DEVICE_IO_CONTROL_FILE` | `NtDeviceIoControlFile(handle, ioctl, in_buf*, in_len, out_buf*, out_len, out_info*)` → dispatches `\Device\Afd\Endpoint` (`0x7000..0x7100`) IOCTLs (`CREATE`/`BIND`/`LISTEN`/`CONNECT`/`SENDMSG`/`RECVMSG`/`GETSOCKNAME`/`GET_INFO`/`POLL`/`SHUTDOWN`) onto `net::afd` |
 
 ### Phase W2: `win32u.dll` Multi-HWND + GDI Expansion (`win32u_pe/win32u.c`, 2026-12-24)
 

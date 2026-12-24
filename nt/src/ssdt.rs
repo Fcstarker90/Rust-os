@@ -145,6 +145,8 @@ pub mod number {
     pub const PULSE_EVENT: u64 = 93;
     pub const QUERY_EVENT: u64 = 94;
     pub const OPEN_EVENT: u64 = 95;
+    /// Phase W3: `NtDeviceIoControlFile` (SSDT 96), backing `\Device\Afd`.
+    pub const DEVICE_IO_CONTROL_FILE: u64 = 96;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -729,6 +731,16 @@ pub trait SysServices {
     /// Observability hook invoked before every dispatch (default no-op;
     /// the kernel logs a bounded trace for async desktop threads).
     fn trace_syscall(&mut self, _number: u64, _args: [u64; 8]) {}
+    /// Phase W3: `NtDeviceIoControlFile` (SSDT 96) for `\Device\Afd`.
+    fn device_io_control_file(
+        &mut self,
+        _handle: u64,
+        _ioctl: u32,
+        _in_buf: &[u8],
+        _out_buf: &mut [u8],
+    ) -> KernelResult<usize> {
+        Err(NtStatus(0xC000_0010)) // STATUS_INVALID_DEVICE_REQUEST
+    }
 }
 
 /// In/out parameters for `NtAllocateVirtualMemory` (copied once from
@@ -876,6 +888,7 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::PULSE_EVENT, handle_pulse_event);
     table.register(number::QUERY_EVENT, handle_query_event);
     table.register(number::OPEN_EVENT, handle_open_event);
+    table.register(number::DEVICE_IO_CONTROL_FILE, handle_device_io_control_file);
     table
 }
 
@@ -2657,6 +2670,39 @@ fn handle_open_event(_request: &SysRequest, _services: &mut dyn SysServices) -> 
     NtStatus::OBJECT_NAME_NOT_FOUND
 }
 
+/// `NtDeviceIoControlFile` (SSDT 96): (handle, ioctl, in_buf*, in_len, out_buf*, out_len, out_info*).
+fn handle_device_io_control_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let ioctl = request.arg(1) as u32;
+    let in_ptr = request.arg(2);
+    let in_len = (request.arg(3) as usize).min(2048);
+    let out_ptr = request.arg(4);
+    let out_len = (request.arg(5) as usize).min(2048);
+    let out_info_ptr = request.arg(6);
+    let mut in_buf = [0u8; 2048];
+    if in_ptr != 0 && in_len > 0 {
+        if let Err(s) = copy_from_user(services.user_mem(), in_ptr, &mut in_buf[..in_len]) {
+            return s;
+        }
+    }
+    let mut out_buf = [0u8; 2048];
+    match services.device_io_control_file(handle, ioctl, &in_buf[..in_len], &mut out_buf[..out_len]) {
+        Ok(written) => {
+            let n = written.min(out_len);
+            if out_ptr != 0 && n > 0 {
+                if let Err(s) = copy_to_user(services.user_mem(), out_ptr, &out_buf[..n]) {
+                    return s;
+                }
+            }
+            if out_info_ptr != 0 {
+                let _ = crate::probe::write_user_value(services.user_mem(), out_info_ptr, n as u64);
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3262,7 +3308,7 @@ mod tests {
             NtStatus::INVALID_SYSTEM_SERVICE
         );
         assert_eq!(
-            dispatch(&SYSCALLS, &req(96, [0; 8]), &mut svc),
+            dispatch(&SYSCALLS, &req(97, [0; 8]), &mut svc),
             NtStatus::INVALID_SYSTEM_SERVICE
         );
     }
