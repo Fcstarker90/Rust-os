@@ -1127,6 +1127,11 @@ fn user_kernel_stack_top(id: u32) -> u64 {
                 + core::mem::size_of::<UserThreadStack>() as u64)
                 & !0xF
         }
+        101 => {
+            (core::ptr::addr_of!(M2_MAIN_IRQ_STACK) as u64
+                + core::mem::size_of::<UserThreadStack>() as u64)
+                & !0xF
+        }
         102 => {
             (core::ptr::addr_of!(USER_THREAD_STACK_B) as u64
                 + core::mem::size_of::<UserThreadStack>() as u64)
@@ -6893,6 +6898,9 @@ static mut TEST_PE: PeBuffer = PeBuffer([0; 0x4000]);
 /// GTA3.EXE staging buffer (2.5 MiB; file is 2,383,872 bytes).
 static mut GTA3_FILE: [u8; 0x250000] = [0; 0x250000];
 static mut USER_THREAD_STACK: UserThreadStack = UserThreadStack([0; 16 * 1024]);
+// Dedicated IRQ/RSP0 stack for thread 101 (M2/M3/Stage3+) so ring-3 timer
+// IRQs never collide with USER_THREAD_STACK's saved context/iretq frame.
+static mut M2_MAIN_IRQ_STACK: UserThreadStack = UserThreadStack([0; 16 * 1024]);
 static mut USER_THREAD: Option<ps::Thread> = None;
 /// M14: second ring-3 thread (102) sharing the shell process CR3.
 static mut USER_THREAD_STACK_B: UserThreadStack = UserThreadStack([0; 16 * 1024]);
@@ -7143,6 +7151,11 @@ fn init_m2_teb(root: u64, teb_va: u64, stack_base: u64, stack_size: u64, tid: u3
         w64(teb_va + 0x40, 1, &mut va_mem); // ClientId.UniqueProcess
         w64(teb_va + 0x48, tid as u64, &mut va_mem); // ClientId.UniqueThread
         w64(teb_va + 0x58, teb_va + 0x558, &mut va_mem); // ThreadLocalStoragePointer (static .tls array)
+        // TEB.StaticUnicodeString (+0x1258) -> TEB.StaticUnicodeBuffer (+0x1268, 261 WCHARs)
+        // (.ref/wine-10.0/include/winternl.h:553-554; required by kernelbase!file_name_AtoW).
+        let _ = va_mem.write(teb_va + 0x1258, &0u16.to_le_bytes()); // Length
+        let _ = va_mem.write(teb_va + 0x125A, &522u16.to_le_bytes()); // MaximumLength (261 * 2)
+        w64(teb_va + 0x1260, teb_va + 0x1268, &mut va_mem); // Buffer
         w64(
             teb_va + 0x60,
             M2_PEB_VA.load(core::sync::atomic::Ordering::Relaxed),
@@ -10771,7 +10784,7 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
         CURRENT_USER_ID.store(101, core::sync::atomic::Ordering::Relaxed);
         {
-            let top = (core::ptr::addr_of_mut!(USER_THREAD_STACK) as u64
+            let top = (core::ptr::addr_of_mut!(M2_MAIN_IRQ_STACK) as u64
                 + core::mem::size_of::<UserThreadStack>() as u64)
                 & !0xF;
             let slot = hal::cpu::delivery_stack_value(top);
@@ -11749,7 +11762,7 @@ fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
         nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
         CURRENT_USER_ID.store(101, core::sync::atomic::Ordering::Relaxed);
         {
-            let top = (core::ptr::addr_of_mut!(USER_THREAD_STACK) as u64
+            let top = (core::ptr::addr_of_mut!(M2_MAIN_IRQ_STACK) as u64
                 + core::mem::size_of::<UserThreadStack>() as u64)
                 & !0xF;
             let slot = hal::cpu::delivery_stack_value(top);

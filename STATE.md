@@ -5,6 +5,10 @@ ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
 ## Phase W2 — `win32u.dll` Expansion & Async Close Fix (2026-12-24, WHPX)
 
+- **`M2_MAIN_IRQ_STACK` `#PF` fix (`kernel/src/main.rs`)**: root cause of intermittent `0x20f7a8` `kPF` was `TSS.RSP0` pointing at `USER_THREAD_STACK` top (colliding with thread 101's saved context/`iretq` frame during ring-3 timer IRQs). Added dedicated 16 KiB `M2_MAIN_IRQ_STACK` → **5/5 consecutive WHPX boots green** (`M3-PASS`, `WINETEST`, `SLINT: first frame presented`, `0` `#PF`s, `BUGCHECK: 0`).
+- **`TEB.StaticUnicodeString` fix (`kernel/src/main.rs::init_m2_teb`)**: initialized `TEB+0x1258` (`UNICODE_STRING`) pointing to `TEB+0x1268` (261 WCHARs, per `.ref/wine-10.0/include/winternl.h:553-554`). Fixes `kernelbase!file_name_AtoW` across all `*A` Win32 APIs (`GetModuleHandleA("ntdll.dll")` now passes!).
+- **Expanded `WINETEST.EXE` to 8 suites (`target/winetest-8suites.log`, `overflow=0`)**: **`50 pass / 1 fail / 1 skip`** (`rtlbitmap` 10/10, `rtlstr` 9/9, `heap` 7/7, `virtual` 7/7, `file` 8/8, `path` 7/7; `sync` `CreateEventW` & `reg` `advapi32` honestly open).
+
 - **Open-source `.ref/` pulled (`tools/fetch_refs.py`, `80.0 MiB` total, git-ignored)**: `phnt` (3.7 MiB), `wine-10.0` (55.8 MiB), `reactos` (14.6 MiB), `ms-terminal` (5.8 MiB). Registered as mandatory first lookup in `AGENTS.md`.
 - **`_Static_assert` ABI audit**: added compile-time layout checks in `ntdll_pe/ntdll.c` (20 asserts) and `win32u_pe/win32u.c` (10 asserts) verified against `.ref/phnt/`.
 - **Volume info & `cmd.exe`**: wired `FileFsVolumeInformation`(1), `FileFsSizeInformation`(3), and `FileFsAttributeInformation`(5) in `NtQueryVolumeInformationFile`. Verified via `.ref/wine-10.0/dlls/kernelbase/volume.c:201` that `cannot open device` is a harmless Wine `TRACE`.

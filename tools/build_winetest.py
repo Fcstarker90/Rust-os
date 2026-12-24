@@ -61,6 +61,8 @@ static void end_suite(const char *name) {
 int main(void) {
     HMODULE hnt = GetModuleHandleA("ntdll.dll");
     CHECK(hnt != NULL, "GetModuleHandleA(ntdll.dll)");
+    HMODULE hnt_w = GetModuleHandleW(L"ntdll.dll");
+    CHECK(hnt_w != NULL && hnt_w == hnt, "GetModuleHandleW(ntdll.dll) matches A");
 
     /* --- 1. rtlbitmap --- */
     begin_suite("rtlbitmap");
@@ -195,6 +197,60 @@ int main(void) {
         CHECK(wcscmp(fsname, L"FAT32") == 0, "fsname == FAT32");
     }
     end_suite("file");
+
+    /* --- 6. path --- */
+    begin_suite("path");
+    typedef ULONG (WINAPI *fn_fpn)(PCWSTR, ULONG, PWSTR, PWSTR*);
+    typedef ULONG (WINAPI *fn_dev)(PCWSTR);
+    fn_fpn pFpn = (fn_fpn)GetProcAddress(hnt, "RtlGetFullPathName_U");
+    fn_dev pDev = (fn_dev)GetProcAddress(hnt, "RtlIsDosDeviceName_U");
+    if (pFpn && pDev) {
+        WCHAR pbuf[128];
+        PWSTR fpart = NULL;
+        ULONG plen = pFpn(L"hello.txt", sizeof(pbuf), pbuf, &fpart);
+        CHECK(plen > 0 && wcscmp(pbuf, L"C:\\hello.txt") == 0, "RtlGetFullPathName_U relative");
+        CHECK(fpart != NULL && wcscmp(fpart, L"hello.txt") == 0, "RtlGetFullPathName_U file_part");
+        CHECK(pFpn(L"C:/Windows/System32", sizeof(pbuf), pbuf, &fpart) > 0 && wcscmp(pbuf, L"C:\\Windows\\System32") == 0, "RtlGetFullPathName_U slashes");
+        CHECK(pDev(L"CON") != 0, "RtlIsDosDeviceName_U(CON)");
+        CHECK(pDev(L"NUL") != 0, "RtlIsDosDeviceName_U(NUL)");
+        CHECK(pDev(L"COM1") != 0, "RtlIsDosDeviceName_U(COM1)");
+        CHECK(pDev(L"hello.txt") == 0, "RtlIsDosDeviceName_U(hello.txt)==0");
+    } else {
+        SKIP("missing RtlGetFullPathName_U / RtlIsDosDeviceName_U");
+    }
+    end_suite("path");
+
+    /* --- 7. sync --- */
+    begin_suite("sync");
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ev != NULL, "CreateEventW");
+    if (ev) {
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "event initially nonsignaled");
+        CHECK(SetEvent(ev) != 0, "SetEvent");
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "event signaled");
+        CHECK(ResetEvent(ev) != 0, "ResetEvent");
+        CHECK(CloseHandle(ev) != 0, "CloseHandle(event)");
+    }
+    end_suite("sync");
+
+    /* --- 8. reg --- */
+    begin_suite("reg");
+    HMODULE hadv = LoadLibraryA("advapi32.dll");
+    typedef LONG (WINAPI *fn_rokw)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+    typedef LONG (WINAPI *fn_rck)(HKEY);
+    fn_rokw pRegOpen = hadv ? (fn_rokw)GetProcAddress(hadv, "RegOpenKeyExW") : NULL;
+    fn_rck pRegClose = hadv ? (fn_rck)GetProcAddress(hadv, "RegCloseKey") : NULL;
+    if (pRegOpen && pRegClose) {
+        HKEY hk = NULL;
+        LONG rc = pRegOpen(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &hk);
+        CHECK(rc == 0 && hk != NULL, "RegOpenKeyExW(CurrentVersion)");
+        if (rc == 0 && hk) {
+            CHECK(pRegClose(hk) == 0, "RegCloseKey");
+        }
+    } else {
+        SKIP("advapi32.dll RegOpenKeyExW unavailable");
+    }
+    end_suite("reg");
 
     printf("WINETEST-SUMMARY: total_pass=%d total_fail=%d total_skip=%d\n", g_pass, g_fail, g_skip);
     return g_fail == 0 ? 0 : 1;

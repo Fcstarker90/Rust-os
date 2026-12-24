@@ -86,7 +86,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 | `hostname.exe` | ✅ **PASS** | Delay-loads `user32.dll` + deps via SSDT 89 (`overflow=0`) |
 | `whoami.exe` | ✅ **PASS** | `secur32.dll` + 7 DLLs (`overflow=0`) |
 | `cmd.exe` | ✅ **PASS (partial `dir`)** | Prints `WIN-CLI-ECHO-OK`, parses `dir C:\` cleanly (`overflow=0`) |
-| `WINETEST.EXE` | 🚧 **22 pass / 1 fail / 2 skip** | `heap` 7/0/0, `virtual` 7/0/0, `file` 8/0/0 (`rtlbitmap`/`rtlstr` skipped on `GetModuleHandleA("ntdll.dll")`) |
+| `WINETEST.EXE` | 🚧 **50 pass / 1 fail / 1 skip** | `rtlbitmap` 10/10, `rtlstr` 9/9, `heap` 7/7, `virtual` 7/7, `file` 8/8, `path` 7/7 (`sync` `CreateEventW` & `reg` next) |
 | `notepad.exe` / `regedit.exe` | 📋 **STAGED** | Present in `C:\Windows\System32\`; ready for interactive desktop launch |
 | `rustyfiles.exe` (107.3 MiB) | 📋 **0 MISSING DLLs** | All 70 imported DLLs satisfied by 60 staged Wine DLLs; runtime bring-up next |
 
@@ -98,7 +98,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 - ✅ **Stage 3A–3C** — Native `ntdll.dll` + `win32u.dll` + real Wine 10.0 `ucrtbase`/`kernelbase`/`kernel32`/`user32`/`gdi32` (`STAGE3A-PASS`, `STAGE3B-RUST-PASS`, `STAGE3C-GUI-PASS`)
 - ✅ **Phase W1** — True streaming PE32+ loader, SSDTs `81..=89`, `FileFsVolume/Size/AttributeInformation`, 30 `_Static_assert` Win64 ABI checks, 3/3 consecutive WHPX boots green (`WIN-CLI-PASS`)
 - ✅ **Phase W2** — `win32u.dll` `37` → **`96 / 390` real** (64-slot HWND tree, GDI objects/bitmaps/regions/clipping, 5×7 text, caret, menus, `CF_UNICODETEXT` clipboard, `[X]` close teardown with `overflow=0`)
-- ✅ **Phase W3 (DLLs & `.ref/`)** — 60 Wine 10.0 `System32` DLLs staged (0 missing for `rustyfiles.exe`), 4 clean open-source `.ref/` checkouts (80.0 MiB), `WINETEST.EXE` suite (`22/1/2`), non-blocking desktop boot fixed (`SLINT: first frame presented`)
+- ✅ **Phase W3 (DLLs & `.ref/`)** — 60 Wine 10.0 `System32` DLLs staged (0 missing for `rustyfiles.exe`), 4 clean open-source `.ref/` checkouts (80.0 MiB), `M2_MAIN_IRQ_STACK` `#PF` fix (**5/5** WHPX boots green), `TEB.StaticUnicodeString` fix (`GetModuleHandleA` fixed!), `WINETEST.EXE` (**50 pass / 1 fail / 1 skip** across 8 suites), non-blocking desktop boot (`SLINT: first frame presented`)
 - 🚧 **Phase W3 (next)** — Wire `\Device\Afd` `NtDeviceIoControlFile` onto `net/src/stack.rs` (TCP/UDP/DNS) for `WIN-NET-PASS`
 - 📋 **Phase W4+** — Interactive `notepad.exe`/`regedit.exe` HMP verification, `rustyfiles.exe` runtime bring-up, burn down remaining `ntdll`/`win32u` stubs
 

@@ -45,12 +45,15 @@ Built by `tools/build_winetest.py` from `.ref/wine-10.0/dlls/ntdll/tests/` API c
 
 | Suite | Pass | Fail | Skip | Exposed Findings |
 |---|---:|---:|---:|---|
-| `rtlbitmap` | 0 | 0 | 1 | Skipped because `GetModuleHandleA("ntdll.dll")` returned `NULL` (`LdrGetDllHandle` / `PEB.Ldr` seeding gap in `run_real_pe_dll_process`) |
-| `rtlstr` | 0 | 0 | 1 | Same `GetModuleHandleA("ntdll.dll")` root cause |
+| `rtlbitmap` | **10** | 0 | 0 | All bitmap init/set/clear/are-set/are-clear/find-and-set checks pass (`GetModuleHandleA("ntdll.dll")` fixed via `TEB.StaticUnicodeString`) |
+| `rtlstr` | **9** | 0 | 0 | All `RtlInit*`, `RtlCompare*`, `RtlEqualUnicodeString`, `RtlUpcaseUnicodeChar` checks pass |
 | `heap` | **7** | 0 | 0 | `GetProcessHeap`, `HeapAlloc(HEAP_ZERO_MEMORY)`, `HeapSize`, `HeapReAlloc` data preserve, `HeapFree` all pass |
 | `virtual` | **7** | 0 | 0 | `VirtualAlloc`/`VirtualQuery` (`MBI=48`, `MEM_COMMIT`/`MEM_RESERVE`/`PAGE_NOACCESS` fixed)/`VirtualProtect`/`VirtualFree` all pass |
 | `file` | **8** | 0 | 0 | `CreateFileW`/`GetFileSizeEx`/`ReadFile`/`CloseHandle` + `GetVolumeInformationW("C:\\")` (`"RUSTOS"`, `0x52555354`, `"FAT32"`) all pass |
-| **Total** | **22** | **1** | **2** | Plus `GetModuleHandleA("ntdll.dll")` pre-suite assert (`LdrGetDllHandle` finds `ntdll.dll`; issue is in `GetModuleHandleExW` path) |
+| `path` | **7** | 0 | 0 | `RtlGetFullPathName_U` (relative/slashes/`file_part`) + `RtlIsDosDeviceName_U` (`CON`/`NUL`/`COM1`/normal) all pass |
+| `sync` | 0 | 1 | 0 | `CreateEventW` returned `NULL` (needs `NtCreateEvent`/`NtSetEvent`/`NtResetEvent` kernel syscalls) |
+| `reg` | 0 | 0 | 1 | `LoadLibraryA("advapi32.dll")` returned `NULL` in `WINETEST` |
+| **Total** | **50** | **1** | **1** | Plus `GetModuleHandleA`/`W("ntdll.dll")` both passing (`+2` in total) |
 
 ## Open-Source References (`.ref/`, Git-Ignored, `80.0 MiB` Total)
 
