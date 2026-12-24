@@ -8682,6 +8682,51 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             );
         }
 
+        // Map genuine Wine 10.0 NLS tables from C:\WINDOWS\SYSTEM32\ read-only
+        // into user memory (consumed by ntdll!RtlGetLocaleFileMappingAddress
+        // and ntdll!NtGetNlsSectionPtr).
+        {
+            const NLS_META_VA: u64 = 0x7FF5_00F0_0000;
+            let nls_specs: [(&str, u64, usize); 6] = [
+                ("WINDOWS/SYSTEM32/LOCALE.NLS",  0x7FF5_0000_0000, 0),
+                ("WINDOWS/SYSTEM32/C_1252.NLS",  0x7FF5_0010_0000, 4),
+                ("WINDOWS/SYSTEM32/SORTDEF.NLS", 0x7FF5_0020_0000, 8),
+                ("WINDOWS/SYSTEM32/C_437.NLS",   0x7FF5_0060_0000, 12),
+                ("WINDOWS/SYSTEM32/C_20127.NLS", 0x7FF5_0070_0000, 16),
+                ("WINDOWS/SYSTEM32/L_INTL.NLS",  0x7FF5_0080_0000, 20),
+            ];
+            let meta_phys = alloc_logged_frame(&mut flog).expect("NLS meta frame");
+            let meta_ptr = phys_to_va(meta_phys) as *mut u8;
+            core::ptr::write_bytes(meta_ptr, 0, 4096);
+            let ro_flags = mm::PageFlags(mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX);
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(&mut IdentityPhysMem, &mut source, NLS_META_VA, meta_phys, ro_flags);
+            for (path, base_va, meta_off) in nls_specs {
+                if let Some(bytes) = read_fat32_path_vec(path) {
+                    let len = bytes.len();
+                    let pages = (len + 4095) / 4096;
+                    for p in 0..pages {
+                        let phys = source().expect("NLS page");
+                        let dst = phys_to_va(phys) as *mut u8;
+                        core::ptr::write_bytes(dst, 0, 4096);
+                        let src_off = p * 4096;
+                        let copy_n = (len - src_off).min(4096);
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr().add(src_off), dst, copy_n);
+                        let _ = mapper.map(
+                            &mut IdentityPhysMem,
+                            &mut source,
+                            base_va + (p as u64) * 4096,
+                            phys,
+                            ro_flags,
+                        );
+                    }
+                    let sz_b = (len as u32).to_le_bytes();
+                    core::ptr::copy_nonoverlapping(sz_b.as_ptr(), meta_ptr.add(meta_off), 4);
+                }
+            }
+        }
+
         // Pass 1: recursively load EXE and transitive DLLs into user VA space.
         struct LoadedMod {
             norm_name: String,
@@ -8875,9 +8920,37 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         let _ = va_mem.write(peb_va + 0x78, &tls_bm_va.to_le_bytes());
         let _ = va_mem.write(tls_bm_va + 0x00, &64u32.to_le_bytes());
         let _ = va_mem.write(tls_bm_va + 0x08, &(peb_va + 0x80).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x00, &0xF8u32.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x04, &0x1000u32.to_le_bytes());
         let _ = va_mem.write(params_va + 0x20, &(std_handle as u64).to_le_bytes());
         let _ = va_mem.write(params_va + 0x28, &(std_handle as u64).to_le_bytes());
         let _ = va_mem.write(params_va + 0x30, &(std_handle as u64).to_le_bytes());
+        // Wide strings + minimal empty double-NUL environment block in peb_va + 0x3100..
+        let str_va = peb_va + 0x3100;
+        let env_va = peb_va + 0x3600;
+        let put_w = |off: u64, s: &str, mem: &mut KernelVaMem| -> u16 {
+            let mut buf = Vec::with_capacity(s.len() * 2 + 2);
+            for u in s.encode_utf16() {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            let blen = buf.len() as u16;
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            let _ = mem.write(str_va + off, &buf);
+            blen
+        };
+        let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
+        let img_len = put_w(0x40, proc_norm, &mut va_mem);
+        let cmd_len = put_w(0x100, proc_norm, &mut va_mem);
+        let _ = va_mem.write(params_va + 0x38, &cwd_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x3A, &(cwd_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x40, &(str_va + 0x00).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x60, &img_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x62, &(img_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x68, &(str_va + 0x40).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x70, &cmd_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x72, &(cmd_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x78, &(str_va + 0x100).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x80, &env_va.to_le_bytes());
         M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
 
         let teb_va = regions

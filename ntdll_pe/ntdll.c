@@ -434,6 +434,10 @@ void *RtlReAllocateHeap(void *heap, uint32_t flags, void *ptr, SIZE_T size) {
  * Nt* / Zw* syscall wrappers
  * ------------------------------------------------------------------------- */
 NTSTATUS NtAllocateVirtualMemory(HANDLE proc, void **base, uint64_t zero_bits, SIZE_T *size, uint32_t type, uint32_t prot) {
+    /* Windows/Wine: MEM_COMMIT with NULL base implies MEM_RESERVE | MEM_COMMIT. */
+    if ((!base || !*base) && (type & 0x3000u) == 0x1000u) {
+        type |= 0x2000u;
+    }
     return (NTSTATUS)raw_syscall6(SSDT_ALLOC_VM, proc, (uint64_t)base, zero_bits, (uint64_t)size, type, prot);
 }
 NTSTATUS ZwAllocateVirtualMemory(HANDLE proc, void **base, uint64_t zero_bits, SIZE_T *size, uint32_t type, uint32_t prot) {
@@ -1149,23 +1153,51 @@ uint32_t __C_specific_handler(void *rec, void *frame, void *ctx, void *disp) {
     return 1; /* ExceptionContinueSearch */
 }
 
-/* Genuine Wine 10.0 locale.nls / c_1252.nls (linked from target/stage3a/wine_nls.c). */
-extern const uint8_t wine_locale_nls[];
-extern const uint32_t wine_locale_nls_size;
-extern const uint8_t wine_c1252_nls[];
-extern const uint32_t wine_c1252_nls_size;
+/* Genuine Wine 10.0 NLS tables mapped read-only from C:\Windows\System32\
+ * by the kernel loader into every Stage 3B/3C process:
+ *   0x7FF5_0000_0000: locale.nls      (size at +0x00 of 0x7FF5_00F0_0000 header)
+ *   0x7FF5_0010_0000: c_1252.nls
+ *   0x7FF5_0020_0000: sortdefault.nls
+ *   0x7FF5_0060_0000: c_437.nls
+ *   0x7FF5_0070_0000: c_20127.nls
+ *   0x7FF5_0080_0000: l_intl.nls
+ */
+#define NLS_META_VA      0x7FF500F00000ull
+#define NLS_LOCALE_VA    0x7FF500000000ull
+#define NLS_C1252_VA     0x7FF500100000ull
+#define NLS_SORTDEF_VA   0x7FF500200000ull
+#define NLS_C437_VA      0x7FF500600000ull
+#define NLS_C20127_VA    0x7FF500700000ull
+#define NLS_LINTL_VA     0x7FF500800000ull
+
+static uint8_t g_nls_fallback[4096];
 
 NTSTATUS RtlGetLocaleFileMappingAddress(void **base_out, uint32_t *lcid_out, uint64_t *size_out) {
-    if (base_out) *base_out = (void *)wine_locale_nls;
+    uint32_t sz = *(volatile uint32_t *)(NLS_META_VA + 0);
+    if (base_out) *base_out = sz ? (void *)NLS_LOCALE_VA : (void *)g_nls_fallback;
     if (lcid_out) *lcid_out = 0x0409; /* en-US */
-    if (size_out) *size_out = (uint64_t)wine_locale_nls_size;
+    if (size_out) *size_out = sz ? (uint64_t)sz : (uint64_t)sizeof(g_nls_fallback);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS NtGetNlsSectionPtr(uint32_t type, uint32_t id, void *ctx, void **ptr_out, SIZE_T *size_out) {
-    (void)type; (void)id; (void)ctx;
-    if (ptr_out) *ptr_out = (void *)wine_c1252_nls;
-    if (size_out) *size_out = (SIZE_T)wine_c1252_nls_size;
+    (void)ctx;
+    uint64_t va = NLS_C1252_VA;
+    uint32_t sz = *(volatile uint32_t *)(NLS_META_VA + 4);
+    if (type == 9) { /* sortdefault.nls */
+        va = NLS_SORTDEF_VA;
+        sz = *(volatile uint32_t *)(NLS_META_VA + 8);
+    } else if (type == 11) { /* codepage tables */
+        if (id == 437) { va = NLS_C437_VA; sz = *(volatile uint32_t *)(NLS_META_VA + 12); }
+        else if (id == 20127) { va = NLS_C20127_VA; sz = *(volatile uint32_t *)(NLS_META_VA + 16); }
+        else { va = NLS_C1252_VA; sz = *(volatile uint32_t *)(NLS_META_VA + 4); }
+    } else if (type == 10 || type == 12) { /* l_intl.nls */
+        va = NLS_LINTL_VA;
+        sz = *(volatile uint32_t *)(NLS_META_VA + 20);
+    }
+    if (!sz) { va = (uint64_t)g_nls_fallback; sz = sizeof(g_nls_fallback); }
+    if (ptr_out) *ptr_out = (void *)va;
+    if (size_out) *size_out = (SIZE_T)sz;
     return STATUS_SUCCESS;
 }
 
@@ -1228,7 +1260,7 @@ void RtlInitCodePageTable(uint16_t *table_base, void *cp_info) {
         }
         g_cp_tables_inited = 1;
     }
-    mem_zero(cp_info, 128);
+    mem_zero(cp_info, 64);
     uint8_t *p = (uint8_t *)cp_info;
     *(uint16_t *)(p + 0x00) = 1252; /* CodePage */
     *(uint16_t *)(p + 0x02) = 1;    /* MaximumCharacterSize */
@@ -1398,4 +1430,206 @@ int _vsnprintf(char *buf, SIZE_T count, const char *fmt, void *va) {
     mem_copy(buf, fmt, n);
     buf[n] = 0;
     return (int)n;
+}
+
+/* -------------------------------------------------------------------------
+ * Fiber Local Storage (FLS) — real per-thread slot table indexed by TID
+ * ------------------------------------------------------------------------- */
+typedef void (*PFLS_CALLBACK_FUNCTION)(void *data);
+#define MAX_FLS_SLOTS   128
+#define MAX_FLS_THREADS 32
+
+static volatile int32_t g_fls_lock = 0;
+static uint8_t g_fls_used[MAX_FLS_SLOTS];
+static PFLS_CALLBACK_FUNCTION g_fls_cb[MAX_FLS_SLOTS];
+static uint64_t g_fls_tids[MAX_FLS_THREADS];
+static void *g_fls_vals[MAX_FLS_THREADS][MAX_FLS_SLOTS];
+
+static inline void fls_lock(void) {
+    while (__sync_lock_test_and_set(&g_fls_lock, 1)) {
+        raw_syscall4(SSDT_WAIT_ON_ADDRESS, (uint64_t)&g_fls_lock, 1, 0, 1);
+    }
+}
+static inline void fls_unlock(void) {
+    __sync_lock_release(&g_fls_lock);
+    raw_syscall4(SSDT_WAKE_ADDR_SINGLE, (uint64_t)&g_fls_lock, 0, 0, 0);
+}
+static uint64_t fls_current_tid(void) {
+    uint64_t tid = 0;
+    __asm__ volatile("mov %%gs:0x48, %0" : "=r"(tid));
+    return tid ? tid : 1;
+}
+static int fls_thread_idx(uint64_t tid, int create) {
+    for (int i = 0; i < MAX_FLS_THREADS; i++) {
+        if (g_fls_tids[i] == tid) return i;
+    }
+    if (!create) return -1;
+    for (int i = 0; i < MAX_FLS_THREADS; i++) {
+        if (g_fls_tids[i] == 0) {
+            g_fls_tids[i] = tid;
+            mem_zero(g_fls_vals[i], sizeof(g_fls_vals[i]));
+            return i;
+        }
+    }
+    return -1;
+}
+
+NTSTATUS RtlFlsAlloc(PFLS_CALLBACK_FUNCTION cb, uint32_t *index_out) {
+    if (!index_out) return STATUS_INVALID_PARAMETER;
+    fls_lock();
+    for (uint32_t i = 0; i < MAX_FLS_SLOTS; i++) {
+        if (!g_fls_used[i]) {
+            g_fls_used[i] = 1;
+            g_fls_cb[i] = cb;
+            for (int t = 0; t < MAX_FLS_THREADS; t++) g_fls_vals[t][i] = NULL;
+            *index_out = i;
+            fls_unlock();
+            return STATUS_SUCCESS;
+        }
+    }
+    fls_unlock();
+    return STATUS_NO_MEMORY;
+}
+
+NTSTATUS RtlFlsFree(uint32_t index) {
+    if (index >= MAX_FLS_SLOTS) return STATUS_INVALID_PARAMETER;
+    fls_lock();
+    if (!g_fls_used[index]) {
+        fls_unlock();
+        return STATUS_INVALID_PARAMETER;
+    }
+    PFLS_CALLBACK_FUNCTION cb = g_fls_cb[index];
+    void *to_free[MAX_FLS_THREADS];
+    int n = 0;
+    for (int t = 0; t < MAX_FLS_THREADS; t++) {
+        if (g_fls_tids[t] && g_fls_vals[t][index]) {
+            to_free[n++] = g_fls_vals[t][index];
+            g_fls_vals[t][index] = NULL;
+        }
+    }
+    g_fls_used[index] = 0;
+    g_fls_cb[index] = NULL;
+    fls_unlock();
+    if (cb) {
+        for (int i = 0; i < n; i++) cb(to_free[i]);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlFlsGetValue(uint32_t index, void **value_out) {
+    if (!value_out || index >= MAX_FLS_SLOTS) return STATUS_INVALID_PARAMETER;
+    uint64_t tid = fls_current_tid();
+    fls_lock();
+    if (!g_fls_used[index]) {
+        fls_unlock();
+        *value_out = NULL;
+        return STATUS_INVALID_PARAMETER;
+    }
+    int ti = fls_thread_idx(tid, 0);
+    *value_out = (ti >= 0) ? g_fls_vals[ti][index] : NULL;
+    fls_unlock();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlFlsSetValue(uint32_t index, void *value) {
+    if (index >= MAX_FLS_SLOTS) return STATUS_INVALID_PARAMETER;
+    uint64_t tid = fls_current_tid();
+    fls_lock();
+    if (!g_fls_used[index]) {
+        fls_unlock();
+        return STATUS_INVALID_PARAMETER;
+    }
+    int ti = fls_thread_idx(tid, 1);
+    if (ti < 0) {
+        fls_unlock();
+        return STATUS_NO_MEMORY;
+    }
+    g_fls_vals[ti][index] = value;
+    fls_unlock();
+    return STATUS_SUCCESS;
+}
+
+void RtlProcessFlsData(void *data, uint32_t flags) {
+    (void)data;
+    if (!(flags & 2)) return;
+    uint64_t tid = fls_current_tid();
+    fls_lock();
+    int ti = fls_thread_idx(tid, 0);
+    if (ti < 0) { fls_unlock(); return; }
+    PFLS_CALLBACK_FUNCTION cbs[MAX_FLS_SLOTS];
+    void *vals[MAX_FLS_SLOTS];
+    int n = 0;
+    for (int i = 0; i < MAX_FLS_SLOTS; i++) {
+        if (g_fls_used[i] && g_fls_cb[i] && g_fls_vals[ti][i]) {
+            cbs[n] = g_fls_cb[i];
+            vals[n] = g_fls_vals[ti][i];
+            g_fls_vals[ti][i] = NULL;
+            n++;
+        }
+    }
+    g_fls_tids[ti] = 0;
+    fls_unlock();
+    for (int i = 0; i < n; i++) cbs[i](vals[i]);
+}
+
+NTSTATUS NtQueryVolumeInformationFile(HANDLE file, IO_STATUS_BLOCK *iosb, void *info, uint32_t length, uint32_t cls) {
+    (void)file;
+    if (!info || length < 8) return STATUS_BUFFER_TOO_SMALL;
+    mem_zero(info, length);
+    if (cls == 4 /* FileFsDeviceInformation */) {
+        *(uint32_t *)((uint8_t *)info + 0) = 0x50; /* FILE_DEVICE_CONSOLE / char-like */
+        *(uint32_t *)((uint8_t *)info + 4) = 0;    /* Characteristics */
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 8; }
+        return STATUS_SUCCESS;
+    }
+    if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = length; }
+    return STATUS_SUCCESS;
+}
+
+typedef BOOLEAN (*PRTL_RUN_ONCE_INIT_FN)(void **run_once, void *param, void **ctx);
+
+NTSTATUS RtlRunOnceExecuteOnce(void **run_once, PRTL_RUN_ONCE_INIT_FN init_fn, void *param, void **ctx) {
+    if (!run_once || !init_fn) return STATUS_INVALID_PARAMETER;
+    uint64_t val = (uint64_t)*run_once;
+    if ((val & 3ull) == 2ull) {
+        if (ctx) *ctx = (void *)(val & ~3ull);
+        return STATUS_SUCCESS;
+    }
+    void *local_ctx = ctx ? *ctx : NULL;
+    BOOLEAN ok = init_fn(run_once, param, &local_ctx);
+    if (!ok) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
+    *run_once = (void *)(((uint64_t)local_ctx & ~3ull) | 2ull);
+    if (ctx) *ctx = local_ctx;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrGetDllFullName(void *mod_base, UNICODE_STRING *name) {
+    (void)mod_base;
+    if (!name || !name->Buffer || name->MaximumLength < 2) return STATUS_BUFFER_TOO_SMALL;
+    name->Length = 0;
+    name->Buffer[0] = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrGetDllHandleEx(uint32_t flags, const WCHAR *path, uint32_t *chars, const UNICODE_STRING *name, void **base_out) {
+    (void)flags;
+    return LdrGetDllHandle(path, chars, name, base_out);
+}
+
+void RtlExitUserProcess(uint32_t exit_code) {
+    NtTerminateProcess((HANDLE)-1, (NTSTATUS)exit_code);
+}
+
+NTSTATUS RtlGetVersion(void *info) {
+    if (!info) return STATUS_INVALID_PARAMETER;
+    uint32_t sz = *(uint32_t *)info;
+    uint8_t *p = (uint8_t *)info;
+    if (sz >= 276) {
+        mem_zero(p + 4, sz - 4);
+        *(uint32_t *)(p + 0x04) = 10;    /* dwMajorVersion */
+        *(uint32_t *)(p + 0x08) = 0;     /* dwMinorVersion */
+        *(uint32_t *)(p + 0x0C) = 22631; /* dwBuildNumber (Win11 23H2) */
+        *(uint32_t *)(p + 0x10) = 2;     /* VER_PLATFORM_WIN32_NT */
+    }
+    return STATUS_SUCCESS;
 }

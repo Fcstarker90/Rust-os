@@ -52,6 +52,10 @@ REAL_EXPORTS = [
     "RtlFindClearBitsAndSet", "RtlClearBits", "RtlSetUnhandledExceptionFilter",
     "RtlIsProcessorFeaturePresent",
     "RtlGetCurrentPeb", "RtlAcquirePebLock", "RtlReleasePebLock",
+    "RtlFlsAlloc", "RtlFlsFree", "RtlFlsGetValue", "RtlFlsSetValue", "RtlProcessFlsData",
+    "NtQueryVolumeInformationFile",
+    "RtlRunOnceExecuteOnce", "LdrGetDllFullName", "LdrGetDllHandleEx", "RtlExitUserProcess",
+    "RtlGetVersion",
     "memcpy", "memmove", "memset", "memcmp",
     "strlen", "strcmp", "strncmp", "_stricmp", "strcpy", "strncpy", "strchr", "strrchr",
     "wcslen", "wcscmp", "wcsncmp", "_wcsicmp", "wcscpy", "wcsncpy", "wcscat", "wcschr", "wcsrchr",
@@ -107,21 +111,6 @@ def main():
         for sym in all_exports:
             f.write(f"    {sym}\n")
 
-    # Generate wine_nls.c from git-ignored .ref/wine_dlls/nls/ (or empty fallback).
-    nls_c = os.path.join(out_dir, "wine_nls.c")
-    loc_p = os.path.join(repo, ".ref", "wine_dlls", "nls", "locale.nls")
-    cp_p = os.path.join(repo, ".ref", "wine_dlls", "nls", "c_1252.nls")
-    with open(nls_c, "w", encoding="utf-8") as f:
-        f.write("/* Auto-generated NLS tables (git-ignored build artifact). */\n")
-        f.write("typedef unsigned char uint8_t; typedef unsigned int uint32_t;\n")
-        for sym, path in [("wine_locale_nls", loc_p), ("wine_c1252_nls", cp_p)]:
-            data = open(path, "rb").read() if os.path.isfile(path) else (b"\x00" * 4096)
-            f.write(f"const uint32_t {sym}_size = {len(data)}u;\n")
-            f.write(f"const uint8_t {sym}[] = {{\n")
-            for i in range(0, len(data), 24):
-                f.write(",".join(str(b) for b in data[i:i + 24]) + ",\n")
-            f.write("};\n")
-
     ntdll_dll = os.path.join(sys32, "ntdll.dll")
     ntdll_lib = os.path.join(out_dir, "libntdll.a")
     cflags = ["-shared", "-nostdlib", "-nostartfiles", "-ffreestanding",
@@ -132,7 +121,6 @@ def main():
         CC, *cflags,
         os.path.join(src_dir, "ntdll.c"),
         stubs_c,
-        nls_c,
         def_path,
         "-Wl,--out-implib," + ntdll_lib,
         "-o", ntdll_dll,

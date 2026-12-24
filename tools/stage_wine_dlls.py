@@ -37,6 +37,18 @@ CORE_DLLS = [
 ]
 
 
+CORE_NLS = [
+    "locale.nls",
+    "l_intl.nls",
+    "c_1252.nls",
+    "c_437.nls",
+    "c_20127.nls",
+    "normnfc.nls",
+    "normnfd.nls",
+    "sortdefault.nls",
+]
+
+
 def main():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dir = os.path.join(repo, ".ref", "wine_dlls")
@@ -81,6 +93,20 @@ def main():
     print(f"Staged {len(extracted)} Wine {WINE_VERSION} x86_64 PE32+ DLLs into {sys32_dir}:")
     for name, sz in extracted:
         print(f"  {name:24s} {sz:10d} bytes")
+
+    # Also extract genuine Wine 10.0 NLS tables into .ref/wine_dlls/nls/
+    nls_dir = os.path.join(out_dir, "nls")
+    os.makedirs(nls_dir, exist_ok=True)
+    nls_targets = [f"wine-{WINE_VERSION}-amd64/share/wine/nls/{n}" for n in CORE_NLS]
+    subprocess.run(
+        ["tar.exe", "-xf", archive_path, "-C", nls_dir, "--strip-components=4"] + nls_targets,
+        check=False,
+    )
+    print(f"Staged {len(CORE_NLS)} Wine {WINE_VERSION} NLS files into {nls_dir}:")
+    for n in CORE_NLS:
+        p = os.path.join(nls_dir, n)
+        if os.path.isfile(p):
+            print(f"  {n:24s} {os.path.getsize(p):10d} bytes")
 
 
 if __name__ == "__main__":

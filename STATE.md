@@ -836,23 +836,26 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
 - **CI parity:** all 3 commands pass locally (`TEST_EXIT=0`, `KERNEL=0`, `UEFI_EXIT=0`).
 - **Next task:** **Stage 3B** — bring up genuine Wine 10.0 `ucrtbase.dll` → `kernelbase.dll` → `kernel32.dll` over native `ntdll.dll` and run an unmodified Windows CLI `.exe` (`STAGE3B-WINE-PASS`).
 
-## Stage 3B Checkpoint (2026-12-24) — Real Wine 10.0 Core DLLs Loaded & Executing `DllMain` (0 Shims, 0 Load-Time `DLL-MISSING`)
+## Stage 3B — `STAGE3B-WINE-PASS` (2026-12-24) — Unmodified Windows x64 CLI `.exe` on Real Wine 10.0 PE DLLs (0 Shims, Clean Exit)
 
-- **Staged & audited genuine LGPL-2.1 Wine 10.0 x86_64 PE32+ DLLs** (`tools/stage_wine_dlls.py` → git-ignored `.ref/wine_dlls/system32/`, packed into `C:\Windows\System32\` by `tools/make_blk.py` at 900 MiB):
-  - `ucrtbase.dll` (1.45 MB): **19** `ntdll.dll` imports, 138 `kernel32.dll` imports.
-  - `kernelbase.dll` (3.54 MB): **419** `ntdll.dll` imports (**zero** other DLL deps).
-  - `kernel32.dll` (1.01 MB): **119** `ntdll.dll` imports, 792 `kernelbase.dll` imports.
-  - Exact `ntdll.dll` union across all 3: **467 symbols** (only **6** `__wine_*` symbols).
-- **Native `ntdll.dll` (`ntdll_pe/`) expanded to 501 exports** (128 real + 373 traced Wine-10.0 `STATUS_NOT_IMPLEMENTED` stubs, 0 external imports):
-  - Added real forwarder targets (`RtlQueryPerformanceCounter`, `RtlQueryPerformanceFrequency`, `RtlInterlockedFlushSList`, `RtlInterlockedPushEntrySList`, `__C_specific_handler`), `RtlGetCurrentPeb`, `RtlAcquirePebLock`/`RtlReleasePebLock`, `RtlFindClearBitsAndSet`/`RtlClearBits`, `RtlSetUnhandledExceptionFilter`, `RtlIsProcessorFeaturePresent`, `RtlInitCodePageTable`, `NtGetNlsSectionPtr`, `NtQueryDefaultLocale`, `RtlQueryEnvironmentVariable_U`, `NtCreateKey`, `RtlOpenCurrentUser`, `RtlQueryDynamicTimeZoneInformation`, `_vsnwprintf`, and 22 C string/memory exports (`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`/`strcmp`/`strncmp`/`_stricmp`/`strcpy`/`strncpy`/`strchr`/`strrchr`, `wcslen`/`wcscmp`/`wcsncmp`/`_wcsicmp`/`wcscpy`/`wcsncpy`/`wcscat`/`wcschr`/`wcsrchr`).
-  - Added `CRITICAL_SECTION_DEBUG` static pool in `RtlInitializeCriticalSectionEx` (Wine writes lock debug names into `cs->DebugInfo + 0x28`).
-  - Fixed `PEB.TlsBitmap@0x78` / `PEB.TlsBitmapBits@0x80` in `kernel/src/main.rs` (verified via `objdump` on Wine 10.0 `kernelbase!TlsAlloc`).
-- **Live QEMU WHPX proof (`target/stage3b-boot9.log`):**
-  - Unmodified dynamically-linked `stage3b_wine_test.exe` (`x86_64-w64-mingw32-gcc -O2`, 53 imports across `KERNEL32.dll` + `api-ms-win-crt-*`, **zero** `ldr/src/shim.rs` shims) loads `kernel32.dll`, `ucrtbase.dll`, `kernelbase.dll`, and native `ntdll.dll` with **0 load-time `DLL-MISSING`**.
-  - Wine 10.0 `kernelbase.dll` `DllMain` completes and prints diagnostics directly through `ntdll.dll!__wine_dbg_output` → `NtWriteFile` → serial.
-  - Wine 10.0 `kernel32.dll` `DllMain` completes.
-  - Wine 10.0 `ucrtbase.dll` `DllMain` passes `TlsAlloc()`, `msvcrt_init_mt_locks` (`creating lock #19`, `creating lock #25`), and `setlocale(0, "C")` / `strtol("0", NULL, 10)`.
-- **Exact remaining item for `STAGE3B-WINE-PASS`:** wire `RtlGetLocaleFileMappingAddress` to Wine's `l_intl.nls` / `locale.nls` sub-table pointer expected by `kernelbase!init_locale+0x110` (so `Can't assign LCID to codepage` clears) and investigate `Failed to allocate kernelbase global handle table`, then re-run `STAGE3B.EXE` to exit code `0` (`overflow=0`).
+- **Staged & mapped genuine LGPL-2.1 Wine 10.0 `.nls` data files** (`tools/stage_wine_dlls.py` → git-ignored `.ref/wine_dlls/nls/` → `C:\Windows\System32\` via `tools/make_blk.py` at 900 MiB):
+  `LOCALE.NLS` (771 KB), `SORTDEF.NLS` (3.37 MB), `C_1252.NLS`, `C_437.NLS`, `C_20127.NLS`, `L_INTL.NLS`, `NORMNFC.NLS`, `NORMNFD.NLS`.
+  Mapped read-only by `kernel/src/main.rs::run_real_pe_dll_process` at `0x7FF5_0000_0000..` (size table at `0x7FF5_00F0_0000`) and served by `ntdll!RtlGetLocaleFileMappingAddress` and `ntdll!NtGetNlsSectionPtr` (`type=9` → `SORTDEF.NLS`, `type=11` → `C_437`/`C_20127`/`C_1252`, `type=10|12` → `L_INTL.NLS`).
+- **Native `C:\Windows\System32\ntdll.dll` (`ntdll_pe/`) expanded to 501 exports** (139 real + 362 traced Wine-10.0 `STATUS_NOT_IMPLEMENTED` stubs, 0 external imports):
+  - Fixed `RtlInitCodePageTable` `CPTABLEINFO` zeroing size (`128` → **`64` bytes**, matching Wine 10.0 `shl $6` indexing — prevented `oem_cpinfo` init from wiping `ansi_cpinfo`).
+  - Fixed `NtAllocateVirtualMemory` so bare `MEM_COMMIT` with `NULL` base implies `MEM_RESERVE | MEM_COMMIT` (clears `Failed to allocate kernelbase global handle table`).
+  - Added per-thread FLS table indexed by TID (`RtlFlsAlloc`, `RtlFlsFree`, `RtlFlsGetValue`, `RtlFlsSetValue`, `RtlProcessFlsData`).
+  - Added `NtQueryVolumeInformationFile`, `RtlRunOnceExecuteOnce`, `LdrGetDllFullName`, `LdrGetDllHandleEx`, `RtlExitUserProcess` (`NtTerminateProcess(-1, code)`), and `RtlGetVersion` (Win10/11 build 22631).
+- **Fixed `PEB.ProcessParameters` in `run_real_pe_dll_process`** (`CurrentDirectory.DosPath`, `ImagePathName`, `CommandLine`, `Environment` double-NUL block) so `ucrtbase!msvcrt_init_args` reads valid wide strings.
+- **Live QEMU WHPX proof (`target/stage3b-clean.log`):**
+  - Unmodified dynamically-linked `STAGE3B.EXE` runs purely on real Wine 10.0 `ucrtbase.dll` + `kernelbase.dll` + `kernel32.dll` over native `ntdll.dll` (**zero** `ldr/src/shim.rs` shims):
+    - `STAGE3B: unmodified Windows CLI exe running on Wine 10.0 PE DLLs!`
+    - `STAGE3B-WINE-PASS: real Wine 10.0 ucrtbase.dll + kernelbase.dll + kernel32.dll verified (0 shims)`
+    - `STAGE3B: returned to kernel`
+    - `STAGE3B: teardown frames_freed=256 overflow=0`
+    - Boots cleanly straight into `SLINT: first frame presented rects=1 tick=26`.
+- **CI parity:** all 3 jobs pass (`cargo test` exit 0, `ntoskrnl --release` exit 0, `uefi-bootloader` exit 0).
+- **Next task:** **Stage 3C Foundation** — audit Wine 10.0 `sechost`/`advapi32`/`bcrypt`/`bcryptprimitives`/`gdi32`/`user32`, wire real `cm` Registry syscalls, build native `C:\Windows\System32\win32u.dll`, and boot unmodified `STAGE3C_GUI.EXE` on real Wine `user32.dll` + `gdi32.dll` (`STAGE3C-GUI-PASS`).
 - **Part 2 probe — real upstream `.ref/rustyfiles` compiled & linked (2026-12-24):**
   - Upgraded `crates/rf_bridge` (`gpui_platform_windows` + `gpui_renderer_d3d11`) to `rf-gpui` rev `bed09921` (`DrawOutcome::Presented`, `Rc<dyn PlatformAtlas>`, `spawn_dedicated_thread`, `prevent_app_nap`, `perform_dock_menu_action`, `update_jump_list`, `bypass_inactive_throttling`, `dnd_hint::{NONE,COPY,MOVE,LINK,set,get,take,allowed,set_virtual_reader,set_drop_keeper,right_button}`, `hybrid::{RendererMode,watch_load,set_auto_policy,gpu_device_ms}`), relaxed `swash` to `"0.2.6"`, and synced `apps/taskmon/Cargo.toml` to `bed09921`.
   - Built real upstream `.ref/rustyfiles` (`rf-app` 310 files + `rf-win` 348 files + all 18 workspace crates) with `--release` + `crt-static` + `strip = true` for `x86_64-pc-windows-gnu` — **0 errors**, output `target/rf_probe/release/rustyfiles.exe` (**112,526,848 bytes / 107.3 MiB**).

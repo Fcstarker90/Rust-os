@@ -482,6 +482,22 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
             fp = os.path.join(wine_sys32, fn)
             if os.path.isfile(fp):
                 sys32_entries.append((name83(stem, ext), False, fp, []))
+    wine_nls_dir = os.path.join(repo_root, ".ref", "wine_dlls", "nls")
+    nls_83_map = {
+        "locale.nls": ("LOCALE", "NLS"),
+        "l_intl.nls": ("L_INTL", "NLS"),
+        "c_1252.nls": ("C_1252", "NLS"),
+        "c_437.nls": ("C_437", "NLS"),
+        "c_20127.nls": ("C_20127", "NLS"),
+        "normnfc.nls": ("NORMNFC", "NLS"),
+        "normnfd.nls": ("NORMNFD", "NLS"),
+        "sortdefault.nls": ("SORTDEF", "NLS"),
+    }
+    if os.path.isdir(wine_nls_dir):
+        for fn, (stem, ext) in nls_83_map.items():
+            fp = os.path.join(wine_nls_dir, fn)
+            if os.path.isfile(fp):
+                sys32_entries.append((name83(stem, ext), False, fp, []))
     if sys32_entries:
         win_first = alloc_dir([(name83("SYSTEM32", ""), True, "", sys32_entries)], 0)
         ewin = dir_entry(name83("WINDOWS", ""), win_first, 0, attr=0x10)
