@@ -2296,6 +2296,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
         // Resolution: active process table first (ring-3 callers),
         // then the system table (kernel smoke paths).
         unsafe {
+            // Keep the shared Serial0 stdout/stderr handle alive across child
+            // process exits so subsequent apps (e.g. TASKMON.EXE) do not hit
+            // STATUS_INVALID_HANDLE on handle 4.
+            let std_h = M2_STD_HANDLE.load(core::sync::atomic::Ordering::Acquire);
+            if std_h != 0 && handle == std_h {
+                return ntabi::NtStatus::SUCCESS;
+            }
             if ACTIVE_CR3.load(core::sync::atomic::Ordering::Acquire) != 0 {
                 if (0x2000..0x2100).contains(&handle) && handle % 16 == 0 {
                     let idx = ((handle - 0x2000) / 16) as usize;
@@ -2441,11 +2448,15 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let (slot, _granted) = match resolved {
                 Ok(v) => v,
                 Err(s) => {
-                    serial::write_str("WF-RESOLVE-FAIL handle=");
-                    serial::write_u64_dec(handle);
-                    serial::write_str(" status=");
-                    serial::write_u64_hex(s.0 as u64);
-                    serial::write_str("\n");
+                    static WF_FAIL_COUNT: core::sync::atomic::AtomicU64 =
+                        core::sync::atomic::AtomicU64::new(0);
+                    if WF_FAIL_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                        serial::write_str("WF-RESOLVE-FAIL handle=");
+                        serial::write_u64_dec(handle);
+                        serial::write_str(" status=");
+                        serial::write_u64_hex(s.0 as u64);
+                        serial::write_str("\n");
+                    }
                     return s;
                 }
             };
@@ -4451,8 +4462,27 @@ impl nt::ssdt::SysServices for KernelSysServices {
             };
             let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
             let img_len = put_w(0x10, proc_name, &mut va_mem);
-            // RTL_USER_PROCESS_PARAMETERS (inherit live Serial0 std handle)
-            let sh = M2_STD_HANDLE.load(core::sync::atomic::Ordering::Relaxed);
+            // RTL_USER_PROCESS_PARAMETERS (inherit live Serial0 std handle; reopen if closed)
+            let mut sh = M2_STD_HANDLE.load(core::sync::atomic::Ordering::Relaxed);
+            {
+                let ptable = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
+                if sh == 0 || ptable.lookup(sh as u32).is_err() {
+                    let descriptor = serial_descriptor();
+                    let manager = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
+                    let token = (&*core::ptr::addr_of!(SYSTEM_TOKEN)).as_ref().expect("token");
+                    let desired =
+                        se::acl::access_mask::GENERIC_READ | se::acl::access_mask::GENERIC_WRITE;
+                    if let (Ok(granted), Ok(looked)) = (
+                        se::acl::check_access(token, Some(&descriptor), desired),
+                        manager.lookup("\\Device\\Serial0"),
+                    ) {
+                        if let Ok(fresh) = ptable.open_path(manager, looked, granted) {
+                            sh = fresh as u64;
+                            M2_STD_HANDLE.store(sh, core::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+            }
             let _ = va_mem.write(params_va + 0x00, &0xF8u32.to_le_bytes());
             let _ = va_mem.write(params_va + 0x04, &0x1000u32.to_le_bytes());
             let _ = va_mem.write(params_va + 0x20, &sh.to_le_bytes());
@@ -7040,12 +7070,13 @@ fn switch_to_ready_peer() -> bool {
             .iter()
             .copied()
             .find(|&c| {
-                // Ring-3 threads never yield to the harness thread
-                // (id 1): only NtTerminateProcess resumes it. Yielding
-                // to it ends the ring-3 run early (STAGE3C message
-                // loop parked in gdi_poll_input_event).
+                // Synchronous boot-harness thread (101) never yields to
+                // thread 1 (only NtTerminateProcess resumes it). Async
+                // desktop child threads (512+, e.g. TASKMON.EXE / Wine
+                // GUI apps) MUST yield to thread 1 so the desktop
+                // compositor stays live and presents their frames.
                 c != cur
-                    && !(cur >= 100 && c == 1)
+                    && !(cur == 101 && c == 1)
                     && matches!(
                         (&*core::ptr::addr_of!(SCHEDULER)).state_of(ke::ThreadId(c)),
                         Ok(ke::scheduler::ThreadState::Ready)
@@ -7085,12 +7116,13 @@ fn switch_to_ready_peer_locked(cur: u32) -> bool {
             .iter()
             .copied()
             .find(|&c| {
-                // Ring-3 threads never yield to the harness thread
-                // (id 1): only NtTerminateProcess resumes it. Yielding
-                // to it ends the ring-3 run early (STAGE3C message
-                // loop parked in gdi_poll_input_event).
+                // Synchronous boot-harness thread (101) never yields to
+                // thread 1 (only NtTerminateProcess resumes it). Async
+                // desktop child threads (512+, e.g. TASKMON.EXE / Wine
+                // GUI apps) MUST yield to thread 1 so the desktop
+                // compositor stays live and presents their frames.
                 c != cur
-                    && !(cur >= 100 && c == 1)
+                    && !(cur == 101 && c == 1)
                     && matches!(
                         (&*core::ptr::addr_of!(SCHEDULER)).state_of(ke::ThreadId(c)),
                         Ok(ke::scheduler::ThreadState::Ready)
