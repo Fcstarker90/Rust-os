@@ -942,3 +942,17 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
   - `PE32` (`machine=0x14C`, `magic=0x10B`, `base=0x0040_0000`, `entry=0x0042_4570`, `size=0x0117_7000`, `11` sections, `14,383,616` bytes on disk, total directory **`4.66 GiB`**).
   - Static IAT imports (9 DLLs): `WINMM.dll`, `vorbisfile.dll`, `WS2_32.dll`, `EAX.DLL`, `KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, `ADVAPI32.dll`, `ole32.dll` (runtime loads `d3d9.dll`, `dinput8.dll`, `dsound.dll`, `ogg.dll`, `vorbis.dll`).
 - **Next task:** Commit #5 — `win32k/src/d3d9_sw.rs` software D3D9 skeleton sharing `d3d8_sw.rs`, optional `--gtasa-go` flags in `make_blk.py`/`boot_test.py`, final docs + CI parity + detached windowed WHPX launch.
+
+## Commit #5 — D3D9 Fixed-Function Core, `--gtasa-go` Hook & Final Verification (2026-12-24)
+
+- **Added `win32k/src/d3d9_sw.rs`** (wired into `win32k/src/lib.rs`): fixed-function D3D9 caps (`VertexShaderVersion = 0`, `PixelShaderVersion = 0`, DXT1/3/5 + D24S8/D16 format checks), `VertexDecl9` lifecycle, sampler addressing state, and `D3d9Device` wrapping `Option<D3d8State>`. Host unit tests green (`win32k`: 296 passed, 0 failed).
+- **Added `--gtasa-go` to `tools/boot_test.py`**: selects `-m 2G` and `target/blk-gtasa.img` while keeping normal desktop boots compact on `target/blk-test.img` (321 MiB, `-m 1G`).
+- **Honest GTA San Andreas status (`GTASA-CITY-PASS` not yet achieved):** `gta_sa.exe` is audited as unencrypted PE32 v1.0 US (14.38 MB exe, 4.66 GiB game dir, 9 static DLL imports + `d3d9`/`dinput8`/`dsound`/`ogg`/`vorbis`). Full live Los Santos 3D gameplay still requires sparse 4.66 GiB FAT32 staging, sibling 32-bit PE32 DLL loading (`vorbisfile`/`ogg`/`vorbis`/`eax`), overlapped `CdStream` I/O on `models\gta3.img` with FAT32 cluster-offset caching, non-blocking `dsound.dll` cursor progression, and wiring `d3d9.dll` to `d3d9_sw.rs`.
+- **Final CI parity (all 3 jobs exit 0):**
+  - `cargo +nightly-x86_64-pc-windows-gnu test` (exit 0; `win32k` 296 passed)
+  - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` (exit 0; `esp-release.img` rebuilt)
+  - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` (exit 0)
+- **Launch commands:**
+  - Interactive desktop: `py -3 tools\boot_test.py --gui --whpx`
+  - GTA III Liberty City: `py -3 tools\boot_test.py --gui --whpx` (with `--gta3-go` disk image)
+  - GTA San Andreas: `py -3 tools\boot_test.py --gtasa-go --gui --whpx` (once `target/blk-gtasa.img` is staged)

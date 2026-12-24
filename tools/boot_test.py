@@ -157,6 +157,7 @@ def main(argv) -> int:
     debug_kernel = False
     debug_int = False
     whpx = False
+    gtasa_go = False
     commands = []
     it = iter(range(len(argv)))
     for i in it:
@@ -188,6 +189,9 @@ def main(argv) -> int:
             # guest wedges early, retry with TCG (drop --whpx) or add
             # -global i440fx.kernel-irqchip=off (not wired here).
             whpx = True
+        elif a == "--gtasa-go":
+            # Optional large-disk GTA San Andreas mode (-m 2G + target/blk-gtasa.img).
+            gtasa_go = True
         elif a.startswith("@"):
             with open(a[1:], encoding="utf-8") as f:
                 commands.extend(
@@ -222,11 +226,13 @@ def main(argv) -> int:
         else:
             print("warning: target/esp-release.img not found; falling back "
                   "to debug target/esp.img (build release ESP for GUI)", flush=True)
+    ram_size = "2G" if gtasa_go else "1G"
+    blk_img = "target/blk-gtasa.img" if gtasa_go else "target/blk-test.img"
     args = [
         QEMU,
         "-machine", "q35",
         "-cpu", "max",
-        "-m", "1G",
+        "-m", ram_size,
         # Headless monitor socket for automated screendump (connect with
         # `nc 127.0.0.1:4445`, run `screendump <file>.ppm`, then `quit`).
         "-monitor", f"tcp:127.0.0.1:{MONITOR_PORT},server,nowait",
@@ -235,7 +241,7 @@ def main(argv) -> int:
         "-qmp", "tcp:127.0.0.1:4446,server,nowait",
         "-drive", "if=pflash,format=raw,readonly=on,file=target/OVMF_CODE.fd",
         "-drive", f"format=raw,file={esp_img},if=ide,index=0",
-        "-drive", "format=raw,file=target/blk-test.img,if=none,id=blk0",
+        "-drive", f"format=raw,file={blk_img},if=none,id=blk0",
         "-device", "virtio-blk-pci,drive=blk0",
         "-netdev", f"socket,id=n0,listen=:{NET_PORT}",
         "-device", "virtio-net-pci,netdev=n0",

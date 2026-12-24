@@ -16,6 +16,7 @@ extern crate std;
 
 pub mod calculator;
 pub mod d3d8_sw;
+pub mod d3d9_sw;
 pub mod devmgr;
 pub mod eventviewer;
 pub mod explorer;
