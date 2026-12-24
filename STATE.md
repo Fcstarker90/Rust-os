@@ -855,7 +855,25 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
     - `STAGE3B: teardown frames_freed=256 overflow=0`
     - Boots cleanly straight into `SLINT: first frame presented rects=1 tick=26`.
 - **CI parity:** all 3 jobs pass (`cargo test` exit 0, `ntoskrnl --release` exit 0, `uefi-bootloader` exit 0).
-- **Next task:** **Stage 3C Foundation** — audit Wine 10.0 `sechost`/`advapi32`/`bcrypt`/`bcryptprimitives`/`gdi32`/`user32`, wire real `cm` Registry syscalls, build native `C:\Windows\System32\win32u.dll`, and boot unmodified `STAGE3C_GUI.EXE` on real Wine `user32.dll` + `gdi32.dll` (`STAGE3C-GUI-PASS`).
+- **Next task:** **Stage 3C GUI Completion** — finish `NtUserCreateWindowEx` → `ShowWindow` → `WM_PAINT` → `WM_LBUTTONDOWN` message dispatch in `win32u_pe/win32u.c` (exporting `STAGE3C-GUI-PASS` + `target/stage3c_review/wine_win32_gui.png`), wire `cm` Registry reads into `NtOpenKey`/`NtQueryValueKey` for essential `HKLM` keys, and verify `STAGE3B_RUST.EXE` (`user_std_test` built with `-C target-feature=-crt-static`) on pure Wine 10.0 DLLs.
+
+## Stage 3C Foundation (2026-12-24) — Native `win32u.dll` + All 10 Wine 10.0 GUI/Registry DLLs Loaded & Executing `main()` (0 Shims)
+
+- **Audited Wine 10.0 Stage 3C DLLs** (`tools/audit_pe_imports.py` → `target/wine_audit_3c/`, recorded in `ROADMAP_WINE_DLLS.md`):
+  - `sechost.dll` (5 ntdll / 0 win32u), `advapi32.dll` (30 / 0), `bcrypt.dll` (4 / 0), `bcryptprimitives.dll` (0 / 0), `gdi32.dll` (4 / 160), `user32.dll` (23 / 220).
+  - Union: **53 unique `ntdll.dll` imports** (only **13 new** vs Stage 3B) and **378 unique `win32u.dll` imports** (`155 NtGdi*`, `221 NtUser*`, `2 __wine_get_*`).
+- **Expanded native `ntdll.dll` (`ntdll_pe/`) to 513 exports** (146 real + 367 traced stubs, 0 external imports):
+  - Added `RtlImageNtHeader`, `RtlImageRvaToVa`, `RtlCreateUnicodeString`, `RtlUpcaseUnicodeString`, `RtlInitializeNtUserPfn`, `RtlRetrieveNtUserPfn` (matched to Wine 10.0 `user32.dll` disassembly: 3 out-ptrs), `LdrAddRefDll`.
+- **Built native `C:\Windows\System32\win32u.dll` (`win32u_pe/`)**:
+  - Standalone PE32+ DLL (96 KB, **380 exports** = 20 real + 360 traced Wine-10.0 `STATUS_NOT_IMPLEMENTED` stubs, only `ntdll.dll!ntdll_log_missing` imported).
+  - Core `NtUser*`/`NtGdi*` wired to SSDT 56–63 (`win32k` multi-surface DWM compositor) plus saved `WNDCLASSEXW` atom registration in `NtUserRegisterClassExWOW` / `NtUserGetClassInfoEx`.
+- **Fixed PE32+ DLL base-relocation fallback** in `kernel/src/main.rs::load_image_into_inner` (falls back to `regions.alloc(None, ...)` on `CONFLICTING_ADDRESSES` instead of failing when multiple Wine DLLs share `0x180000000`, and uses `base + entry_rva`).
+- **Staged Wine 10.0 `gdi32.dll` + `user32.dll` + unmodified `STAGE3C.EXE`** (`win32u_pe/stage3c_gui_test.c`, 58 imports across `USER32.dll` + `GDI32.dll` + `KERNEL32.dll` + `api-ms-win-crt-*`) in `tools/make_blk.py`.
+- **Live QEMU WHPX proof (`target/stage3c-boot7.log`):**
+  - All 10 DLLs loaded & relocated cleanly (`gdi32.dll`, `kernel32.dll`, `ucrtbase.dll`, `user32.dll`, `advapi32.dll`, `ntdll.dll`, `win32u.dll`, `kernelbase.dll`, `sechost.dll`, `msvcrt.dll`) with **zero** `ldr/src/shim.rs` shims.
+  - `STAGE3C: unmodified Win32 GUI exe starting on Wine 10.0 user32+gdi32!`
+  - `RegisterClassExW` succeeded, `CreateWindowExW` entered with decoded `L"Wine 10.0 Win32 Window"` / `L"RustOsStage3C"` `180,140 480x320`, returned cleanly with `STAGE3C: teardown frames_freed=256 overflow=0`, and booted straight into `SLINT: first frame presented rects=1 tick=44`.
+- **CI parity:** all 3 jobs pass (`cargo test` exit 0, `ntoskrnl --release` exit 0, `uefi-bootloader` exit 0).
 - **Part 2 probe — real upstream `.ref/rustyfiles` compiled & linked (2026-12-24):**
   - Upgraded `crates/rf_bridge` (`gpui_platform_windows` + `gpui_renderer_d3d11`) to `rf-gpui` rev `bed09921` (`DrawOutcome::Presented`, `Rc<dyn PlatformAtlas>`, `spawn_dedicated_thread`, `prevent_app_nap`, `perform_dock_menu_action`, `update_jump_list`, `bypass_inactive_throttling`, `dnd_hint::{NONE,COPY,MOVE,LINK,set,get,take,allowed,set_virtual_reader,set_drop_keeper,right_button}`, `hybrid::{RendererMode,watch_load,set_auto_policy,gpu_device_ms}`), relaxed `swash` to `"0.2.6"`, and synced `apps/taskmon/Cargo.toml` to `bed09921`.
   - Built real upstream `.ref/rustyfiles` (`rf-app` 310 files + `rf-win` 348 files + all 18 workspace crates) with `--release` + `crt-static` + `strip = true` for `x86_64-pc-windows-gnu` — **0 errors**, output `target/rf_probe/release/rustyfiles.exe` (**112,526,848 bytes / 107.3 MiB**).

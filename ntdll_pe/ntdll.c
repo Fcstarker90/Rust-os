@@ -1633,3 +1633,72 @@ NTSTATUS RtlGetVersion(void *info) {
     }
     return STATUS_SUCCESS;
 }
+
+void *RtlImageNtHeader(void *base) {
+    if (!base) return NULL;
+    uint8_t *p = (uint8_t *)base;
+    if (p[0] != 'M' || p[1] != 'Z') return NULL;
+    uint32_t e_lfanew = *(uint32_t *)(p + 0x3C);
+    if (e_lfanew == 0 || e_lfanew > 0x10000) return NULL;
+    uint8_t *nt = p + e_lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0) return NULL;
+    return nt;
+}
+
+void *RtlImageRvaToVa(void *nt_hdr, void *base, uint32_t rva, void **last_sec) {
+    (void)nt_hdr; (void)last_sec;
+    if (!base) return NULL;
+    return (uint8_t *)base + rva;
+}
+
+BOOLEAN RtlCreateUnicodeString(UNICODE_STRING *dst, const WCHAR *src) {
+    if (!dst) return FALSE;
+    if (!src) { dst->Length = 0; dst->MaximumLength = 0; dst->Buffer = NULL; return TRUE; }
+    uint64_t n = 0;
+    while (src[n]) n++;
+    WCHAR *buf = (WCHAR *)RtlAllocateHeap(NULL, 0, (n + 1) * 2);
+    if (!buf) return FALSE;
+    for (uint64_t i = 0; i <= n; i++) buf[i] = src[i];
+    dst->Buffer = buf;
+    dst->Length = (uint16_t)(n * 2);
+    dst->MaximumLength = (uint16_t)((n + 1) * 2);
+    return TRUE;
+}
+
+NTSTATUS RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc_dst) {
+    if (!dst || !src) return STATUS_INVALID_PARAMETER;
+    uint32_t n = src->Length / 2;
+    if (alloc_dst) {
+        dst->Buffer = (WCHAR *)RtlAllocateHeap(NULL, 0, (n + 1) * 2);
+        if (!dst->Buffer) return STATUS_NO_MEMORY;
+        dst->MaximumLength = (uint16_t)((n + 1) * 2);
+    } else if (!dst->Buffer || dst->MaximumLength < (n + 1) * 2) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    for (uint32_t i = 0; i < n; i++) dst->Buffer[i] = RtlUpcaseUnicodeChar(src->Buffer[i]);
+    dst->Buffer[n] = 0;
+    dst->Length = (uint16_t)(n * 2);
+    return STATUS_SUCCESS;
+}
+
+static void *g_pfn_a, *g_pfn_w, *g_pfn_workers;
+static uint32_t g_pfn_len_a, g_pfn_len_w, g_pfn_len_workers;
+
+NTSTATUS RtlInitializeNtUserPfn(void *a, uint32_t la, void *w, uint32_t lw, void *wk, uint32_t lwk) {
+    g_pfn_a = a; g_pfn_len_a = la;
+    g_pfn_w = w; g_pfn_len_w = lw;
+    g_pfn_workers = wk; g_pfn_len_workers = lwk;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlRetrieveNtUserPfn(void **a, void **w, void **wk) {
+    if (a) *a = g_pfn_a;
+    if (w) *w = g_pfn_w;
+    if (wk) *wk = g_pfn_workers;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LdrAddRefDll(uint32_t flags, void *base) {
+    (void)flags; (void)base;
+    return STATUS_SUCCESS;
+}

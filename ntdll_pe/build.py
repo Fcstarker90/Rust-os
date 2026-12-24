@@ -55,7 +55,9 @@ REAL_EXPORTS = [
     "RtlFlsAlloc", "RtlFlsFree", "RtlFlsGetValue", "RtlFlsSetValue", "RtlProcessFlsData",
     "NtQueryVolumeInformationFile",
     "RtlRunOnceExecuteOnce", "LdrGetDllFullName", "LdrGetDllHandleEx", "RtlExitUserProcess",
-    "RtlGetVersion",
+    "RtlGetVersion", "RtlImageNtHeader", "RtlImageRvaToVa",
+    "RtlCreateUnicodeString", "RtlUpcaseUnicodeString",
+    "RtlInitializeNtUserPfn", "RtlRetrieveNtUserPfn", "LdrAddRefDll",
     "memcpy", "memmove", "memset", "memcmp",
     "strlen", "strcmp", "strncmp", "_stricmp", "strcpy", "strncpy", "strchr", "strrchr",
     "wcslen", "wcscmp", "wcsncmp", "_wcsicmp", "wcscpy", "wcsncpy", "wcscat", "wcschr", "wcsrchr",
@@ -75,18 +77,23 @@ def main():
     sys32 = os.path.join(out_dir, "system32")
     os.makedirs(sys32, exist_ok=True)
 
-    # Collect Wine 10.0 ntdll import union so every IAT slot resolves cleanly.
-    union_path = os.path.join(repo, "target", "wine_audit", "ntdll_union.txt")
+    # Collect Wine 10.0 ntdll import union (3B + 3C) so every IAT slot resolves cleanly.
+    union_paths = [
+        os.path.join(repo, "target", "wine_audit", "ntdll_union.txt"),
+        os.path.join(repo, "target", "wine_audit_3c", "ntdll_3c.txt"),
+    ]
     extra_stubs = []
-    real_set = set(REAL_EXPORTS)
-    if os.path.isfile(union_path):
-        for line in open(union_path, encoding="utf-8"):
-            sym = line.strip()
-            if not sym or sym in real_set:
-                continue
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym):
-                continue
-            extra_stubs.append(sym)
+    seen = set(REAL_EXPORTS)
+    for union_path in union_paths:
+        if os.path.isfile(union_path):
+            for line in open(union_path, encoding="utf-8"):
+                sym = line.strip()
+                if not sym or sym in seen:
+                    continue
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym):
+                    continue
+                seen.add(sym)
+                extra_stubs.append(sym)
 
     # Generate honest STATUS_NOT_IMPLEMENTED traced stubs for remaining Wine imports.
     stubs_c = os.path.join(out_dir, "ntdll_stubs.c")

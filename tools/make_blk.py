@@ -459,6 +459,12 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         ent = dir_entry(name83("STAGE3B", "EXE"), fc, os.path.getsize(s3b_exe))
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
         dir_slot += 1
+    s3c_exe = os.path.join(s3a_dir, "stage3c_gui_test.exe")
+    if os.path.isfile(s3c_exe):
+        fc = alloc_file(s3c_exe)
+        ent = dir_entry(name83("STAGE3C", "EXE"), fc, os.path.getsize(s3c_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
     sys32_entries = []
     s3a_sys32 = os.path.join(s3a_dir, "system32")
     if os.path.isdir(s3a_sys32):
@@ -476,6 +482,8 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "advapi32.dll": ("ADVAPI32", "DLL"),
         "bcrypt.dll": ("BCRYPT", "DLL"),
         "bcryptprimitives.dll": ("BCRYPTPR", "DLL"),
+        "gdi32.dll": ("GDI32", "DLL"),
+        "user32.dll": ("USER32", "DLL"),
     }
     if os.path.isdir(wine_sys32):
         for fn, (stem, ext) in wine_83_map.items():

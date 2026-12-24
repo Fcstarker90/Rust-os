@@ -477,6 +477,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m3_gpui_smoke();
                 init_stage3a_dll_test();
                 init_stage3b_wine_test();
+                init_stage3c_gui_test();
                 init_m5_taskmon();
                 init_m4_apps();
                 init_m12(info.kernel_load_base);
@@ -6344,8 +6345,10 @@ unsafe fn load_image_into_with_regions(
         Err(s) => return Err(s),
     };
     let result = unsafe { load_image_into_inner(root, bytes, resolver, flog, regions, allow_32bit) };
-    if result.is_err() {
-        let _ = regions.free(image_base, 0, nt::vm::alloc_type::MEM_RELEASE);
+    if let Err(s) = result {
+        if s != ntabi::NtStatus::CONFLICTING_ADDRESSES {
+            let _ = regions.free(image_base, 0, nt::vm::alloc_type::MEM_RELEASE);
+        }
     }
     result
 }
@@ -6371,15 +6374,25 @@ unsafe fn load_image_into_inner(
     let plan = ldr::load_plan(&info)?;
     // SAFETY: statics ours (single-CPU boot/syscall context).
     unsafe {
-        let (base, _sz) = regions.alloc(
+        let (base, _sz) = match regions.alloc(
             Some(plan.image_base),
             plan.image_size,
             nt::vm::alloc_type::MEM_RESERVE,
             nt::vm::protect::PAGE_READWRITE,
-        )?;
-        if base != plan.image_base {
-            return Err(ntabi::NtStatus::CONFLICTING_ADDRESSES);
-        }
+        ) {
+            Ok(pair) => pair,
+            Err(ntabi::NtStatus::CONFLICTING_ADDRESSES) if info.is_64 => {
+                // Real PE DLL relocation fallback when preferred ImageBase collides
+                // (e.g. multiple Wine DLLs defaulting to 0x180000000).
+                regions.alloc(
+                    None,
+                    plan.image_size,
+                    nt::vm::alloc_type::MEM_RESERVE,
+                    nt::vm::protect::PAGE_READWRITE,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         let mapper = mm::Mapper::new(root);
         let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         // Map the PE header page(s) read-only at the image base, like
@@ -6477,7 +6490,11 @@ unsafe fn load_image_into_inner(
         };
         Ok(LoadedImage {
             base,
-            entry_va: plan.entry_va,
+            entry_va: if info.entry_rva != 0 {
+                base + info.entry_rva as u64
+            } else {
+                0
+            },
             info,
             tls_callbacks,
             tls_count,
@@ -8618,6 +8635,10 @@ fn init_stage3a_dll_test() {
 
 fn init_stage3b_wine_test() {
     run_real_pe_dll_process("STAGE3B", "STAGE3B.EXE", "stage3b.exe");
+}
+
+fn init_stage3c_gui_test() {
+    run_real_pe_dll_process("STAGE3C", "STAGE3C.EXE", "stage3c.exe");
 }
 
 fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {

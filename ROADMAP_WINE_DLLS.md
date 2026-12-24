@@ -38,8 +38,23 @@ All existing milestones (`M1-PASS` → `M5` `Task Monitor` + frozen desktop + GT
 - **Gate:** `STAGE3B-WINE-PASS` — unmodified Windows CLI `.exe` executing file I/O, threads, stdout, and exiting cleanly with status `0` and `overflow=0`.
 
 ### Stage 3C — `cm` Registry + `win32u.dll` + Wine GUI/Shell DLLs
-- Expand `cm` Registry hive persistence and `win32u.dll` syscall boundary over `win32k`.
-- Stage and bring up Wine `advapi32.dll`, `sechost.dll`, `bcrypt.dll`, `gdi32.dll`, `user32.dll`, `ole32.dll`, `shell32.dll`, `shlwapi.dll`.
+- **Stage 3C Wine 10.0 Import Audit (completed 2026-12-24 via `tools/audit_pe_imports.py`):**
+
+| Wine 10.0 DLL | `ntdll.dll` | `win32u.dll` | Other notable deps |
+|---|---:|---:|---|
+| `sechost.dll` | 5 | 0 | `kernelbase`(41), `ucrtbase`(25), `kernel32`(12) |
+| `advapi32.dll` | 30 | 0 | `kernelbase`(172), `sechost`(51), `msvcrt`(27), `kernel32`(12) |
+| `bcrypt.dll` | 4 | 0 | `ucrtbase`(18), `kernel32`(12), `advapi32`(10) |
+| `bcryptprimitives.dll` | 0 | 0 | `advapi32`(1), `kernel32`(1) |
+| `gdi32.dll` | 4 | 160 | `kernel32`(48), `ucrtbase`(27), `advapi32`(3), `user32`(1) |
+| `user32.dll` | 23 | 220 | `gdi32`(102), `kernelbase`(93), `ucrtbase`(52), `kernel32`(25), `advapi32`(5), `sechost`(2) |
+| **Unique union** | **53** (**13 new** vs 3B) | **378** (`155 NtGdi*`, `221 NtUser*`, `2 __wine_get_*`) | — |
+
+- New `ntdll.dll` imports beyond Stage 3B union: `LdrGetDllHandle`, `LdrQueryImageFileExecutionOptions`, `MD4Init`/`MD4Update`/`MD4Final`, `NtCallbackReturn`, `NtRenameKey`, `RtlFindExportedRoutineByName`, `RtlImageRvaToVa`, `RtlInitUnicodeStringEx`, `RtlInitializeNtUserPfn`, `RtlRetrieveNtUserPfn`, `RtlUniform`.
+- Wire `cm` Registry syscalls (`NtOpenKey`/`NtQueryValueKey`/`NtSetValueKey`) with essential `HKLM\SYSTEM\CurrentControlSet\Control\Nls\*` & `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` keys.
+- Build standalone native PE32+ `C:\Windows\System32\win32u.dll` (`win32u_pe/`) exporting all 378 audited symbols over the `win32k` multi-surface compositor.
+- Stage Wine `sechost.dll`, `advapi32.dll`, `bcrypt.dll`, `bcryptprimitives.dll`, `gdi32.dll`, `user32.dll`, `msvcrt.dll` into `C:\Windows\System32\`.
+- Gate: `STAGE3C-GUI-PASS` — unmodified Win32 GUI `.exe` (`STAGE3C_GUI.EXE`) running purely on real Wine `user32.dll` + `gdi32.dll` over native `win32u.dll` + `ntdll.dll`.
 
 ### Stage 3D — Retire `ldr/src/shim.rs` + Unmodified Win32 GUI Apps
 - Retire per-app synthetic shims once native `ntdll.dll` + `win32u.dll` + Wine PE DLLs cover `user_std_test`, `Task Monitor`, and unmodified `rustyfiles.exe` / Win32 GUI apps.
