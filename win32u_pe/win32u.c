@@ -761,9 +761,21 @@ BOOL NtUserShowWindow(HWND hwnd, int32_t cmd) {
     WND_ENTRY *w = find_wnd(hwnd);
     uint64_t wp = (w && w->wndproc) ? w->wndproc : 0;
     if (w) w->visible = (cmd != 0);
-    if (cmd != 0 && wp) {
-        call_wndproc(wp, hwnd, 0x0018 /* WM_SHOWWINDOW */, 1, 0, 0);
-        call_wndproc(wp, hwnd, 0x000F /* WM_PAINT */, 0, 0, 0);
+    if (cmd != 0) {
+        if (wp) {
+            call_wndproc(wp, hwnd, 0x0018 /* WM_SHOWWINDOW */, 1, 0, 0);
+            call_wndproc(wp, hwnd, 0x0014 /* WM_ERASEBKGND */, 0xDC01, 0, 0);
+            call_wndproc(wp, hwnd, 0x000F /* WM_PAINT */, 0, 0, 0);
+        }
+        /* Propagate erase + paint to visible WS_CHILD controls (e.g. Edit, StatusBar). */
+        for (int i = 0; i < MAX_HWNDS; i++) {
+            if (g_hwnds[i].used && g_hwnds[i].parent == hwnd && g_hwnds[i].visible && g_hwnds[i].wndproc) {
+                HWND ch = g_hwnds[i].hwnd;
+                uint64_t cwp = g_hwnds[i].wndproc;
+                call_wndproc(cwp, ch, 0x0014 /* WM_ERASEBKGND */, 0xDC01, 0, 0);
+                call_wndproc(cwp, ch, 0x000F /* WM_PAINT */, 0, 0, 0);
+            }
+        }
     }
     if (g_surf_alive && (hwnd == g_main_hwnd || !w)) {
         g_need_paint = 1;

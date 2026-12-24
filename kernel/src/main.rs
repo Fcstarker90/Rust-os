@@ -1289,6 +1289,17 @@ extern "C" fn kernel_tick_hook() {
         }
     }
     if let ke::scheduler::TickOutcome::Preempt { from, to } = outcome {
+        // Never preempt a synchronous boot-time user process (101/102/201/202)
+        // back into thread 1's `MAIN_CONTEXT`: thread 1 is parked right inside
+        // `context_switch(MAIN_CONTEXT, user_ctx)` waiting for termination, so
+        // resuming it mid-run prematurely executes teardown and frees live frames.
+        if to.to_u32() == 1 && matches!(from.to_u32(), 101 | 102 | 201 | 202) {
+            unsafe {
+                let scheduler = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+                let _ = scheduler.mark_running(from);
+            }
+            return;
+        }
         // SAFETY: IF=0 (interrupt gate); scheduler.current was just
         // set to `to` by tick() and every cooperative switch site
         // maintains it via mark_running/switch_to, so `from` is the
