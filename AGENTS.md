@@ -35,6 +35,12 @@ backend.)
 
 Reference discovery order (all trees read-only, never modify):
 
+0. **Authoritative clean open-source refs in git-ignored `.ref/` (MANDATORY first lookup, pulled via `py -3 tools/fetch_refs.py`)**:
+   - **`.ref/phnt/`** (`winsiderss/phnt`, MIT) — authoritative Windows 10/11 internal NT headers (`ntpebteb.h`, `ntpsapi.h`, `ntmmapi.h`, `ntioapi.h`, `ntregapi.h`, `ntexapi.h`, `ntldr.h`, `ntrtl.h`).
+   - **`.ref/wine-10.0/`** (`wine-mirror/wine` tag `wine-10.0`, LGPL-2.1-or-later) — `include/`, `dlls/{ntdll,win32u,kernelbase,kernel32,user32,gdi32,ws2_32}/` + conformance `tests/`.
+   - **`.ref/reactos/`** (`reactos/reactos`, GPL-2.0-or-later / LGPL-2.1) — `ntoskrnl/{mm,ob,ps,config,io}/`, `win32ss/{user/ntuser,gdi/ntgdi}/`, `drivers/network/afd/`.
+   - **`.ref/ms-terminal/`** (`microsoft/terminal`, MIT) — `src/host/` (`conhost`/ConDrv semantics).
+   - **Rule:** *Before implementing or debugging any NT struct, syscall, `ntdll.dll`/`win32u.dll` export, or Wine DLL failure, read the exact definition in `.ref/phnt`, `.ref/wine-10.0`, or `.ref/reactos` first instead of guessing.* Never submit or copy leaked proprietary Windows source code; `Rust-os` is clean-room `GPL-3.0-only`.
 1. `Win11Src-main/NT/public` (SDK/DDK headers), `Win11Src-main/NT/mincore`,
    and — found by the Phase-0 scan — `Win11Src-main/NT/minkernel`
    (`boot/`, `ntos/init`, `uart/`) for kernel/boot/serial material.

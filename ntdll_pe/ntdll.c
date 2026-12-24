@@ -166,6 +166,28 @@ typedef struct _RUNTIME_FUNCTION {
     uint32_t UnwindData;
 } RUNTIME_FUNCTION;
 
+/* Compile-time Win64 ABI checks verified against .ref/phnt/ (MIT). */
+_Static_assert(sizeof(UNICODE_STRING) == 16, "UNICODE_STRING size");
+_Static_assert(__builtin_offsetof(UNICODE_STRING, Buffer) == 8, "UNICODE_STRING.Buffer");
+_Static_assert(sizeof(ANSI_STRING) == 16, "ANSI_STRING size");
+_Static_assert(sizeof(LIST_ENTRY) == 16, "LIST_ENTRY size");
+_Static_assert(__builtin_offsetof(PEB_LDR_DATA, InLoadOrderModuleList) == 0x10, "PEB_LDR_DATA.InLoadOrder");
+_Static_assert(__builtin_offsetof(PEB_LDR_DATA, InMemoryOrderModuleList) == 0x20, "PEB_LDR_DATA.InMemoryOrder");
+_Static_assert(__builtin_offsetof(PEB_LDR_DATA, InInitializationOrderModuleList) == 0x30, "PEB_LDR_DATA.InInitOrder");
+_Static_assert(__builtin_offsetof(LDR_DATA_TABLE_ENTRY, DllBase) == 0x30, "LDR_DATA_TABLE_ENTRY.DllBase");
+_Static_assert(__builtin_offsetof(LDR_DATA_TABLE_ENTRY, EntryPoint) == 0x38, "LDR_DATA_TABLE_ENTRY.EntryPoint");
+_Static_assert(__builtin_offsetof(LDR_DATA_TABLE_ENTRY, SizeOfImage) == 0x40, "LDR_DATA_TABLE_ENTRY.SizeOfImage");
+_Static_assert(__builtin_offsetof(LDR_DATA_TABLE_ENTRY, FullDllName) == 0x48, "LDR_DATA_TABLE_ENTRY.FullDllName");
+_Static_assert(__builtin_offsetof(LDR_DATA_TABLE_ENTRY, BaseDllName) == 0x58, "LDR_DATA_TABLE_ENTRY.BaseDllName");
+_Static_assert(sizeof(IO_STATUS_BLOCK) == 16, "IO_STATUS_BLOCK size");
+_Static_assert(__builtin_offsetof(IO_STATUS_BLOCK, Information) == 8, "IO_STATUS_BLOCK.Information");
+_Static_assert(sizeof(RTL_CRITICAL_SECTION) == 40, "RTL_CRITICAL_SECTION size");
+_Static_assert(__builtin_offsetof(RTL_CRITICAL_SECTION, LockCount) == 8, "RTL_CRITICAL_SECTION.LockCount");
+_Static_assert(__builtin_offsetof(RTL_CRITICAL_SECTION, OwningThread) == 16, "RTL_CRITICAL_SECTION.OwningThread");
+_Static_assert(sizeof(RTL_SRWLOCK) == 8, "RTL_SRWLOCK size");
+_Static_assert(sizeof(RTL_CONDITION_VARIABLE) == 8, "RTL_CONDITION_VARIABLE size");
+_Static_assert(sizeof(RUNTIME_FUNCTION) == 12, "RUNTIME_FUNCTION size");
+
 /* Low-level Windows x64 syscall stub (matches nt_syscall_entry in nt/src/entry.rs):
  *   rax = SSDT number
  *   r10 = arg1, rdx = arg2, r8 = arg3, r9 = arg4
@@ -837,9 +859,11 @@ NTSTATUS RtlFindMessage(void *module, uint32_t table_id, uint32_t msg_id, uint32
     return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
 }
 
-NTSTATUS NtQueryVirtualMemory(HANDLE h, void *addr, uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len) {
-    (void)h; (void)cls; (void)ret_len;
-    return (NTSTATUS)raw_syscall6(SSDT_QUERY_VIRTUAL_MEMORY, (uint64_t)-1, (uint64_t)addr, 0, (uint64_t)buf, len, 0);
+NTSTATUS NtQueryVirtualMemory(HANDLE h, void *addr, uint32_t cls, void *buf, SIZE_T len, SIZE_T *ret_len) {
+    (void)h; (void)cls;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_QUERY_VIRTUAL_MEMORY, (uint64_t)-1, (uint64_t)addr, 0, (uint64_t)buf, (uint64_t)len, 0);
+    if (st == STATUS_SUCCESS && ret_len) *ret_len = (len >= 48) ? 48 : len;
+    return st;
 }
 
 NTSTATUS NtQueryPerformanceCounter(int64_t *counter, int64_t *freq);
@@ -1480,6 +1504,44 @@ static uint64_t find_export_in_pe(uint64_t base, const char *sym, uint32_t ordin
     return base + rva;
 }
 
+static int dll_name_matches(const UNICODE_STRING *entry_base, const UNICODE_STRING *query) {
+    if (!entry_base || !entry_base->Buffer || !query || !query->Buffer) return 0;
+    uint32_t qlen = query->Length / 2;
+    const WCHAR *qb = query->Buffer;
+    /* Strip any directory prefix from query. */
+    for (uint32_t i = 0; i < qlen; i++) {
+        if (qb[i] == L'\\' || qb[i] == L'/') {
+            qb = query->Buffer + i + 1;
+            qlen = (query->Length / 2) - (i + 1);
+            i = (uint32_t)-1;
+            continue;
+        }
+    }
+    uint32_t elen = entry_base->Length / 2;
+    const WCHAR *eb = entry_base->Buffer;
+    /* Exact case-insensitive match. */
+    if (elen == qlen) {
+        int ok = 1;
+        for (uint32_t i = 0; i < elen; i++) {
+            if (RtlUpcaseUnicodeChar(eb[i]) != RtlUpcaseUnicodeChar(qb[i])) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    /* Match bare stem when query omits ".dll" (e.g. "ntdll" vs "ntdll.dll"). */
+    if (elen == qlen + 4 &&
+        eb[qlen] == L'.' &&
+        RtlUpcaseUnicodeChar(eb[qlen + 1]) == L'D' &&
+        RtlUpcaseUnicodeChar(eb[qlen + 2]) == L'L' &&
+        RtlUpcaseUnicodeChar(eb[qlen + 3]) == L'L') {
+        int ok = 1;
+        for (uint32_t i = 0; i < qlen; i++) {
+            if (RtlUpcaseUnicodeChar(eb[i]) != RtlUpcaseUnicodeChar(qb[i])) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
 NTSTATUS LdrGetDllHandle(const WCHAR *path, uint32_t *flags, const UNICODE_STRING *name, void **handle) {
     (void)path; (void)flags;
     if (!name || !handle) return STATUS_INVALID_PARAMETER;
@@ -1490,7 +1552,7 @@ NTSTATUS LdrGetDllHandle(const WCHAR *path, uint32_t *flags, const UNICODE_STRIN
     LIST_ENTRY *head = &ldr->InLoadOrderModuleList;
     for (LIST_ENTRY *cur = head->Flink; cur && cur != head; cur = cur->Flink) {
         LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)cur;
-        if (RtlCompareUnicodeString(&e->BaseDllName, name, TRUE) == 0) {
+        if (dll_name_matches(&e->BaseDllName, name)) {
             *handle = (void *)e->DllBase;
             return STATUS_SUCCESS;
         }
@@ -2364,6 +2426,31 @@ NTSTATUS NtQueryVolumeInformationFile(HANDLE file, IO_STATUS_BLOCK *iosb, void *
     (void)file;
     if (!info || length < 8) return STATUS_BUFFER_TOO_SMALL;
     mem_zero(info, length);
+    if (cls == 1 /* FileFsVolumeInformation, .ref/phnt/ntioapi.h:1650 */) {
+        if (length < 24) return STATUS_BUFFER_TOO_SMALL;
+        static const WCHAR label[] = { 'R','U','S','T','O','S' };
+        uint32_t label_bytes = 6 * 2;
+        *(uint64_t *)((uint8_t *)info + 0x00) = 132000000000000000ULL; /* VolumeCreationTime */
+        *(uint32_t *)((uint8_t *)info + 0x08) = 0x52555354u;           /* VolumeSerialNumber "RUST" */
+        *(uint32_t *)((uint8_t *)info + 0x0C) = label_bytes;           /* VolumeLabelLength */
+        *(uint8_t  *)((uint8_t *)info + 0x10) = 0;                     /* SupportsObjects */
+        uint32_t copy_bytes = label_bytes;
+        if (0x12 + copy_bytes > length) copy_bytes = length - 0x12;
+        for (uint32_t i = 0; i < copy_bytes / 2; i++) {
+            *(WCHAR *)((uint8_t *)info + 0x12 + i * 2) = label[i];
+        }
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 0x12 + copy_bytes; }
+        return STATUS_SUCCESS;
+    }
+    if (cls == 3 /* FileFsSizeInformation, .ref/phnt/ntioapi.h:1665 */) {
+        if (length < 24) return STATUS_BUFFER_TOO_SMALL;
+        *(uint64_t *)((uint8_t *)info + 0x00) = 82176ULL; /* TotalAllocationUnits (~321 MiB / 4 KiB) */
+        *(uint64_t *)((uint8_t *)info + 0x08) = 32768ULL; /* AvailableAllocationUnits */
+        *(uint32_t *)((uint8_t *)info + 0x10) = 8u;       /* SectorsPerAllocationUnit */
+        *(uint32_t *)((uint8_t *)info + 0x14) = 512u;     /* BytesPerSector */
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 24; }
+        return STATUS_SUCCESS;
+    }
     if (cls == 4 /* FileFsDeviceInformation */) {
         /* The std handle is a serial port (COM1), NOT a console:
          * report FILE_DEVICE_SERIAL_PORT so std's windows::write
@@ -2371,6 +2458,21 @@ NTSTATUS NtQueryVolumeInformationFile(HANDLE file, IO_STATUS_BLOCK *iosb, void *
         *(uint32_t *)((uint8_t *)info + 0) = 0x2B; /* FILE_DEVICE_SERIAL_PORT */
         *(uint32_t *)((uint8_t *)info + 4) = 0;    /* Characteristics */
         if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 8; }
+        return STATUS_SUCCESS;
+    }
+    if (cls == 5 /* FileFsAttributeInformation, .ref/phnt/ntioapi.h:1727 */) {
+        if (length < 24) return STATUS_BUFFER_TOO_SMALL;
+        static const WCHAR fsname[] = { 'F','A','T','3','2' };
+        uint32_t fs_bytes = 5 * 2;
+        *(uint32_t *)((uint8_t *)info + 0x00) = 0x00000006u; /* FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK */
+        *(uint32_t *)((uint8_t *)info + 0x04) = 255u;        /* MaximumComponentNameLength */
+        *(uint32_t *)((uint8_t *)info + 0x08) = fs_bytes;    /* FileSystemNameLength */
+        uint32_t copy_bytes = fs_bytes;
+        if (0x0C + copy_bytes > length) copy_bytes = length - 0x0C;
+        for (uint32_t i = 0; i < copy_bytes / 2; i++) {
+            *(WCHAR *)((uint8_t *)info + 0x0C + i * 2) = fsname[i];
+        }
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 0x0C + copy_bytes; }
         return STATUS_SUCCESS;
     }
     if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = length; }

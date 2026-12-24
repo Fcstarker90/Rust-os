@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Build a standalone Wine-10.0-API conformance test binary (`WINETEST.EXE`).
+
+Exercises Rust-os's native `C:\\Windows\\System32\\ntdll.dll` + Wine 10.0
+`kernel32.dll`/`kernelbase.dll` (0 `ldr/src/shim.rs` shims) across 5 core
+conformance suites modeled directly on `.ref/wine-10.0/dlls/ntdll/tests/`:
+  - rtlbitmap  (RtlInitializeBitMap, RtlSetBits, RtlClearBits, RtlAreBitsSet/Clear, RtlFindClearBitsAndSet)
+  - rtlstr     (RtlInitUnicodeString, RtlInitAnsiString, RtlInitString, RtlCompareUnicodeString, RtlCompareString, RtlEqualUnicodeString, RtlUpcaseUnicodeChar)
+  - heap       (GetProcessHeap, HeapAlloc, HeapReAlloc, HeapSize, HeapFree)
+  - virtual    (VirtualAlloc, VirtualQuery, VirtualProtect, VirtualFree)
+  - file       (CreateFileW, ReadFile, GetFileSizeEx, GetVolumeInformationW, CloseHandle)
+
+Prints exact PASS/FAIL/SKIP counts per suite to stdout/serial.
+"""
+import os
+import subprocess
+
+CC = "x86_64-w64-mingw32-gcc"
+
+SRC = r'''
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct _UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} MY_UNICODE_STRING;
+
+typedef struct _ANSI_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PSTR   Buffer;
+} MY_ANSI_STRING;
+
+typedef struct _RTL_BITMAP {
+    ULONG  SizeOfBitMap;
+    PULONG Buffer;
+} MY_RTL_BITMAP;
+
+static int g_pass = 0, g_fail = 0, g_skip = 0;
+static int s_pass = 0, s_fail = 0, s_skip = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; s_pass++; } \
+    else { g_fail++; s_fail++; printf("  FAIL: %s (line %d)\n", msg, __LINE__); } \
+} while (0)
+
+#define SKIP(msg) do { g_skip++; s_skip++; printf("  SKIP: %s\n", msg); } while (0)
+
+static void begin_suite(const char *name) {
+    s_pass = s_fail = s_skip = 0;
+    printf("WINETEST: suite=%s\n", name);
+}
+static void end_suite(const char *name) {
+    printf("WINETEST: result %s pass=%d fail=%d skip=%d\n", name, s_pass, s_fail, s_skip);
+}
+
+int main(void) {
+    HMODULE hnt = GetModuleHandleA("ntdll.dll");
+    CHECK(hnt != NULL, "GetModuleHandleA(ntdll.dll)");
+
+    /* --- 1. rtlbitmap --- */
+    begin_suite("rtlbitmap");
+    typedef VOID (WINAPI *fn_init_bm)(MY_RTL_BITMAP*, PULONG, ULONG);
+    typedef VOID (WINAPI *fn_bits)(MY_RTL_BITMAP*, ULONG, ULONG);
+    typedef BOOLEAN (WINAPI *fn_are)(MY_RTL_BITMAP*, ULONG, ULONG);
+    typedef ULONG (WINAPI *fn_fcbs)(MY_RTL_BITMAP*, ULONG, ULONG);
+    fn_init_bm pInit = (fn_init_bm)GetProcAddress(hnt, "RtlInitializeBitMap");
+    fn_bits pSet = (fn_bits)GetProcAddress(hnt, "RtlSetBits");
+    fn_bits pClr = (fn_bits)GetProcAddress(hnt, "RtlClearBits");
+    fn_are pAreSet = (fn_are)GetProcAddress(hnt, "RtlAreBitsSet");
+    fn_are pAreClr = (fn_are)GetProcAddress(hnt, "RtlAreBitsClear");
+    fn_fcbs pFcbs = (fn_fcbs)GetProcAddress(hnt, "RtlFindClearBitsAndSet");
+    if (pInit && pSet && pClr && pAreSet && pAreClr && pFcbs) {
+        ULONG buf[8];
+        memset(buf, 0, sizeof(buf));
+        MY_RTL_BITMAP bm;
+        pInit(&bm, buf, 256);
+        CHECK(bm.SizeOfBitMap == 256, "bitmap size == 256");
+        CHECK(pAreClr(&bm, 0, 256) == TRUE, "initially all clear");
+        CHECK(pAreSet(&bm, 0, 1) == FALSE, "initially not set");
+        pSet(&bm, 5, 10);
+        CHECK(pAreSet(&bm, 5, 10) == TRUE, "range [5,15) set");
+        CHECK(pAreClr(&bm, 0, 5) == TRUE, "range [0,5) still clear");
+        CHECK(pAreClr(&bm, 15, 20) == TRUE, "range [15,35) still clear");
+        ULONG idx = pFcbs(&bm, 4, 0);
+        CHECK(idx == 0, "FindClearBitsAndSet(4,0) == 0");
+        CHECK(pAreSet(&bm, 0, 4) == TRUE, "allocated range [0,4) set");
+        pClr(&bm, 5, 10);
+        CHECK(pAreClr(&bm, 5, 10) == TRUE, "range [5,15) cleared");
+        CHECK(pAreSet(&bm, 0, 4) == TRUE, "range [0,4) unaffected");
+    } else {
+        SKIP("missing Rtl*BitMap exports");
+    }
+    end_suite("rtlbitmap");
+
+    /* --- 2. rtlstr --- */
+    begin_suite("rtlstr");
+    typedef VOID (WINAPI *fn_iu)(MY_UNICODE_STRING*, PCWSTR);
+    typedef VOID (WINAPI *fn_is)(MY_ANSI_STRING*, PCSTR);
+    typedef LONG (WINAPI *fn_cu)(const MY_UNICODE_STRING*, const MY_UNICODE_STRING*, BOOLEAN);
+    typedef LONG (WINAPI *fn_cs)(const MY_ANSI_STRING*, const MY_ANSI_STRING*, BOOLEAN);
+    typedef BOOLEAN (WINAPI *fn_eu)(const MY_UNICODE_STRING*, const MY_UNICODE_STRING*, BOOLEAN);
+    typedef WCHAR (WINAPI *fn_up)(WCHAR);
+    fn_iu pIu = (fn_iu)GetProcAddress(hnt, "RtlInitUnicodeString");
+    fn_is pIs = (fn_is)GetProcAddress(hnt, "RtlInitString");
+    fn_cu pCu = (fn_cu)GetProcAddress(hnt, "RtlCompareUnicodeString");
+    fn_cs pCs = (fn_cs)GetProcAddress(hnt, "RtlCompareString");
+    fn_eu pEu = (fn_eu)GetProcAddress(hnt, "RtlEqualUnicodeString");
+    fn_up pUp = (fn_up)GetProcAddress(hnt, "RtlUpcaseUnicodeChar");
+    if (pIu && pIs && pCu && pCs && pEu && pUp) {
+        MY_UNICODE_STRING u1, u2, u3;
+        pIu(&u1, L"RustOS");
+        pIu(&u2, L"rustos");
+        pIu(&u3, L"Other");
+        CHECK(u1.Length == 12 && u1.MaximumLength == 14, "RtlInitUnicodeString lengths");
+        CHECK(pCu(&u1, &u2, TRUE) == 0, "RtlCompareUnicodeString ci equal");
+        CHECK(pCu(&u1, &u2, FALSE) != 0, "RtlCompareUnicodeString cs not equal");
+        CHECK(pEu(&u1, &u2, TRUE) == TRUE, "RtlEqualUnicodeString ci true");
+        CHECK(pEu(&u1, &u3, TRUE) == FALSE, "RtlEqualUnicodeString false");
+        CHECK(pUp(L'z') == L'Z' && pUp(L'A') == L'A', "RtlUpcaseUnicodeChar");
+        MY_ANSI_STRING a1, a2;
+        pIs(&a1, "Wine");
+        pIs(&a2, "WINE");
+        CHECK(a1.Length == 4 && a1.MaximumLength == 5, "RtlInitString lengths");
+        CHECK(pCs(&a1, &a2, TRUE) == 0, "RtlCompareString ci equal");
+        CHECK(pCs(&a1, &a2, FALSE) != 0, "RtlCompareString cs not equal");
+    } else {
+        SKIP("missing Rtl*String exports");
+    }
+    end_suite("rtlstr");
+
+    /* --- 3. heap --- */
+    begin_suite("heap");
+    HANDLE hp = GetProcessHeap();
+    CHECK(hp != NULL, "GetProcessHeap != NULL");
+    unsigned char *p = (unsigned char *)HeapAlloc(hp, HEAP_ZERO_MEMORY, 256);
+    CHECK(p != NULL, "HeapAlloc(256)");
+    if (p) {
+        CHECK(p[0] == 0 && p[255] == 0, "HEAP_ZERO_MEMORY cleared");
+        for (int i = 0; i < 256; i++) p[i] = (unsigned char)i;
+        SIZE_T sz = HeapSize(hp, 0, p);
+        CHECK(sz >= 256, "HeapSize >= 256");
+        unsigned char *p2 = (unsigned char *)HeapReAlloc(hp, 0, p, 1024);
+        CHECK(p2 != NULL, "HeapReAlloc(1024)");
+        if (p2) {
+            CHECK(p2[0] == 0 && p2[127] == 127 && p2[255] == 255, "HeapReAlloc preserved data");
+            CHECK(HeapFree(hp, 0, p2) != 0, "HeapFree");
+        }
+    }
+    end_suite("heap");
+
+    /* --- 4. virtual --- */
+    begin_suite("virtual");
+    void *va = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(va != NULL, "VirtualAlloc(64K RW)");
+    if (va) {
+        memset(va, 0x5A, 4096);
+        CHECK(((unsigned char *)va)[4095] == 0x5A, "VirtualAlloc writable");
+        MEMORY_BASIC_INFORMATION mbi;
+        SIZE_T q = VirtualQuery(va, &mbi, sizeof(mbi));
+        CHECK(q == sizeof(mbi), "VirtualQuery returned full MBI");
+        CHECK(mbi.State == MEM_COMMIT, "VirtualQuery State == MEM_COMMIT");
+        DWORD old = 0;
+        CHECK(VirtualProtect(va, 4096, PAGE_READONLY, &old) != 0, "VirtualProtect RO");
+        CHECK(VirtualProtect(va, 4096, PAGE_READWRITE, &old) != 0, "VirtualProtect RW");
+        CHECK(VirtualFree(va, 0, MEM_RELEASE) != 0, "VirtualFree RELEASE");
+    }
+    end_suite("virtual");
+
+    /* --- 5. file & volume --- */
+    begin_suite("file");
+    HANDLE hf = CreateFileW(L"C:\\HELLO.TXT", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(C:\\HELLO.TXT)");
+    if (hf != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER fsz;
+        fsz.QuadPart = 0;
+        CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart > 0, "GetFileSizeEx > 0");
+        char buf[128];
+        DWORD rd = 0;
+        memset(buf, 0, sizeof(buf));
+        CHECK(ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL) && rd > 0, "ReadFile > 0 bytes");
+        CHECK(strstr(buf, "hello") != NULL, "HELLO.TXT contains 'hello'");
+        CHECK(CloseHandle(hf) != 0, "CloseHandle");
+    }
+    WCHAR vname[64], fsname[64];
+    DWORD serial = 0, mcl = 0, flags = 0;
+    BOOL vok = GetVolumeInformationW(L"C:\\", vname, 64, &serial, &mcl, &flags, fsname, 64);
+    CHECK(vok != 0, "GetVolumeInformationW(C:\\)");
+    if (vok) {
+        CHECK(serial == 0x52555354u, "volume serial == RUST");
+        CHECK(wcscmp(fsname, L"FAT32") == 0, "fsname == FAT32");
+    }
+    end_suite("file");
+
+    printf("WINETEST-SUMMARY: total_pass=%d total_fail=%d total_skip=%d\n", g_pass, g_fail, g_skip);
+    return g_fail == 0 ? 0 : 1;
+}
+'''
+
+
+def main():
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out_dir = os.path.join(repo, "target", "stage3a")
+    os.makedirs(out_dir, exist_ok=True)
+    c_path = os.path.join(out_dir, "winetest.c")
+    exe_path = os.path.join(out_dir, "winetest.exe")
+    with open(c_path, "w", encoding="utf-8") as f:
+        f.write(SRC)
+    subprocess.check_call([CC, "-O2", c_path, "-lkernel32", "-o", exe_path])
+    print(f"wrote {exe_path} ({os.path.getsize(exe_path)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -98,6 +98,7 @@ __asm__(
 typedef struct _UNICODE_STRING {
     uint16_t Length;
     uint16_t MaximumLength;
+    uint32_t _pad;
     WCHAR   *Buffer;
 } UNICODE_STRING;
 
@@ -121,6 +122,19 @@ typedef struct _MSG {
     uint32_t time;
     POINT    pt;
 } MSG;
+
+/* Compile-time Win64 ABI checks verified against .ref/phnt/ & .ref/wine-10.0/include/. */
+_Static_assert(sizeof(UNICODE_STRING) == 16, "UNICODE_STRING size");
+_Static_assert(__builtin_offsetof(UNICODE_STRING, Buffer) == 8, "UNICODE_STRING.Buffer");
+_Static_assert(sizeof(RECT) == 16, "RECT size");
+_Static_assert(sizeof(POINT) == 8, "POINT size");
+_Static_assert(sizeof(SIZE) == 8, "SIZE size");
+_Static_assert(sizeof(MSG) == 48, "MSG size");
+_Static_assert(__builtin_offsetof(MSG, message) == 8, "MSG.message");
+_Static_assert(__builtin_offsetof(MSG, wParam) == 16, "MSG.wParam");
+_Static_assert(__builtin_offsetof(MSG, lParam) == 24, "MSG.lParam");
+_Static_assert(__builtin_offsetof(MSG, time) == 32, "MSG.time");
+_Static_assert(__builtin_offsetof(MSG, pt) == 36, "MSG.pt");
 
 typedef struct _SURFACE_INFO {
     uint64_t handle;

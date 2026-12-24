@@ -461,6 +461,12 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         ent = dir_entry(name83("STAGE3C", "EXE"), fc, os.path.getsize(s3c_exe))
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
         dir_slot += 1
+    wt_exe = os.path.join(s3a_dir, "winetest.exe")
+    if os.path.isfile(wt_exe):
+        fc = alloc_file(wt_exe)
+        ent = dir_entry(name83("WINETEST", "EXE"), fc, os.path.getsize(wt_exe))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
     sh_exe = os.path.join(s3a_dir, "stdhandle_test.exe")
     if os.path.isfile(sh_exe):
         fc = alloc_file(sh_exe)

@@ -38,3 +38,24 @@ Objective, measured tracking of genuine Windows x64 compatibility on **Rust-os**
 | `notepad.exe` | Wine 10.0 (unmodified) | Win32 GUI | **QUEUED** | Staged in `C:\Windows\System32\NOTEPAD.EXE` (all 9 DLLs incl. `comdlg32.dll` now staged) |
 | `regedit.exe` | Wine 10.0 (unmodified) | Win32 GUI | **QUEUED** | Staged in `C:\Windows\System32\REGEDIT.EXE` (all 5 DLLs staged) |
 | `rustyfiles.exe` | `.ref/rustyfiles` (`--release`, 107.3 MiB) | Desktop App | **BLOCKED (12 DLLs)** | Streaming loader removes 96 MiB `kheap` ceiling; PE import audit shows 70 imported DLLs with **12** missing from 45 staged Wine 10.0 DLLs: `cfgmgr32.dll`, `d3d11.dll`, `d3dcompiler_47.dll`, `dcomp.dll`, `dxva2.dll`, `gdiplus.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `oleacc.dll`, `rstrtmgr.dll`, `uiautomationcore.dll` |
+
+## Wine 10.0 API Conformance Suite (`WINETEST.EXE`, 0 Shims, WHPX)
+
+Built by `tools/build_winetest.py` from `.ref/wine-10.0/dlls/ntdll/tests/` API contracts and executed inside **Rust-os** under `--whpx` (`target/winetest-run2.log`, `overflow=0`):
+
+| Suite | Pass | Fail | Skip | Exposed Findings |
+|---|---:|---:|---:|---|
+| `rtlbitmap` | 0 | 0 | 1 | Skipped because `GetModuleHandleA("ntdll.dll")` returned `NULL` (`LdrGetDllHandle` / `PEB.Ldr` seeding gap in `run_real_pe_dll_process`) |
+| `rtlstr` | 0 | 0 | 1 | Same `GetModuleHandleA("ntdll.dll")` root cause |
+| `heap` | **7** | 0 | 0 | `GetProcessHeap`, `HeapAlloc(HEAP_ZERO_MEMORY)`, `HeapSize`, `HeapReAlloc` data preserve, `HeapFree` all pass |
+| `virtual` | **5** | 2 | 0 | `VirtualAlloc`/`VirtualProtect`/`VirtualFree` pass; `VirtualQuery` (`NtQueryVirtualMemory`) returned `< sizeof(MBI)` / non-`MEM_COMMIT` |
+| `file` | **5** | 1 | 0 | `CreateFileW`/`GetFileSizeEx`/`ReadFile`/`CloseHandle` pass on `C:\HELLO.TXT`; `GetVolumeInformationW("C:\\")` returned `FALSE` |
+| **Total** | **17** | **4** | **2** | Plus `GetModuleHandleA("ntdll.dll")` pre-suite assert (`-1` in suite subtotal) |
+
+## Open-Source References (`.ref/`, Git-Ignored, `80.0 MiB` Total)
+
+Fetched reproducibly via `py -3 tools/fetch_refs.py` (`--depth 1 --filter=blob:none --sparse`):
+- `.ref/phnt` (`winsiderss/phnt`, MIT) — 3.7 MiB
+- `.ref/wine-10.0` (`wine-mirror/wine` tag `wine-10.0`, LGPL-2.1-or-later) — 55.8 MiB
+- `.ref/reactos` (`reactos/reactos`, GPL-2.0-or-later / LGPL-2.1) — 14.6 MiB
+- `.ref/ms-terminal` (`microsoft/terminal`, MIT) — 5.8 MiB

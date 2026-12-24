@@ -5,6 +5,12 @@ ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
 ## Phase W2 — `win32u.dll` Expansion & Async Close Fix (2026-12-24, WHPX)
 
+- **Open-source `.ref/` pulled (`tools/fetch_refs.py`, `80.0 MiB` total, git-ignored)**: `phnt` (3.7 MiB), `wine-10.0` (55.8 MiB), `reactos` (14.6 MiB), `ms-terminal` (5.8 MiB). Registered as mandatory first lookup in `AGENTS.md`.
+- **`_Static_assert` ABI audit**: added compile-time layout checks in `ntdll_pe/ntdll.c` (20 asserts) and `win32u_pe/win32u.c` (10 asserts) verified against `.ref/phnt/`.
+- **Volume info & `cmd.exe`**: wired `FileFsVolumeInformation`(1), `FileFsSizeInformation`(3), and `FileFsAttributeInformation`(5) in `NtQueryVolumeInformationFile`. Verified via `.ref/wine-10.0/dlls/kernelbase/volume.c:201` that `cannot open device` is a harmless Wine `TRACE`.
+- **3/3 consecutive WHPX boots green (`target/whpx-chk1..3.log`)**: `M3-PASS` and `WIN-CLI-PASS` on all 3 runs, `0` `#PF`s, `BUGCHECK: 0`.
+- **Wine 10.0 API conformance (`tools/build_winetest.py` → `WINETEST.EXE`)**: `total_pass=17 total_fail=4 total_skip=2` (`heap` 7/0/0, `virtual` 5/2/0, `file` 5/1/0, `rtlbitmap`/`rtlstr` skipped due to `GetModuleHandleA("ntdll.dll")` returning `NULL`, `overflow=0`).
+
 - **`win32u.dll` exports**: `37 / 390` (353 stubs) → **`96 / 390` real (294 stubs)** (+59 real exports, −59 stubs).
 - **Multi-HWND parent/child tree**: 64-slot table (`WS_CHILD` shares parent surface; top-level owns `SURFACE_INFO`), `MoveWindow`/`SetWindowPos`/`SetParent`/`GetAncestor`/`SetFocus`/`SetActiveWindow`/`GetForegroundWindow`/`SetCapture`/`InvalidateRect`/`ValidateRect`/`RedrawWindow`/`SetTimer`/`KillTimer`/`SetWindowLong`/`SetWindowLongPtr`/`ChildWindowFromPointEx`/`WindowFromPoint`, caret, menus, and `CF_UNICODETEXT` clipboard.
 - **Real GDI objects & built-in text**: 128-slot object table (brushes, pens, regions, 4×256×256 offscreen bitmaps, DIB sections), 16-slot DC state (clip rect, pen/brush/bitmap, `bk_color`/`text_color`/`bk_mode`), `MoveTo`/`LineTo`, `BitBlt`/`StretchBlt`/`StretchDIBitsInternal`, `GetTextMetricsW`/`GetTextExtentExW`, and 5×7 glyph renderer in `ExtTextOutW`.
