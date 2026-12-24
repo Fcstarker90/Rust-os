@@ -4979,7 +4979,9 @@ impl nt::ssdt::SysServices for KernelSysServices {
             } else {
                 y.max(0)
             };
-            s.owner_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+            s.owner_pid = find_proc_slot_by_cr3(hal::cpu::read_cr3())
+                .map(|ps| (*core::ptr::addr_of!(m3::PROCESS_TABLE))[ps].pid)
+                .unwrap_or_else(|| m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32);
             s.x = clamped_x;
             s.y = clamped_y;
             s.width = width;
@@ -7266,7 +7268,7 @@ static mut PROCESS_HANDLE_TABLE: ob::HandleTable = ob::HandleTable::new(100);
 /// freed wholesale on return. Overflow beyond capacity leaks
 /// (counted in `overflow`) — bounded launches stay well under.
 struct FrameLog {
-    ranges: [(u64, u64); 256],
+    ranges: [(u64, u64); 1024],
     count: usize,
     overflow: bool,
 }
@@ -7274,12 +7276,19 @@ struct FrameLog {
 impl FrameLog {
     const fn new() -> Self {
         Self {
-            ranges: [(0, 0); 256],
+            ranges: [(0, 0); 1024],
             count: 0,
             overflow: false,
         }
     }
     fn push(&mut self, phys: u64, count: u64) {
+        if self.count > 0 {
+            let last = &mut self.ranges[self.count - 1];
+            if last.0 + last.1 * 4096 == phys {
+                last.1 += count;
+                return;
+            }
+        }
         if self.count < self.ranges.len() {
             self.ranges[self.count] = (phys, count);
             self.count += 1;
@@ -21262,6 +21271,73 @@ fn init_desktop_slint() -> ! {
                             comp.focused = Some(slot);
                             comp.raise_to_top(slot);
                         }
+                    } else if ly >= 0 && ly < 36 && lx >= sw.saturating_sub(42) && lx < sw {
+                        // Top-right red [X] close button on any ring-3 surface window:
+                        // deliver input_kind::CLOSE, terminate the owning process (which
+                        // destroys its surface & reclaims frames once with overflow=0),
+                        // repaint the exposed wallpaper region, and clear dock state.
+                        let (owner_pid, ox, oy, ow, oh) = unsafe {
+                            let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                            let s = &mut comp.slots[slot];
+                            let info = (s.owner_pid, s.x, s.y, s.width, s.height);
+                            s.queue.push(win32k::surface::NtosInputEvent {
+                                kind: win32k::surface::input_kind::CLOSE,
+                                x: lx,
+                                y: ly,
+                                code: 0,
+                                modifiers: 0,
+                                char_u32: 0,
+                                wheel_delta: 0,
+                                timestamp_us: m3::qpc_microseconds() as u32,
+                            });
+                            info
+                        };
+                        let pslot_opt = if owner_pid != 0 {
+                            unsafe {
+                                (*core::ptr::addr_of!(m3::PROCESS_TABLE))
+                                    .iter()
+                                    .position(|p| p.pid == owner_pid && p.active && !p.exited)
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(pslot) = pslot_opt {
+                            let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
+                            let _ = nt::ssdt::SysServices::terminate_process(
+                                svc,
+                                m3::proc_slot_to_handle(pslot),
+                                0,
+                            );
+                        } else {
+                            // No live owning process: reclaim the surface slot directly.
+                            unsafe {
+                                let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+                                let s = &mut comp.slots[slot];
+                                if s.phys_base != 0 && s.page_count != 0 {
+                                    let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+                                    let _ = alloc.free_frames(s.phys_base, s.page_count);
+                                }
+                                *s = win32k::surface::SurfaceMeta::empty();
+                                if comp.focused == Some(slot) {
+                                    comp.focused = None;
+                                }
+                            }
+                        }
+                        if owner_pid != 0 && owner_pid == taskmon_pid {
+                            taskmon_pid = 0;
+                            taskmon_drag = None;
+                            taskmon_open_t0_us = 0;
+                            taskmon_first_present_logged = false;
+                            shell.set_monitor_open(false);
+                            shell.set_monitor_min(false);
+                            shell.set_active_win(0);
+                        }
+                        m3::push_desktop_damage(ox, oy, ow, oh);
+                        m3::SURFACE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
+                        shell.request_redraw();
+                        serial::write_str("COMP: closed surface via [X] pid=");
+                        serial::write_u64_dec(owner_pid as u64);
+                        serial::write_str("\n");
                     } else {
                         let _ = m3::route_ps2_mouse(edge.x, edge.y, edge.buttons, prev_btns);
                     }
