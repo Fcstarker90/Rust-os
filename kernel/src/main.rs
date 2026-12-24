@@ -10779,6 +10779,7 @@ fn init_w1_cli_tests() {
         "cmd.exe /c echo WIN-CLI-ECHO-OK && dir C:\\",
     );
     run_real_pe_dll_process("WINETEST", "WINETEST.EXE", "winetest.exe");
+    run_real_pe_dll_process("WINNET", "WINNET.EXE", "winnet.exe");
     serial::write_str("WIN-CLI-PASS: unmodified Wine 10.0 hostname/whoami/cmd verified (0 shims)\n");
 }
 

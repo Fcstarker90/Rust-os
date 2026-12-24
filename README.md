@@ -86,9 +86,10 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 | `hostname.exe` | ✅ **PASS** | Delay-loads `user32.dll` + deps via SSDT 89 (`overflow=0`) |
 | `whoami.exe` | ✅ **PASS** | `secur32.dll` + 7 DLLs (`overflow=0`) |
 | `cmd.exe` | ✅ **PASS (partial `dir`)** | Prints `WIN-CLI-ECHO-OK`, parses `dir C:\` cleanly (`overflow=0`) |
-| `WINETEST.EXE` | ✅ **58 pass / 0 fail / 0 skip** | All 8 suites green under WHPX (`rtlbitmap`, `rtlstr`, `heap`, `virtual`, `file`, `path`, `sync`, `reg`, `overflow=0`) |
+| `WINETEST.EXE` | ✅ **66 pass / 0 fail / 0 skip** | All 9 suites green under WHPX (`rtlbitmap`, `rtlstr`, `heap`, `virtual`, `file`, `path`, `sync`, `reg`, `user32`, `overflow=0`) |
+| `WINNET.EXE` | ✅ **AFD-PASS** (partial TCP) | Wine 10.0 `ws2_32.dll` → SSDT 96 `\Device\Afd`: `WSAStartup`/`socket(UDP,TCP)`/`bind` all pass (`overflow=0`) |
 | `notepad.exe` | 🚧 **WINDOW LIVE** | Real `1026×769` compositor surface live on desktop (`WM_PAINT`/`EDIT` dispatch next) |
-| `regedit.exe` | 🚧 **PARTIAL** | Loads cleanly; hits NULL fnptr call at `0x14000e80a` during runtime `LdrLoadDll` |
+| `regedit.exe` | 🚧 **WINDOW LIVE (partial)** | Loads `comctl32`+`gdi32`+`user32`+`uxtheme`, opens live `480×320` window (reaches `SetupStatusBar`) |
 | `rustyfiles.exe` (107.3 MiB) | 📋 **0 MISSING DLLs** | All 70 imported DLLs satisfied by 60 staged Wine DLLs; runtime bring-up next |
 
 ### Milestone Checklist
@@ -109,7 +110,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 |---|---|---|
 | M0–M15 core OS | ✅ Complete | Higher-half kernel, GDT/IDT/APIC/ACPI, PFN/VMM/pools, scheduler + preemption, OB/SE, SSDT, PE32/PE32+ loader, FAT32 on RAM-disk **and** VirtIO-Blk, CM registry, DHCP/ARP/TCP/UDP over VirtIO-Net |
 | Stage 2 M1–M2 | ✅ Verified | `M1-PASS` + `M2-PASS` (demand paging, SSE, Win64 `PEB`/`TEB`/TLS, genuine Rust `std` PE32+ binary in ring-3) |
-| Stage 3A–3C & W1–W3 | ✅ Verified | Native `ntdll.dll` (205/544) + `win32u.dll` (98/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–96 (`Nt*Event`, `NtDeviceIoControlFile` `\Device\Afd`) + `WINETEST` 58/58 + `WIN-CLI-PASS` |
+| Stage 3A–3C & W1–W3 | ✅ Verified | Native `ntdll.dll` (205/544) + `win32u.dll` (98/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–96 (`Nt*Event`, `NtDeviceIoControlFile` `\Device\Afd`) + `WINETEST` **66/66** + `WINNET-AFD-PASS` + `WIN-CLI-PASS` |
 | Desktop shell & GUI | ✅ Complete | Persistent 1920×1080 graphical desktop (`SLINT: first frame presented` verified via screendump) |
 | GTA III (Phase 2.1) | ✅ Playable | Zero-GDB boot → Liberty City (`state=9`); software D3D8 rasterizer (SSDT 41); 172/172 imports resolve |
 | Phases 2–4 | 📋 Planned | Full Win32/desktop apps, GTA: San Andreas → GTA IV → GTA V, one-click emulation hub (NES/PS1/PS2/ANYPS5), native APK support |
