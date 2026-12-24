@@ -264,7 +264,7 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
     # Slack for the Stage 3A/3B/3C + System32 entries staged below
     # (native ntdll/win32u + Wine 10.0 DLLs + stage test exes), which
     # the tree-based estimate does not count.
-    needed = 2 + bmp_clusters + (1 if go_marker else 0) + m4_clusters + 8192
+    needed = 2 + bmp_clusters + (1 if go_marker else 0) + m4_clusters + 16384
     if game_children is not None:
         wrapped = [(name83("DESKTOP", ""), True, gta3_dir,
                     [(name83("GTA3", ""), True, gta3_dir, game_children)])]
@@ -505,10 +505,29 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "advapi32.dll": ("ADVAPI32", "DLL"),
         "bcrypt.dll": ("BCRYPT", "DLL"),
         "bcryptprimitives.dll": ("BCRYPTPR", "DLL"),
+        "crypt32.dll": ("CRYPT32", "DLL"),
+        "rpcrt4.dll": ("RPCRT4", "DLL"),
+        "combase.dll": ("COMBASE", "DLL"),
+        "comctl32.dll": ("COMCTL32", "DLL"),
+        "ole32.dll": ("OLE32", "DLL"),
+        "oleaut32.dll": ("OLEAUT32", "DLL"),
         "gdi32.dll": ("GDI32", "DLL"),
         "user32.dll": ("USER32", "DLL"),
         "ws2_32.dll": ("WS2_32", "DLL"),
+        "shell32.dll": ("SHELL32", "DLL"),
+        "shlwapi.dll": ("SHLWAPI", "DLL"),
+        "shcore.dll": ("SHCORE", "DLL"),
+        "version.dll": ("VERSION", "DLL"),
+        "psapi.dll": ("PSAPI", "DLL"),
+        "iphlpapi.dll": ("IPHLPAPI", "DLL"),
+        "uxtheme.dll": ("UXTHEME", "DLL"),
+        "dwmapi.dll": ("DWMAPI", "DLL"),
         "userenv.dll": ("USERENV", "DLL"),
+        "imm32.dll": ("IMM32", "DLL"),
+        "winmm.dll": ("WINMM", "DLL"),
+        "msimg32.dll": ("MSIMG32", "DLL"),
+        "pdh.dll": ("PDH", "DLL"),
+        "dxgi.dll": ("DXGI", "DLL"),
     }
     if os.path.isdir(wine_sys32):
         for fn, (stem, ext) in wine_83_map.items():

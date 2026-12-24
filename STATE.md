@@ -899,3 +899,23 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
   - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` (exit 0)
   - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` (exit 0)
 - **Next task:** Commit #2 — Stage 3D full Wine 10.0 `System32` desktop DLL stack + async arbitrary PE32+ `.exe` launcher on live desktop & Terminal (`STAGE3D-EXE-PASS`).
+
+## Commit #2 — Stage 3D Complete (2026-12-24) — Full Wine 10.0 `System32` Desktop Stack + Live Desktop `.exe` Runner (`STAGE3D-EXE-PASS`)
+
+- **Full Wine 10.0 `System32` stack (30 DLLs, 0 shims):**
+  - Extended `tools/stage_wine_dlls.py` and `tools/make_blk.py` (`blk-test.img` 321 MiB) to stage `comctl32`, `ole32`, `combase`, `oleaut32`, `rpcrt4`, `shlwapi`, `shell32`, `shcore`, `ws2_32`, `bcrypt`, `bcryptprimitives`, `crypt32`, `version`, `psapi`, `iphlpapi`, `uxtheme`, `dwmapi`, `userenv`, `imm32`, `winmm`, `msimg32`, `pdh`, `dxgi` + core DLLs.
+  - Audited full Stage 3D import union (`target/wine_audit_3d/`): `492` `ntdll.dll` imports / `386` `win32u.dll` imports.
+  - Rebuilt native `ntdll.dll` (**534 exports**: 170 real + 364 traced stubs) and `win32u.dll` (**390 exports**: 37 real + 353 traced stubs) — zero load-time `DLL-MISSING` across the full desktop DLL stack.
+- **Async arbitrary PE32+ `.exe` launcher on live desktop & Terminal:**
+  - Added `spawn_wine_pe_async` in `kernel/src/main.rs` (isolated CR3, `Box<VmRegionTable>`, `Box<FrameLog>`, `KUSER_SHARED_DATA`, NLS maps, 2-page TEB, `PEB.Ldr`, topological `DllMain`).
+  - Routed `create_user_process` to `spawn_wine_pe_async` for PE32+ `.exe`s (keeping legacy `TASKMON.EXE` until Commit #3) with uppercase FAT32 normalization.
+  - Wired `term_exec` to spawn any `.exe` path typed in Terminal asynchronously.
+  - Fixed Slint `Key::Return` forwarding (`b'\r' => [b'\n', 0, 0, 0]`) so Enter submits in Terminal `TextInput`.
+  - Cleared compositor `SURFACE_COMP` slots on boot-time stage-test teardown so no test windows linger onto the persistent desktop.
+- **Verified live WHPX desktop launch (`target/commit2-boot6.log`, 26 s, `target/final_review/desktop_wine_gui.png`):**
+  - Spotless 1920×1080 Obsidian Glass desktop → clicked **Terminal** → clicked input bar → typed `stage3c.exe` + Enter → printed **`started pid=108`** → unmodified `STAGE3C.EXE` (`user32.dll` + `gdi32.dll` + `win32u.dll` + `ntdll.dll`, 0 shims) appeared live on top of Terminal over the wallpaper and 3-island dock (`BUGCHECK: 0`, `overflow=0: 10`).
+- **CI parity (all 3 jobs exit 0):**
+  - `cargo +nightly-x86_64-pc-windows-gnu test` (exit 0)
+  - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` (exit 0)
+  - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` (exit 0)
+- **Next task:** Commit #3 — Real upstream `File Explorer` (`C:\SYSTEM\EXPLORER.EXE`), rebuild & migrate `Task Monitor` (`C:\SYSTEM\TASKMON.EXE`), rebrand `Snipping Tool` (`C:\SYSTEM\SNIP.EXE`), dock work-area clamp, `C:\` root cleanup, and generic branding audit.

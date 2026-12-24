@@ -4063,7 +4063,11 @@ impl nt::ssdt::SysServices for KernelSysServices {
             .trim_start_matches('/');
         let mut clean_norm = alloc::string::String::with_capacity(clean.len());
         for ch in clean.chars() {
-            clean_norm.push(if ch == '\\' { '/' } else { ch });
+            clean_norm.push(if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_uppercase()
+            });
         }
         let clean = clean_norm.as_str();
         if clean.is_empty() {
@@ -4081,6 +4085,12 @@ impl nt::ssdt::SysServices for KernelSysServices {
             return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
         }
         let proc_name = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
+        // Stage 3D: route PE32+ executables onto the real C:\Windows\System32\
+        // Wine 10.0 DLL stack (zero ldr/src/shim.rs shims). Legacy TASKMON.EXE
+        // migrates in Commit #3.
+        if !proc_name.eq_ignore_ascii_case("TASKMON.EXE") {
+            return spawn_wine_pe_async(clean, proc_name);
+        }
 
         // SAFETY: single-CPU syscall context; allocates isolated CR3,
         // per-process VmRegionTable + FrameLog, and M2_THREADS slot.
@@ -7021,6 +7031,17 @@ fn run_pe32_spike() {
         let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let _ = table.close(mgr, std_handle as u32);
+        // Reclaim any compositor surfaces opened by the stage test so
+        // they never linger onto the persistent desktop.
+        let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+        for slot in comp.slots.iter_mut() {
+            if slot.active {
+                slot.active = false;
+                slot.user_va = 0;
+                slot.queue = win32k::surface::InputQueue::new();
+            }
+        }
+        comp.focused = None;
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let mut freed = 0u64;
         for i in 0..flog.count {
@@ -7255,6 +7276,17 @@ fn run_win32_test() {
         let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let _ = table.close(mgr, std_handle as u32);
+        // Reclaim any compositor surfaces opened by the stage test so
+        // they never linger onto the persistent desktop.
+        let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+        for slot in comp.slots.iter_mut() {
+            if slot.active {
+                slot.active = false;
+                slot.user_va = 0;
+                slot.queue = win32k::surface::InputQueue::new();
+            }
+        }
+        comp.focused = None;
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let mut freed = 0u64;
         for i in 0..flog.count {
@@ -7517,6 +7549,17 @@ fn run_win32_gui_test() {
         let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let _ = table.close(mgr, std_handle as u32);
+        // Reclaim any compositor surfaces opened by the stage test so
+        // they never linger onto the persistent desktop.
+        let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+        for slot in comp.slots.iter_mut() {
+            if slot.active {
+                slot.active = false;
+                slot.user_va = 0;
+                slot.queue = win32k::surface::InputQueue::new();
+            }
+        }
+        comp.focused = None;
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let mut freed = 0u64;
         for i in 0..flog.count {
@@ -7989,6 +8032,17 @@ fn run_gta3_compat(force: bool) {
         let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let _ = table.close(mgr, std_handle as u32);
+        // Reclaim any compositor surfaces opened by the stage test so
+        // they never linger onto the persistent desktop.
+        let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+        for slot in comp.slots.iter_mut() {
+            if slot.active {
+                slot.active = false;
+                slot.user_va = 0;
+                slot.queue = win32k::surface::InputQueue::new();
+            }
+        }
+        comp.focused = None;
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let mut freed = 0u64;
         for i in 0..flog.count {
@@ -9437,6 +9491,17 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
         let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
         let _ = table.close(mgr, std_handle as u32);
+        // Reclaim any compositor surfaces opened by the stage test so
+        // they never linger onto the persistent desktop.
+        let comp = &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP);
+        for slot in comp.slots.iter_mut() {
+            if slot.active {
+                slot.active = false;
+                slot.user_va = 0;
+                slot.queue = win32k::surface::InputQueue::new();
+            }
+        }
+        comp.focused = None;
         let alloc = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
         let mut freed = 0u64;
         for i in 0..flog.count {
@@ -9450,6 +9515,408 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
         serial::write_str(": teardown frames_freed=");
         serial::write_u64_dec(freed);
         serial::write_str(" overflow=0\n");
+    }
+}
+
+/// Stage 3D: Launch any PE32+ `.exe` asynchronously on the live desktop
+/// using the streaming recursive PE32+ loader + real `C:\Windows\System32\`
+/// Wine 10.0 DLL stack (zero `ldr/src/shim.rs` shims).
+fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(u64, u32)> {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use ldr::VaMem as _;
+
+    let exe_bytes = read_fat32_path_vec(fat_path)
+        .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)?;
+    if exe_bytes.len() < 0x100 || &exe_bytes[..2] != b"MZ" {
+        return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+    }
+
+    // SAFETY: single-CPU desktop/syscall context; allocates isolated CR3,
+    // per-process VmRegionTable + FrameLog, and M2_THREADS + PROCESS_TABLE slot.
+    unsafe {
+        let mut tidx_opt = None;
+        for i in 0..M2_MAX_THREADS {
+            if (*core::ptr::addr_of!(M2_THREADS))[i].is_none() {
+                tidx_opt = Some(i);
+                break;
+            }
+        }
+        let tidx = tidx_opt.ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+        let tid = 512 + tidx as u32;
+
+        let mut flog = Box::new(FrameLog::new());
+        let mut regions = Box::new(nt::VmRegionTable::production());
+        let root = alloc_logged_frame(&mut flog)?;
+        let kernel_pml4_phys = hal::cpu::read_cr3();
+        for i in 256..512u64 {
+            let entry = core::ptr::read_volatile(
+                phys_to_va(kernel_pml4_phys + i * 8) as *const u64,
+            );
+            core::ptr::write_volatile(phys_to_va(root + i * 8) as *mut u64, entry);
+        }
+
+        // Map KUSER_SHARED_DATA read-only at 0x7FFE0000.
+        let kusd_phys = alloc_logged_frame(&mut flog)?;
+        let kusd_page = &mut *(phys_to_va(kusd_phys) as *mut [u8; 4096]);
+        let st = (&*core::ptr::addr_of!(FRAME_ALLOCATOR)).stats();
+        ldr::loader::init_kuser_shared_data(
+            kusd_page,
+            st.total_frames as u32,
+            1,
+            1_000_000i64,
+            0x3D10_2026,
+        );
+        let tick_ms = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed).wrapping_mul(10);
+        let ft = filetime_from_parts(2026, 12, 24, 11, 0, 0) as u64;
+        ldr::loader::update_kuser_shared_data_time(kusd_page, tick_ms, tick_ms * 10_000, ft);
+        {
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(
+                &mut IdentityPhysMem,
+                &mut source,
+                ldr::loader::KUSER_SHARED_DATA_VA,
+                kusd_phys,
+                mm::PageFlags(mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX),
+            );
+        }
+
+        // Map Wine 10.0 NLS tables read-only at 0x7FF5_0000_0000..
+        {
+            const NLS_META_VA: u64 = 0x7FF5_00F0_0000;
+            let nls_specs: [(&str, u64, usize); 6] = [
+                ("WINDOWS/SYSTEM32/LOCALE.NLS",  0x7FF5_0000_0000, 0),
+                ("WINDOWS/SYSTEM32/C_1252.NLS",  0x7FF5_0010_0000, 4),
+                ("WINDOWS/SYSTEM32/SORTDEF.NLS", 0x7FF5_0020_0000, 8),
+                ("WINDOWS/SYSTEM32/C_437.NLS",   0x7FF5_0060_0000, 12),
+                ("WINDOWS/SYSTEM32/C_20127.NLS", 0x7FF5_0070_0000, 16),
+                ("WINDOWS/SYSTEM32/L_INTL.NLS",  0x7FF5_0080_0000, 20),
+            ];
+            let meta_phys = alloc_logged_frame(&mut flog)?;
+            let meta_ptr = phys_to_va(meta_phys) as *mut u8;
+            core::ptr::write_bytes(meta_ptr, 0, 4096);
+            let ro_flags = mm::PageFlags(mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX);
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(&mut IdentityPhysMem, &mut source, NLS_META_VA, meta_phys, ro_flags);
+            for (path, base_va, meta_off) in nls_specs {
+                if let Some(bytes) = read_fat32_path_vec(path) {
+                    let len = bytes.len();
+                    let pages = (len + 4095) / 4096;
+                    for p in 0..pages {
+                        if let Ok(phys) = source() {
+                            let dst = phys_to_va(phys) as *mut u8;
+                            core::ptr::write_bytes(dst, 0, 4096);
+                            let src_off = p * 4096;
+                            let copy_n = (len - src_off).min(4096);
+                            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(src_off), dst, copy_n);
+                            let _ = mapper.map(&mut IdentityPhysMem, &mut source, base_va + (p as u64) * 4096, phys, ro_flags);
+                        }
+                    }
+                    core::ptr::write_unaligned(meta_ptr.add(meta_off) as *mut u32, len as u32);
+                }
+            }
+        }
+
+        // Pass 1: recursively load EXE and transitive C:\Windows\System32\ DLLs.
+        struct LoadedMod {
+            norm_name: String,
+            full_name: String,
+            base: u64,
+            entry_va: u64,
+            info: ldr::PeInfo,
+            is_dll: bool,
+            deps: Vec<usize>,
+        }
+        let mut mods: Vec<LoadedMod> = Vec::new();
+        let mut noop_res = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> { Ok(0) };
+
+        let exe_img = load_image_into_with_regions(root, &exe_bytes, &mut noop_res, &mut flog, &mut regions, false)?;
+        let exe_norm = ldr::loader::map_dll_name(proc_norm);
+        let mut exe_full = String::from("C:\\");
+        exe_full.push_str(fat_path);
+        mods.push(LoadedMod {
+            norm_name: exe_norm,
+            full_name: exe_full,
+            base: exe_img.base,
+            entry_va: exe_img.entry_va,
+            info: exe_img.info,
+            is_dll: false,
+            deps: Vec::new(),
+        });
+
+        let mut va_mem = KernelVaMem { mapper: mm::Mapper::new(root) };
+        let mut queue_idx = 0usize;
+        while queue_idx < mods.len() {
+            let cur_base = mods[queue_idx].base;
+            let cur_info = mods[queue_idx].info.clone();
+            let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                .unwrap_or_default();
+            for imp in imps {
+                let target_norm = ldr::loader::map_dll_name(&imp.dll_name);
+                let existing = mods.iter().position(|m| m.norm_name == target_norm);
+                let dep_idx = if let Some(idx) = existing {
+                    idx
+                } else if let Some(dbytes) = find_dll_83(&target_norm) {
+                    match load_image_into_with_regions(root, &dbytes, &mut noop_res, &mut flog, &mut regions, false) {
+                        Ok(dimg) => {
+                            let idx = mods.len();
+                            let mut full = String::from("C:\\Windows\\System32\\");
+                            full.push_str(&target_norm);
+                            serial::write_str("STAGE3D: loaded ");
+                            serial::write_str(&target_norm);
+                            serial::write_str(" base=");
+                            serial::write_u64_hex(dimg.base);
+                            serial::write_str("\n");
+                            mods.push(LoadedMod {
+                                norm_name: target_norm,
+                                full_name: full,
+                                base: dimg.base,
+                                entry_va: dimg.entry_va,
+                                info: dimg.info,
+                                is_dll: true,
+                                deps: Vec::new(),
+                            });
+                            idx
+                        }
+                        Err(_) => continue,
+                    }
+                } else {
+                    serial::write_str("STAGE3D: DLL-MISSING ");
+                    serial::write_str(&target_norm);
+                    serial::write_str("\n");
+                    continue;
+                };
+                if !mods[queue_idx].deps.contains(&dep_idx) {
+                    mods[queue_idx].deps.push(dep_idx);
+                }
+            }
+            queue_idx += 1;
+        }
+
+        // Pass 2: patch every module's IAT (including forwarded exports).
+        for mi in 0..mods.len() {
+            let cur_base = mods[mi].base;
+            let cur_info = mods[mi].info.clone();
+            let cur_name = mods[mi].norm_name.clone();
+            let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                .unwrap_or_default();
+            for imp in imps {
+                let target_dll = ldr::loader::map_dll_name(&imp.dll_name);
+                for entry in imp.entries {
+                    let (iat_rva, sym_opt, ord_opt) = match &entry {
+                        ldr::loader::ImportEntry::ByName { iat_rva, name, .. } => {
+                            (*iat_rva, Some(name.as_str()), None)
+                        }
+                        ldr::loader::ImportEntry::ByOrdinal { iat_rva, ordinal } => {
+                            (*iat_rva, None, Some(*ordinal))
+                        }
+                    };
+                    let resolved = ldr::loader::resolve_export_recursive(
+                        &target_dll,
+                        sym_opt,
+                        ord_opt,
+                        8,
+                        |dll, sym, ord| {
+                            let m = mods.iter().find(|x| x.norm_name == dll)?;
+                            ldr::loader::lookup_export_in_image(&mut va_mem, m.base, &m.info, sym, ord).ok().flatten()
+                        },
+                    );
+                    if let Some(addr) = resolved {
+                        let _ = va_mem.write(cur_base + iat_rva as u64, &addr.to_le_bytes());
+                    } else {
+                        serial::write_str("DLL-MISSING: ");
+                        serial::write_str(&cur_name);
+                        serial::write_str(" -> ");
+                        serial::write_str(&target_dll);
+                        serial::write_str("!");
+                        if let Some(s) = sym_opt {
+                            serial::write_str(s);
+                        } else {
+                            serial::write_str("#ord");
+                        }
+                        serial::write_str("\n");
+                    }
+                }
+            }
+        }
+
+        // Stack, PEB, PEB.Ldr, 2-page TEB, DllMain bootstrap stub.
+        let (stack_base, _) = regions.alloc(None, 0x10_0000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)?;
+        map_new_rw_page(root, stack_base + 0x10_0000 - 0x1000, &mut flog);
+
+        let (peb_va, _) = regions.alloc(None, 0x4000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)?;
+        for p in 0..4u64 {
+            map_new_rw_page(root, peb_va + p * 0x1000, &mut flog);
+        }
+        let ldr_va = peb_va + 0x1000;
+        let params_va = peb_va + 0x2000;
+        let descs: Vec<ldr::loader::LdrModuleDesc<'_>> = mods
+            .iter()
+            .map(|m| ldr::loader::LdrModuleDesc {
+                dll_base: m.base,
+                entry_point: m.entry_va,
+                size_of_image: m.info.size_of_image,
+                tls_index: 0,
+                full_name: m.full_name.as_str(),
+                base_name: m.norm_name.as_str(),
+            })
+            .collect();
+        let _ = ldr::loader::write_peb_ldr_data(&mut va_mem, ldr_va, &descs);
+        let std_handle = M2_STD_HANDLE.load(core::sync::atomic::Ordering::Relaxed);
+        let _ = va_mem.write(peb_va + 0x10, &exe_img.base.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x18, &ldr_va.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x20, &params_va.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0x30, &1u64.to_le_bytes());
+        let _ = va_mem.write(peb_va + 0xB8, &1u32.to_le_bytes());
+        let tls_bm_va = peb_va + 0x3000;
+        let _ = va_mem.write(peb_va + 0x78, &tls_bm_va.to_le_bytes());
+        let _ = va_mem.write(tls_bm_va + 0x00, &64u32.to_le_bytes());
+        let _ = va_mem.write(tls_bm_va + 0x08, &(peb_va + 0x80).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x00, &0xF8u32.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x04, &0x1000u32.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x20, &std_handle.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x28, &std_handle.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x30, &std_handle.to_le_bytes());
+        let str_va = peb_va + 0x3100;
+        let env_va = peb_va + 0x3600;
+        let put_w = |off: u64, s: &str, mem: &mut KernelVaMem| -> u16 {
+            let mut buf = Vec::with_capacity(s.len() * 2 + 2);
+            for u in s.encode_utf16() {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            let blen = buf.len() as u16;
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            let _ = mem.write(str_va + off, &buf);
+            blen
+        };
+        let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
+        let img_len = put_w(0x40, proc_norm, &mut va_mem);
+        let cmd_len = put_w(0x100, proc_norm, &mut va_mem);
+        let _ = va_mem.write(params_va + 0x38, &cwd_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x3A, &(cwd_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x40, &(str_va + 0x00).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x60, &img_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x62, &(img_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x68, &(str_va + 0x40).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x70, &cmd_len.to_le_bytes());
+        let _ = va_mem.write(params_va + 0x72, &(cmd_len + 2).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x78, &(str_va + 0x100).to_le_bytes());
+        let _ = va_mem.write(params_va + 0x80, &env_va.to_le_bytes());
+
+        let (teb_va, _) = regions.alloc(None, 0x2000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_READWRITE)?;
+        map_new_rw_page(root, teb_va, &mut flog);
+        map_new_rw_page(root, teb_va + 0x1000, &mut flog);
+        let parent_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
+        let (pslot, pid) = m3::register_process(
+            proc_norm,
+            parent_pid,
+            root,
+            peb_va,
+            filetime_from_parts(2026, 12, 24, 11, 0, 0),
+            tid,
+            flog.count as u64,
+        )
+        .ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+        let _ = va_mem.write(teb_va + 0x08, &(stack_base + 0x10_0000).to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x10, &stack_base.to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x30, &teb_va.to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x40, &(pid as u64).to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x48, &(tid as u64).to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x58, &(teb_va + 0x558).to_le_bytes());
+        let _ = va_mem.write(teb_va + 0x60, &peb_va.to_le_bytes());
+
+        let (stub_va, _) = regions.alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE | nt::vm::alloc_type::MEM_COMMIT, nt::vm::protect::PAGE_EXECUTE_READ)?;
+        let stub_phys = alloc_logged_frame(&mut flog)?;
+        core::ptr::write_bytes(phys_to_va(stub_phys) as *mut u8, 0, 4096);
+        {
+            let mapper = mm::Mapper::new(root);
+            let mut source = || alloc_logged_frame(&mut flog);
+            let _ = mapper.map(&mut IdentityPhysMem, &mut source, stub_va, stub_phys, mm::PageFlags::user_code());
+        }
+        let dep_lists: Vec<Vec<usize>> = mods.iter().map(|m| m.deps.clone()).collect();
+        let init_order = ldr::loader::topological_init_order(&dep_lists);
+        let mut sc: Vec<u8> = Vec::with_capacity(256);
+        sc.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        for &mi in &init_order {
+            if !mods[mi].is_dll || mods[mi].entry_va == 0 {
+                continue;
+            }
+            sc.extend_from_slice(&[0x48, 0xB9]);
+            sc.extend_from_slice(&mods[mi].base.to_le_bytes());
+            sc.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]);
+            sc.extend_from_slice(&[0x4D, 0x31, 0xC0]);
+            sc.extend_from_slice(&[0x48, 0xB8]);
+            sc.extend_from_slice(&mods[mi].entry_va.to_le_bytes());
+            sc.extend_from_slice(&[0xFF, 0xD0]);
+        }
+        sc.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+        sc.extend_from_slice(&[0x48, 0xB8]);
+        sc.extend_from_slice(&exe_img.entry_va.to_le_bytes());
+        sc.extend_from_slice(&[0xFF, 0xE0]);
+        core::ptr::copy_nonoverlapping(sc.as_ptr(), phys_to_va(stub_phys) as *mut u8, sc.len());
+
+        let start_slot = &mut (*core::ptr::addr_of_mut!(M2_THREAD_STARTS))[tidx];
+        *start_slot = UserStartInfo {
+            entry_va: stub_va,
+            stack_top_va: (stack_base + 0x10_0000 - 0x40) & !0xF,
+            cr3: root,
+            teb_va,
+            arg: 0,
+        };
+        let process = &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
+        let kstack = core::slice::from_raw_parts_mut(
+            (*core::ptr::addr_of_mut!(M2_THREAD_STACKS))[tidx].0.as_mut_ptr(),
+            16 * 1024,
+        );
+        let thread = ps::Thread::create_kernel_thread(
+            ke::ThreadId(tid),
+            process,
+            16,
+            user_entry_trampoline as *const core::ffi::c_void as u64,
+            start_slot as *const UserStartInfo as u64,
+            kstack,
+        )?;
+        (*core::ptr::addr_of_mut!(PROC_VM_REGIONS))[pslot] = Some(regions);
+        (*core::ptr::addr_of_mut!(PROC_FRAME_LOGS))[pslot] = Some(flog);
+        ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
+        M2_PEB_VA.store(peb_va, core::sync::atomic::Ordering::Release);
+        if let Some(nt_m) = mods.iter().find(|m| m.norm_name.eq_ignore_ascii_case("ntdll.dll")) {
+            if let Ok(Some(exit_va)) = ldr::find_export(
+                &mut va_mem,
+                nt_m.base,
+                nt_m.info.directories[ldr::pe::img::DIRECTORY_EXPORT],
+                "RtlExitUserThread",
+            ) {
+                M2_EXIT_THREAD_VA.store(exit_va, core::sync::atomic::Ordering::Release);
+            }
+        }
+        let slot_ref = &mut (*core::ptr::addr_of_mut!(M2_THREADS))[tidx];
+        *slot_ref = Some(thread);
+        let tref = slot_ref.as_mut().unwrap();
+        tref.pin_fpu_state();
+        tref.context.cr3 = root;
+        tref.context.fs_base = teb_va;
+        tref.context.gs_base = teb_va;
+        tref.context.kernel_gs_base = nt::entry::cpu_area_va();
+        tref.context.syscall_stack_top =
+            core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(M2_SYSCALL_STACKS))[tidx]) as u64
+                + 64 * 1024;
+        (*core::ptr::addr_of_mut!(M2_SUSPEND_COUNT))[tidx] = 0;
+        (*core::ptr::addr_of_mut!(M2_EXITED))[tidx] = false;
+        (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
+        let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
+        let _ = sched.add_thread(ke::ThreadId(tid), 16, true);
+        serial::write_str("STAGE3D: spawned async ");
+        serial::write_str(proc_norm);
+        serial::write_str(" pid=");
+        serial::write_u64_dec(pid as u64);
+        serial::write_str(" tid=");
+        serial::write_u64_dec(tid as u64);
+        serial::write_str("\n");
+        Ok((m3::proc_slot_to_handle(pslot), pid))
     }
 }
 
@@ -15836,7 +16303,39 @@ fn term_exec(
                 push_cline(lines, lens, count, &buf[..bn]);
             }
         }
-        _ => push_cline(lines, lens, count, b"unknown command (try help)"),
+        _ => {
+            // Stage 3D: allow typing any PE32+ .exe path directly in Terminal.
+            if cmd.len() >= 4
+                && cmd[cmd.len() - 4..].eq_ignore_ascii_case(b".exe")
+            {
+                // SAFETY: single-CPU desktop loop.
+                let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
+                match nt::ssdt::SysServices::create_user_process(svc, cmd, rest, 0) {
+                    Ok((_h, pid)) => {
+                        let mut buf = [0u8; 56];
+                        let mut bn = 0usize;
+                        for &c in b"started pid=" {
+                            buf[bn] = c;
+                            bn += 1;
+                        }
+                        bn += fmt_dec_into(&mut buf[bn..], pid as u64);
+                        push_cline(lines, lens, count, &buf[..bn]);
+                    }
+                    Err(st) => {
+                        let mut buf = [0u8; 56];
+                        let mut bn = 0usize;
+                        for &c in b"launch failed: " {
+                            buf[bn] = c;
+                            bn += 1;
+                        }
+                        bn += fmt_dec_into(&mut buf[bn..], st.to_u32() as u64);
+                        push_cline(lines, lens, count, &buf[..bn]);
+                    }
+                }
+            } else {
+                push_cline(lines, lens, count, b"unknown command (try help)");
+            }
+        }
     }
 }
 
@@ -19313,7 +19812,7 @@ fn init_desktop_slint() -> ! {
             KEY_RING_HEAD.store((head + 1) % 128, core::sync::atomic::Ordering::Release);
             let text: [u8; 4] = match c {
                 0x08 => [0x08, 0, 0, 0],
-                b'\r' => [b'\r', 0, 0, 0],
+                b'\r' => [b'\n', 0, 0, 0],
                 b'\t' => [b'\t', 0, 0, 0],
                 0x1B => [0x1B, 0, 0, 0],
                 0x20..=0x7E => [c, 0, 0, 0],

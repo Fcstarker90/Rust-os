@@ -54,18 +54,22 @@ def main():
     sys32 = os.path.join(out_dir, "system32")
     os.makedirs(sys32, exist_ok=True)
 
-    audit_path = os.path.join(repo, "target", "wine_audit_3c", "win32u_3c.txt")
+    audit_paths = [
+        os.path.join(repo, "target", "wine_audit_3c", "win32u_3c.txt"),
+        os.path.join(repo, "target", "wine_audit_3d", "win32u_3d.txt"),
+    ]
     extra_stubs = []
     seen = set(REAL_EXPORTS)
-    if os.path.isfile(audit_path):
-        for line in open(audit_path, encoding="utf-8"):
-            sym = line.strip()
-            if not sym or sym in seen:
-                continue
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym):
-                continue
-            seen.add(sym)
-            extra_stubs.append(sym)
+    for audit_path in audit_paths:
+        if os.path.isfile(audit_path):
+            for line in open(audit_path, encoding="utf-8"):
+                sym = line.strip()
+                if not sym or sym in seen:
+                    continue
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym):
+                    continue
+                seen.add(sym)
+                extra_stubs.append(sym)
 
     stubs_c = os.path.join(out_dir, "win32u_stubs.c")
     with open(stubs_c, "w", encoding="utf-8") as f:

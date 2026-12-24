@@ -90,6 +90,7 @@ def main():
     union_paths = [
         os.path.join(repo, "target", "wine_audit", "ntdll_union.txt"),
         os.path.join(repo, "target", "wine_audit_3c", "ntdll_3c.txt"),
+        os.path.join(repo, "target", "wine_audit_3d", "ntdll_3d.txt"),
     ]
     extra_stubs = []
     seen = set(REAL_EXPORTS)
