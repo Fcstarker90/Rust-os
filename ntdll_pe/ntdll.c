@@ -14,6 +14,7 @@ typedef signed long long   int64_t;
 typedef int32_t            NTSTATUS;
 typedef uint64_t           HANDLE;
 typedef uint64_t           SIZE_T;
+typedef uint64_t           uintptr_t;
 typedef uint16_t           WCHAR;
 typedef uint8_t            BOOLEAN;
 
@@ -2129,17 +2130,29 @@ NTSTATUS NtQueryKey(HANDLE h, uint32_t cls, void *info, uint32_t len, uint32_t *
     return (NTSTATUS)raw_syscall6(SSDT_QUERY_KEY, h, cls, (uint64_t)info, len, (uint64_t)res, 0);
 }
 
-/* DefWindowProcW/A forwarders (user32.dll -> ntdll.dll). Default
- * window handling: return 0 (no special processing for the
- * messages exercised by the Stage 3C GUI test; real default
- * handling lives in win32u.dll's NtUserMessageCall dispatch). */
+/* DefWindowProcW/A forwarders (user32.dll -> ntdll.dll). Wine's user32
+ * fixes these up to call the client pfn table registered via
+ * RtlInitializeNtUserPfn (NTUSER_WNDPROC_DEFWND = index 4). Dispatch to
+ * user32's internal DefWindowProcW/A, which forwards to win32u.dll's
+ * NtUserMessageCall(NtUserDefWindowProc). */
+static void *g_pfn_a, *g_pfn_w, *g_pfn_workers;
+static uint32_t g_pfn_len_a, g_pfn_len_w, g_pfn_len_workers;
+
+typedef int64_t (*ntuser_client_proc_t)(uint64_t, uint32_t, uint64_t, int64_t);
+static int64_t call_registered_defwnd(const uint64_t *table, uint32_t bytes,
+                                      uint64_t hwnd, uint32_t msg,
+                                      uint64_t wp, int64_t lp) {
+    if (table && bytes >= 5 * sizeof(uint64_t)) {
+        ntuser_client_proc_t p = (ntuser_client_proc_t)(uintptr_t)table[4];
+        if (p) return p(hwnd, msg, wp, lp);
+    }
+    return (msg == 0x0081) ? 1 : 0; /* WM_NCCREATE */
+}
 int64_t NtdllDefWindowProc_W(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-    (void)hwnd; (void)msg; (void)wp; (void)lp;
-    return 0;
+    return call_registered_defwnd(g_pfn_w, g_pfn_len_w, hwnd, msg, wp, lp);
 }
 int64_t NtdllDefWindowProc_A(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-    (void)hwnd; (void)msg; (void)wp; (void)lp;
-    return 0;
+    return call_registered_defwnd(g_pfn_a, g_pfn_len_a, hwnd, msg, wp, lp);
 }
 
 NTSTATUS RtlOpenCurrentUser(uint32_t access, HANDLE *out) {
@@ -2622,9 +2635,6 @@ NTSTATUS RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, 
     dst->Length = (uint16_t)(n * 2);
     return STATUS_SUCCESS;
 }
-
-static void *g_pfn_a, *g_pfn_w, *g_pfn_workers;
-static uint32_t g_pfn_len_a, g_pfn_len_w, g_pfn_len_workers;
 
 NTSTATUS RtlInitializeNtUserPfn(void *a, uint32_t la, void *w, uint32_t lw, void *wk, uint32_t lwk) {
     g_pfn_a = a; g_pfn_len_a = la;

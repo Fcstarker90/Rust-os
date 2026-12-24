@@ -127,7 +127,7 @@ impl SockAddrIn {
         ip.copy_from_slice(&bytes[4..8]);
         Ok(Self {
             family,
-            port_be: u16::from_be_bytes([bytes[2], bytes[3]]),
+            port_be: u16::from_le_bytes([bytes[2], bytes[3]]),
             ip,
             zero: [0; 8],
         })
@@ -136,7 +136,7 @@ impl SockAddrIn {
     pub fn to_bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0..2].copy_from_slice(&self.family.to_le_bytes());
-        out[2..4].copy_from_slice(&self.port_be.to_be_bytes());
+        out[2..4].copy_from_slice(&self.port_be.to_le_bytes());
         out[4..8].copy_from_slice(&self.ip);
         out
     }
@@ -348,6 +348,8 @@ mod tests {
     fn sockaddr_roundtrip_and_validation() {
         let addr = SockAddrIn::new([10, 0, 0, 2], 8080);
         let bytes = addr.to_bytes();
+        // Wire bytes[2..4] must be network byte order (big-endian): 8080 == 0x1F90.
+        assert_eq!(&bytes[2..4], &[0x1F, 0x90]);
         let parsed = SockAddrIn::parse(&bytes, 16).unwrap();
         assert_eq!(parsed, addr);
         assert_eq!(parsed.port(), 8080);

@@ -93,6 +93,48 @@ def _dhcp_reply(req: bytes, msg_type: int, guest_mac: bytes) -> bytes:
     return b"\x08\x00" + ip + udp
 
 
+def _ipv4_udp_reply(src_ip: bytes, src_port: int, dst_ip: bytes, dst_port: int, payload: bytes) -> bytes:
+    udp_len = 8 + len(payload)
+    udp = struct.pack(">HHHH", src_port, dst_port, udp_len, 0) + payload
+    ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + udp_len, 2, 0x4000, 64, 17, 0)
+    ip += src_ip + dst_ip
+    ip = ip[:10] + struct.pack(">H", _cksum(ip)) + ip[12:]
+    return b"\x08\x00" + ip + udp
+
+
+def _tcp_reply(src_ip: bytes, src_port: int, dst_ip: bytes, dst_port: int,
+               seq: int, ack: int, flags: int, payload: bytes = b"") -> bytes:
+    tcp = struct.pack(">HHLLBBHHH", src_port, dst_port, seq, ack, (5 << 4), flags, 65535, 0, 0) + payload
+    pseudo = src_ip + dst_ip + struct.pack(">BBH", 0, 6, len(tcp))
+    csum = _cksum(pseudo + tcp)
+    tcp = tcp[:16] + struct.pack(">H", csum) + tcp[18:]
+    ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(tcp), 3, 0x4000, 64, 6, 0)
+    ip += src_ip + dst_ip
+    ip = ip[:10] + struct.pack(">H", _cksum(ip)) + ip[12:]
+    return b"\x08\x00" + ip + tcp
+
+
+def _dns_reply(query: bytes, answer_ip: bytes) -> bytes | None:
+    if len(query) < 12:
+        return None
+    txid = query[0:2]
+    # Walk QNAME from offset 12
+    pos = 12
+    while pos < len(query):
+        ln = query[pos]
+        pos += 1
+        if ln == 0:
+            break
+        pos += ln
+    if pos + 4 > len(query):
+        return None
+    qend = pos + 4
+    hdr = txid + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+    qsec = query[12:qend]
+    ans = struct.pack(">HHHLH", 0xC00C, 1, 1, 60, 4) + answer_ip
+    return hdr + qsec + ans
+
+
 def _net_peer(stop: threading.Event):
     conn = None
     while not stop.is_set():
@@ -105,6 +147,7 @@ def _net_peer(stop: threading.Event):
         return
     conn.settimeout(None)
     f = conn.makefile("rb")
+    tcp_seq = 1000
     try:
         while not stop.is_set():
             hdr = f.read(4)
@@ -117,27 +160,63 @@ def _net_peer(stop: threading.Event):
             if n >= 30 and frame[0:2] == b"\x08\x06" and frame[8:10] == b"\x00\x01":
                 spa = frame[16:20]
                 tha_mac = frame[10:16]
+                tpa = frame[26:30]
                 reply = (
                     b"\x08\x06"
                     + b"\x00\x01\x08\x00\x06\x04\x00\x02"
                     + PEER_MAC
-                    + PEER_IP
+                    + tpa
                     + tha_mac
                     + spa
                 )
                 conn.sendall(struct.pack(">I", len(reply)) + reply)
             elif n >= 42 and frame[0:2] == b"\x08\x00" and frame[2] == 0x45 and frame[11] == 17:
+                src_ip = frame[14:18]
+                dst_ip = frame[18:22]
                 udp = frame[2 + 20:]  # stripped: ethertype(2) + IP(20) + UDP
-                if len(udp) >= 8 + 240 and int.from_bytes(udp[2:4], "big") == 67:
-                    dhcp = udp[8:]
-                    if len(dhcp) >= 243 and dhcp[242] == 1:
-                        guest_mac = dhcp[28:34]
-                        reply = _dhcp_reply(dhcp, 2, guest_mac)
-                        conn.sendall(struct.pack(">I", len(reply)) + reply)
-                    elif len(dhcp) >= 243 and dhcp[242] == 3:
-                        guest_mac = dhcp[28:34]
-                        reply = _dhcp_reply(dhcp, 5, guest_mac)
-                        conn.sendall(struct.pack(">I", len(reply)) + reply)
+                if len(udp) >= 8:
+                    src_port, dst_port = struct.unpack(">HH", udp[0:4])
+                    if len(udp) >= 8 + 240 and dst_port == 67:
+                        dhcp = udp[8:]
+                        if len(dhcp) >= 243 and dhcp[242] == 1:
+                            guest_mac = dhcp[28:34]
+                            reply = _dhcp_reply(dhcp, 2, guest_mac)
+                            conn.sendall(struct.pack(">I", len(reply)) + reply)
+                        elif len(dhcp) >= 243 and dhcp[242] == 3:
+                            guest_mac = dhcp[28:34]
+                            reply = _dhcp_reply(dhcp, 5, guest_mac)
+                            conn.sendall(struct.pack(">I", len(reply)) + reply)
+                    elif dst_port == 53:
+                        dns_q = udp[8:]
+                        ans = _dns_reply(dns_q, PEER_IP)
+                        if ans is not None:
+                            reply = _ipv4_udp_reply(dst_ip, 53, src_ip, src_port, ans)
+                            conn.sendall(struct.pack(">I", len(reply)) + reply)
+            elif n >= 42 and frame[0:2] == b"\x08\x00" and frame[2] == 0x45 and frame[11] == 6:
+                src_ip = frame[14:18]
+                dst_ip = frame[18:22]
+                tcp = frame[2 + 20:]
+                if len(tcp) >= 20:
+                    src_port, dst_port, seq, ack, data_off_res, flags = struct.unpack(">HHLLBB", tcp[0:14])
+                    hdr_len = ((data_off_res >> 4) & 0xF) * 4
+                    payload = tcp[hdr_len:]
+                    if dst_port == 80:
+                        if flags & 0x02:  # SYN
+                            tcp_seq = 1000
+                            reply = _tcp_reply(dst_ip, 80, src_ip, src_port, tcp_seq, seq + 1, 0x12)
+                            tcp_seq += 1
+                            conn.sendall(struct.pack(">I", len(reply)) + reply)
+                        elif len(payload) > 0:
+                            body = b"HTTP/1.0 200 OK\r\nContent-Length: 14\r\n\r\nHello Rust-OS!"
+                            ack_pkt = _tcp_reply(dst_ip, 80, src_ip, src_port, tcp_seq, seq + len(payload), 0x10)
+                            conn.sendall(struct.pack(">I", len(ack_pkt)) + ack_pkt)
+                            data_pkt = _tcp_reply(dst_ip, 80, src_ip, src_port, tcp_seq, seq + len(payload), 0x18, body)
+                            tcp_seq += len(body)
+                            conn.sendall(struct.pack(">I", len(data_pkt)) + data_pkt)
+                        elif flags & 0x01:  # FIN
+                            reply = _tcp_reply(dst_ip, 80, src_ip, src_port, tcp_seq, seq + 1, 0x11)
+                            tcp_seq += 1
+                            conn.sendall(struct.pack(">I", len(reply)) + reply)
     except (OSError, ValueError):
         return
     finally:

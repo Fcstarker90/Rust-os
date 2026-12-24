@@ -2695,7 +2695,7 @@ fn handle_device_io_control_file(request: &SysRequest, services: &mut dyn SysSer
                 }
             }
             if out_info_ptr != 0 {
-                let _ = crate::probe::write_user_value(services.user_mem(), out_info_ptr, n as u64);
+                let _ = crate::probe::write_user_value(services.user_mem(), out_info_ptr, written as u64);
             }
             NtStatus::SUCCESS
         }

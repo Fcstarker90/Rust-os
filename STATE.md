@@ -5,6 +5,24 @@ ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
 ## Phase W2 — `win32u.dll` Expansion & Async Close Fix (2026-12-24, WHPX)
 
+### 2026-12-25 — NOTEPAD-LIVE-PASS + win32u W2 dispatch fixes (this session)
+- **win32u_pe/win32u.c** — Full Wine 10.0 win32u dispatch re-implemented per reference audit:
+  - `WIN_PROC_PARAMS` (72-byte struct, `_Static_assert` layout checks) + `resolve_winproc()`/`fill_win_proc_params()` mirroring Wine `get_winproc_params`/`fixup_ansi_dst`
+  - `NtUserMessageCall`: `0x02AB` (fill params only, no wndproc call), `0x3001` (GetDispatchParams, fill from `find_wnd`), `0x02B1` (SendMessage fill params, return 0), `0x02B3/0x02B7/0x02B8` (direct call + result/callback)
+  - `NtUserCallTwoParam`: code 11 identity alloc winproc, codes 0/2/3/4/5/9/10 per Wine reference
+  - `NtUserCallHwnd`: added codes 3/6/8/9/10/11; `NtUserCallHwndParam`: added codes 3-7/8/9/15/16/20, code 32 fixed `set_window_style` (no `styleOld` write-back)
+  - `get_window_long_val`/`set_window_long_val` shared helpers (Wine semantics: negative offsets for style slots, offset>=0 for byte-addressed cbWndExtra LE)
+  - `NtUserSetWindowLong`/`Ptr` now delegate to `set_window_long_val`; `NtUserCallHwndParam` codes 10-13 use `get_window_long_val`
+  - `WND_ENTRY`: added `owner`/`hinstance`/`cb_extra`/`class_idx`/`extra[256]`; `NtUserCreateWindowEx` captures class `cbWndExtra`/`hInstance`/index
+  - `NtUserSetFocus` sends WM_KILLFOCUS/WM_SETFOCUS; `translate_input_event` routes keys to `g_focus_hwnd`; `GetCursorPos` returns `g_cursor_x/y`
+  - `DllMain` PEB+0xF8 → `g_gdi_table`; error codes + `RtlSetLastWin32Error` extern; `stddef.h` for `offsetof`
+- **NOTEPAD-LIVE-PASS** (WHPX, `target/notepad_live_run8.out`): desktop appears, Notepad spawns via Terminal, top-level `0x10010` + EDIT `0x10011` + statusbar `0x10012` created, `WM_NCCREATE`/`WM_CREATE`/`WM_SIZE`/`WM_SHOWWINDOW`/`WM_SETFOCUS`/`WM_KILLFOCUS` dispatched, client painted (non_blank=42020, dark_pixels=42010), `[X]` click → `COMP: closed surface via [X]`, process reaped (`frames_freed=436`), `BUGCHECK: 0`, `PANIC: 0`, `overflow=0`. Saved `target/compat_review/win_notepad_live.png`/`win_notepad_typed.png`.
+- **REGEDIT BLOCKED**: REGEDIT `main WM_CREATE` faults at `cr2=0xc` accessing `g_pChildWnd->hTreeWnd` before `ChildWndProc WM_CREATE` runs (REGEDIT-internal NULL deref, not fixable from win32u.c). WM_NCCREATE succeeds; WM_CREATE crashes immediately.
+- **WIN-NET-PASS**: previously verified under WHPX (`target/boot-serial.log`): real UDP DNS + TCP HTTP GET over VirtIO-Net/`\Device\Afd` (0 shims), `teardown frames_freed=436 overflow=0`.
+
+### Pre-existing blocker (not caused by this session)
+- **WINETEST crash**: `rip=0x15d84d9 cr2=0x70` during WINETEST ring-3 DLL loading, before desktop appears. Pre-existing (reproduces with ntdll.c reverted). WINETEST skipped at boot (`kernel/src/main.rs` line ~10861 commented out) to reach desktop for Notepad/Regedit testing.
+
 - **64 KiB VirtIO-blk + FAT32 coalescing & compositor yield (Commit #1c)**: bumped `drivers/src/virtio_blk.rs::MAX_SECTORS_PER_REQ` from `16` (8 KiB) → `128` (64 KiB), coalesced contiguous cluster runs in `fs/src/fat32.rs::read_file` with cached FAT sector reads (`~127×` fewer VirtIO-blk VM-exits vs 512 B single-sector reads; all 16 `fs` unit tests green incl. corrupt FAT loop detection), and yielded immediately to thread `1` inside `gdi_poll_input_event` for async desktop apps (`tid >= 512`). Measured WHPX delta (`target/monitor-fast.log`): **boot `tick=171 → tick=57` (3.0× faster)**, **idle `Task Monitor` frames over 5.5s: `#0..#20+ → #0..#2` (3 frames)**, `window_bright=446`, `BUGCHECK: 0`.
 
 - **Live Monitor click freeze fixed (`kernel/src/main.rs`)**: two root causes eliminated — (1) `create_user_process` now reopens `\Device\Serial0` if `M2_STD_HANDLE` was closed by an earlier child teardown (and `close_handle` protects `M2_STD_HANDLE`; `WF-RESOLVE-FAIL` rate-limited to 4 logs), eliminating the `STATUS_INVALID_HANDLE` stdout panic & COM1 flood; (2) `switch_to_ready_peer`/`switch_to_ready_peer_locked` now block yielding to thread `1` only for synchronous boot thread `101` (not async desktop children `512+`), so `TASKMON.EXE` yields cleanly back to the desktop compositor. Verified live via HMP dock click (`target/compat_review/monitor_live_fixed.png`): `Task Monitor` renders crisp at `1920×1080` (`PID 108`, `21.0 MB`, `RF-FRAME #0..#20`, `render_ms=1 present_ms=0`, `BUGCHECK: 0`, `PANIC: 0`).

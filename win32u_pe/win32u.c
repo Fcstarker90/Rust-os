@@ -10,6 +10,7 @@
  * CF_UNICODETEXT clipboard, and crisp titlebar + immediate X close teardown.
  */
 #include <stdint.h>
+#include <stddef.h>
 
 typedef int32_t  NTSTATUS;
 typedef uint32_t DWORD;
@@ -29,10 +30,18 @@ typedef uint64_t SIZE_T;
 
 #define STATUS_SUCCESS           ((NTSTATUS)0x00000000)
 #define STATUS_NOT_IMPLEMENTED   ((NTSTATUS)0xC0000002)
-#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#define STATUS_INVALID_PARAMETER   ((NTSTATUS)0xC000000D)
 #define TRUE  1
 #define FALSE 0
 #define NULL  ((void *)0)
+
+/* Win32 error codes (per winerror.h) used by get/set_window_long* paths. */
+#define ERROR_INVALID_WINDOW_HANDLE 1400
+#define ERROR_INVALID_INDEX         1410
+#define ERROR_MESSAGE_SYNC_ONLY     1150
+#define ERROR_INVALID_PARAMETER      87
+
+void RtlSetLastWin32Error(uint32_t err);
 
 /* Window styles */
 #define WS_CHILD   0x40000000u
@@ -69,6 +78,7 @@ typedef uint64_t SIZE_T;
 #define SSDT_GDI_POLL_INPUT       70
 #define SSDT_GDI_CAPTURE_SCREEN   71
 #define SSDT_GDI_INJECT_INPUT     72
+#define SSDT_DEBUG_TRACE_STUB     73
 
 extern void ntdll_log_missing(const char *imp, const char *dll, const char *sym);
 
@@ -94,6 +104,30 @@ __asm__(
     "add $0x48, %rsp\n"
     "ret\n"
 );
+
+static void w32_log3(const char *tag, uint64_t a, uint64_t b, uint64_t c) {
+    char buf[128];
+    int p = 0;
+    const char *px = "W32:";
+    for (int i = 0; px[i] && p < 120; i++) buf[p++] = px[i];
+    for (int i = 0; tag[i] && p < 120; i++) buf[p++] = tag[i];
+    uint64_t vals[3] = { a, b, c };
+    static const char hx[] = "0123456789abcdef";
+    for (int v = 0; v < 3; v++) {
+        if (p < 110) buf[p++] = ' ';
+        if (p < 110) buf[p++] = '0';
+        if (p < 110) buf[p++] = 'x';
+        int started = 0;
+        for (int sh = 60; sh >= 0; sh -= 4) {
+            uint8_t d = (uint8_t)((vals[v] >> sh) & 0xFu);
+            if (d || started || sh == 0) {
+                started = 1;
+                if (p < 126) buf[p++] = hx[d];
+            }
+        }
+    }
+    raw_syscall6(SSDT_DEBUG_TRACE_STUB, (uint64_t)(uintptr_t)buf, (uint64_t)p, 0, 0, 0, 0);
+}
 
 typedef struct _UNICODE_STRING {
     uint16_t Length;
@@ -250,21 +284,49 @@ static uint32_t argb_to_colorref(uint32_t argb) {
  * Multi-HWND window tree (top-level compositor surface + child windows)
  * ------------------------------------------------------------------------- */
 #define MAX_HWNDS 64
+#define MAX_WIN_PROPS 32
+typedef struct _WIN_PROP {
+    int      used;
+    int      is_atom;
+    uint16_t atom;
+    WCHAR    name[64];
+    uint64_t value;
+} WIN_PROP;
+/* Window extra memory (cbWndExtra) lives at a flat LE-addressed offset, per
+ * Wine win32u get_window_long_size / set_window_long (.ref/wine-10.0/dlls/win32u/window.c). */
+#define MAX_WIN_EXTRA 256
+static uint16_t mem_read_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t mem_read_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint64_t mem_read_le64(const uint8_t *p) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i); return v;
+}
+static void mem_write_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF); }
+static void mem_write_le32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF); p[2] = (uint8_t)((v >> 16) & 0xFF); p[3] = (uint8_t)((v >> 24) & 0xFF); }
+static void mem_write_le64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (8 * i)) & 0xFF); }
+
 typedef struct _WND_ENTRY {
     int      used;
     HWND     hwnd;
     HWND     parent;
+    HWND     owner;            /* GWLP_HWNDPARENT for top-level */
     uint32_t style;
     uint32_t ex_style;
     int32_t  x, y, w, h;
     uint64_t wndproc;
-    int64_t  user_data;
-    uint64_t id_or_menu;
+    int64_t  user_data;        /* GWLP_USERDATA */
+    uint64_t id_or_menu;       /* GWLP_ID */
     int      visible;
     int      enabled;
+    uint32_t cb_extra;         /* cbWndExtra (bytes) */
+    uint64_t hinstance;        /* GWLP_HINSTANCE */
+    int      class_idx;        /* index into g_classes, -1 if none */
+    uint8_t  extra[MAX_WIN_EXTRA]; /* byte-addressed window extra memory */
     WCHAR    text[64];
     uint16_t text_len;
+    WIN_PROP props[MAX_WIN_PROPS];
 } WND_ENTRY;
+
+static WND_ENTRY *find_wnd(HWND hwnd);
 
 static WND_ENTRY g_hwnds[MAX_HWNDS];
 static HWND g_next_hwnd = 0x10010;
@@ -337,18 +399,93 @@ static uint64_t g_self_base = 0;
 #define BUILTIN_WINPROC_ENC(fnid) (((uint64_t)(fnid)) | (0xFFFFull << 16))
 #define IS_BUILTIN_PROC(p) (((p) >> 16) == 0xFFFFull)
 typedef int64_t (*WINPROC_FN)(HWND, uint32_t, uint64_t, int64_t);
-static int g_wndproc_depth = 0;
-static int64_t call_wndproc(uint64_t proc, HWND hwnd, uint32_t msg, uint64_t w, int64_t l, int ansi) {
-    if (!proc || g_wndproc_depth >= 16) return 0;
-    uint64_t target = proc;
+
+/* win_proc_params layout per .ref/wine-10.0/include/ntuser.h:175-189 (72 bytes x64):
+ * func@0 hwnd@8 msg@16 wparam@24 lparam@32 ansi@40 ansi_dst@44 mapping@48
+ * dpi_context@52 procA@56 procW@64 */
+typedef struct _WIN_PROC_PARAMS {
+    uint64_t func;
+    HWND     hwnd;
+    uint32_t msg;
+    uint32_t _pad16;
+    uint64_t wparam;
+    int64_t  lparam;
+    int32_t  ansi;
+    int32_t  ansi_dst;
+    int32_t  mapping;
+    int32_t  dpi_context;
+    uint64_t procA;
+    uint64_t procW;
+} WIN_PROC_PARAMS;
+_Static_assert(sizeof(WIN_PROC_PARAMS) == 72, "win_proc_params must be 72 bytes");
+_Static_assert(offsetof(WIN_PROC_PARAMS, func) == 0, "func@0");
+_Static_assert(offsetof(WIN_PROC_PARAMS, hwnd) == 8, "hwnd@8");
+_Static_assert(offsetof(WIN_PROC_PARAMS, msg) == 16, "msg@16");
+_Static_assert(offsetof(WIN_PROC_PARAMS, wparam) == 24, "wparam@24");
+_Static_assert(offsetof(WIN_PROC_PARAMS, lparam) == 32, "lparam@32");
+_Static_assert(offsetof(WIN_PROC_PARAMS, ansi) == 40, "ansi@40");
+_Static_assert(offsetof(WIN_PROC_PARAMS, ansi_dst) == 44, "ansi_dst@44");
+_Static_assert(offsetof(WIN_PROC_PARAMS, mapping) == 48, "mapping@48");
+_Static_assert(offsetof(WIN_PROC_PARAMS, dpi_context) == 52, "dpi_context@52");
+_Static_assert(offsetof(WIN_PROC_PARAMS, procA) == 56, "procA@56");
+_Static_assert(offsetof(WIN_PROC_PARAMS, procW) == 64, "procW@64");
+
+/* Resolve a (possibly builtin-encoded) proc pointer to a real callable address,
+ * mirroring Wine get_winproc_params / fixup_ansi_dst (class.c:204-238). */
+static uint64_t resolve_winproc(uint64_t proc, int ansi) {
+    if (!proc) return 0;
     if (IS_BUILTIN_PROC(proc)) {
         uint32_t fnid = (uint32_t)(proc & 0xFFFF);
         if (fnid >= 17) return 0;
-        target = ansi ? g_builtin_a[fnid] : g_builtin_w[fnid];
-        if (!target) return 0;
+        uint64_t a = g_builtin_a[fnid];
+        uint64_t w = g_builtin_w[fnid];
+        /* Crosswise fallback: builtin EDIT(11) etc. may only register one side. */
+        if (ansi && a) return a;
+        if (!ansi && w) return w;
+        if (ansi && w) return w;
+        if (!ansi && a) return a;
+        return 0;
     }
+    return proc;
+}
+
+static int fill_win_proc_params(WIN_PROC_PARAMS *p, HWND hwnd, uint32_t msg,
+                                uint64_t wparam, int64_t lparam, int ansi,
+                                int mapping) {
+    WND_ENTRY *w = find_wnd(hwnd);
+    if (!w) return 0;
+    p->func = w->wndproc ? w->wndproc : g_window_wndproc;
+    p->hwnd = hwnd;
+    p->msg = msg;
+    p->wparam = wparam;
+    p->lparam = lparam;
+    p->ansi = ansi ? 1 : 0;
+    p->ansi_dst = !(w->wndproc && 0); /* placeholder, fixed by caller below */
+    p->mapping = mapping;
+    p->dpi_context = 0;
+    uint64_t func = p->func;
+    p->procA = resolve_winproc(func, 1);
+    p->procW = resolve_winproc(func, 0);
+    /* fixup_ansi_dst: pick ansi_dst based on which side exists. */
+    if (ansi) {
+        p->ansi_dst = p->procA ? 1 : (p->procW ? 0 : 0);
+    } else {
+        p->ansi_dst = p->procW ? 0 : (p->procA ? 1 : 0);
+    }
+    if (!p->procA) p->procA = func;
+    if (!p->procW) p->procW = func;
+    return (p->procA || p->procW) ? 1 : 0;
+}
+
+static int g_wndproc_depth = 0;
+static int64_t call_wndproc(uint64_t proc, HWND hwnd, uint32_t msg, uint64_t w, int64_t l, int ansi) {
+    if (!proc || g_wndproc_depth >= 16) return 0;
+    uint64_t target = resolve_winproc(proc, ansi);
+    if (!target) return 0;
     g_wndproc_depth++;
+    w32_log3("CWP>", hwnd, msg, target);
     int64_t r = ((WINPROC_FN)target)(hwnd, msg, w, l);
+    w32_log3("CWP<", hwnd, msg, (uint64_t)r);
     g_wndproc_depth--;
     return r;
 }
@@ -451,11 +588,81 @@ typedef struct _DC_STATE {
     RECT     clip;
     int      has_clip;
     int32_t  pos_x, pos_y;
+    int32_t  org_x, org_y;
+    int32_t  win_w, win_h;
     uint32_t bk_color;   /* ARGB */
     uint32_t text_color; /* ARGB */
     int32_t  bk_mode;    /* 1=TRANSPARENT, 2=OPAQUE */
 } DC_STATE;
 static DC_STATE g_dcs[MAX_DCS];
+static HANDLE g_sys_brushes[32];
+static HANDLE g_sys_pens[32];
+
+static uint32_t sys_color_ref(int32_t idx) {
+    switch (idx) {
+    case 0:  return 0x00C8C8C8u; /* COLOR_SCROLLBAR */
+    case 1:  return 0x00241E1Eu; /* COLOR_DESKTOP */
+    case 2:  return 0x00D1B499u; /* COLOR_ACTIVECAPTION */
+    case 3:  return 0x00DBCEBFu; /* COLOR_INACTIVECAPTION */
+    case 4:  return 0x00F0F0F0u; /* COLOR_MENU */
+    case 5:  return 0x00FFFFFFu; /* COLOR_WINDOW (white) */
+    case 6:  return 0x00646464u; /* COLOR_WINDOWFRAME */
+    case 7:  return 0x00000000u; /* COLOR_MENUTEXT */
+    case 8:  return 0x00000000u; /* COLOR_WINDOWTEXT (black) */
+    case 9:  return 0x00000000u; /* COLOR_CAPTIONTEXT */
+    case 10: return 0x00B4B4B4u; /* COLOR_ACTIVEBORDER */
+    case 11: return 0x00DCDCDCu; /* COLOR_INACTIVEBORDER */
+    case 12: return 0x00ABABABu; /* COLOR_APPWORKSPACE */
+    case 13: return 0x00D77800u; /* COLOR_HIGHLIGHT (RGB 0,120,215) */
+    case 14: return 0x00FFFFFFu; /* COLOR_HIGHLIGHTTEXT */
+    case 15: return 0x00F0F0F0u; /* COLOR_BTNFACE */
+    case 16: return 0x00A0A0A0u; /* COLOR_BTNSHADOW */
+    case 17: return 0x006D6D6Du; /* COLOR_GRAYTEXT */
+    case 18: return 0x00000000u; /* COLOR_BTNTEXT */
+    case 20: return 0x00FFFFFFu; /* COLOR_BTNHIGHLIGHT */
+    case 21: return 0x00696969u; /* COLOR_3DDKSHADOW */
+    case 22: return 0x00E3E3E3u; /* COLOR_3DLIGHT */
+    case 23: return 0x00000000u; /* COLOR_INFOTEXT */
+    case 24: return 0x00E1FFFFu; /* COLOR_INFOBK */
+    case 26: return 0x00CC6600u; /* COLOR_HOTLIGHT */
+    case 29: return 0x00D77800u; /* COLOR_MENUHILIGHT */
+    case 30: return 0x00F0F0F0u; /* COLOR_MENUBAR */
+    default: return 0x00F0F0F0u;
+    }
+}
+
+static WND_ENTRY *find_wnd(HWND h);
+static DC_STATE *find_dc(HDC hdc);
+static void bind_dc_to_hwnd(HDC hdc, HWND hwnd) {
+    DC_STATE *dc = find_dc(hdc);
+    dc->has_clip = 0;
+    dc->org_x = 0;
+    dc->org_y = 32; /* titlebar height */
+    dc->win_w = (int32_t)g_surf.width;
+    dc->win_h = (int32_t)g_surf.height - 32;
+    if (dc->win_h < 0) dc->win_h = 0;
+    WND_ENTRY *w = find_wnd(hwnd);
+    if (!w) return;
+    if (hwnd == g_main_hwnd) {
+        dc->org_x = 0;
+        dc->org_y = 32;
+        dc->win_w = w->w > 0 ? w->w : (int32_t)g_surf.width;
+        dc->win_h = w->h > 0 ? w->h : (int32_t)g_surf.height - 32;
+        return;
+    }
+    int32_t ox = 0, oy = 0;
+    WND_ENTRY *cur = w;
+    for (int depth = 0; depth < 8 && cur && cur->hwnd != g_main_hwnd; depth++) {
+        ox += cur->x;
+        oy += cur->y;
+        if (!cur->parent) break;
+        cur = find_wnd(cur->parent);
+    }
+    dc->org_x = ox;
+    dc->org_y = oy + 32;
+    dc->win_w = w->w > 0 ? w->w : (int32_t)g_surf.width;
+    dc->win_h = w->h > 0 ? w->h : (int32_t)g_surf.height - 32;
+}
 
 static WND_ENTRY *find_wnd(HWND h) {
     for (int i = 0; i < MAX_HWNDS; i++) {
@@ -554,9 +761,11 @@ static void draw_pixel_clipped(HDC hdc, int32_t x, int32_t y, uint32_t argb) {
             return;
         }
     }
-    if (x < 0 || y < 0 || x >= (int32_t)g_surf.width || y >= (int32_t)g_surf.height) return;
-    uint32_t *row = (uint32_t *)((uint8_t *)g_surf.user_va + (uint64_t)y * g_surf.stride);
-    row[x] = argb;
+    int32_t sx = x + dc->org_x;
+    int32_t sy = y + dc->org_y;
+    if (sx < 0 || sy < 0 || sx >= (int32_t)g_surf.width || sy >= (int32_t)g_surf.height) return;
+    uint32_t *row = (uint32_t *)((uint8_t *)g_surf.user_va + (uint64_t)sy * g_surf.stride);
+    row[sx] = argb;
 }
 
 static void draw_titlebar_chrome(void) {
@@ -567,8 +776,13 @@ static void draw_titlebar_chrome(void) {
     int32_t bx0 = w - 36, bx1 = w - 4, by0 = 4, by1 = 28;
     fill_surface_rect(bx0, by0, bx1, by1, 0xFFC42B1Cu);
     for (int i = 0; i < 10; i++) {
-        draw_pixel_clipped((HDC)0xDC01, bx0 + 11 + i, by0 + 7 + i, 0xFFFFFFFFu);
-        draw_pixel_clipped((HDC)0xDC01, bx0 + 20 - i, by0 + 7 + i, 0xFFFFFFFFu);
+        int32_t y = by0 + 7 + i;
+        if (y >= 0 && y < (int32_t)g_surf.height) {
+            uint32_t *row = (uint32_t *)((uint8_t *)g_surf.user_va + (uint64_t)y * g_surf.stride);
+            int32_t x1 = bx0 + 11 + i, x2 = bx0 + 20 - i;
+            if (x1 >= 0 && x1 < w) row[x1] = 0xFFFFFFFFu;
+            if (x2 >= 0 && x2 < w) row[x2] = 0xFFFFFFFFu;
+        }
     }
 }
 
@@ -603,12 +817,14 @@ BOOL DllMain(void *inst, DWORD reason, void *reserved) {
     if (reason == 1 /* DLL_PROCESS_ATTACH */) {
         g_dcs[0].used = 1;
         g_dcs[0].is_mem = 0;
-        g_dcs[0].bk_color = 0xFF1E1E24u;
-        g_dcs[0].text_color = 0xFFFFFFFFu;
+        g_dcs[0].bk_color = 0xFFFFFFFFu;
+        g_dcs[0].text_color = 0xFF000000u;
         g_dcs[0].bk_mode = 2;
+        g_dcs[0].org_x = 0;
+        g_dcs[0].org_y = 32;
         g_objs[1].used = 1;
         g_objs[1].type = GDI_TYPE_BRUSH;
-        g_objs[1].color = 0xFF3A3A4Cu;
+        g_objs[1].color = 0xFFFFFFFFu;
         /* Wire PEB->GdiSharedHandleTable (PEB+0xF8) per Wine ntgdi.h. */
         uint64_t peb = 0;
         __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
@@ -632,9 +848,33 @@ uint64_t NtUserCallOneParam(uint64_t param, uint32_t code) {
     case 6: /* GetClipCursor: RECT* = full 1920x1080 screen */
         if (param) { int32_t *r = (int32_t *)(uintptr_t)param; r[0] = 0; r[1] = 0; r[2] = 1920; r[3] = 1080; }
         return 1;
-    case 7: /* GetCursorPos: POINT* = last known cursor (0,0 pre-input) */
-        if (param) { int32_t *p = (int32_t *)(uintptr_t)param; p[0] = 0; p[1] = 0; }
+    case 7: /* GetCursorPos: POINT* = last known cursor */
+        if (param) { int32_t *p = (int32_t *)(uintptr_t)param; p[0] = g_cursor_x; p[1] = g_cursor_y; }
         return 1;
+    case 11: /* NtUserCallOneParam_GetSysColor */
+        return sys_color_ref((int32_t)param);
+    case 12: { /* NtUserCallOneParam_GetSysColorBrush */
+        int32_t idx = (int32_t)param;
+        if (idx < 0 || idx >= 32) return 0;
+        if (!g_sys_brushes[idx]) {
+            HANDLE h = alloc_obj(GDI_TYPE_BRUSH);
+            GDI_OBJ *o = find_obj(h);
+            if (o) o->color = colorref_to_argb(sys_color_ref(idx));
+            g_sys_brushes[idx] = h;
+        }
+        return (uint64_t)g_sys_brushes[idx];
+    }
+    case 13: { /* NtUserCallOneParam_GetSysColorPen */
+        int32_t idx = (int32_t)param;
+        if (idx < 0 || idx >= 32) return 0;
+        if (!g_sys_pens[idx]) {
+            HANDLE h = alloc_obj(GDI_TYPE_PEN);
+            GDI_OBJ *o = find_obj(h);
+            if (o) { o->color = colorref_to_argb(sys_color_ref(idx)); o->pen_w = 1; }
+            g_sys_pens[idx] = h;
+        }
+        return (uint64_t)g_sys_pens[idx];
+    }
     case 14: return NtUserGetSystemMetrics((int32_t)param);
     case 16: return 1; /* MessageBeep: no audio device */
     case 17: /* PostQuitMessage */
@@ -650,10 +890,16 @@ uint64_t NtUserCallOneParam(uint64_t param, uint32_t code) {
 uint64_t NtUserCallHwnd(HWND hwnd, uint32_t code) {
     WND_ENTRY *w = find_wnd(hwnd);
     switch (code) {
-    case 2: return 1; /* DrawMenuBar: no menu bar surface */
+    case 2: return 1; /* DrawMenuBar */
+    case 3: return w && w->class_idx >= 0 ? 1 : 0; /* GetDialogInfo */
     case 4: return 96; /* GetDpiForWindow */
     case 5: return (uint64_t)(uintptr_t)hwnd; /* GetLastActivePopup */
+    case 6: return w && w->class_idx >= 0 ? (uint64_t)w->class_idx : 0; /* GetMDIClientInfo (extra@8) */
     case 7: return w ? (uint64_t)(uintptr_t)w->parent : 0; /* GetParent */
+    case 8: return 0; /* GetWindowContextHelpId */
+    case 9: return 1; /* GetWindowDpiAwarenessContext */
+    case 10: return 0; /* GetWindowInputContext */
+    case 11: return 0; /* GetWindowSysSubMenu */
     case 12: return w ? w->text_len : 0; /* GetWindowTextLengthW */
     case 13: return w ? 1 : 0; /* IsWindow */
     case 14: return (w && w->enabled) ? 1 : 0;
@@ -661,10 +907,70 @@ uint64_t NtUserCallHwnd(HWND hwnd, uint32_t code) {
     case 16: return (w && w->visible) ? 1 : 0;
     case 17: if (w) { g_focus_hwnd = hwnd; g_active_hwnd = hwnd; } return w ? 1 : 0;
     case 20: return (uint64_t)(uintptr_t)hwnd; /* GetFullWindowHandle */
-    case 21: return w ? 1 : 0; /* IsCurrentProcessWindow (single-process shell) */
-    case 22: return w ? 1 : 0; /* IsCurrentThreadWindow */
-    default: return 0;
+    case 21: return w ? (uint64_t)(uintptr_t)hwnd : 0; /* IsCurrentProcessWindow: returns full HWND! */
+    case 22: return w ? (uint64_t)(uintptr_t)hwnd : 0; /* IsCurrentThreadWindow: returns full HWND! */
+    default: w32_log3("CHW?", hwnd, code, 0); return 0;
     }
+}
+
+/* ---- get_window_long_val / set_window_long_val (Wine win32u/window.c:987-1456) ----
+ * Negative offsets: -16 GWL_STYLE, -20 GWL_EXSTYLE, -21 GWLP_USERDATA,
+ * -12 GWLP_ID, -6 GWLP_HINSTANCE, -4 GWLP_WNDPROC, -8 GWLP_HWNDPARENT.
+ * offset >= 0: byte-addressed window extra memory (cb_extra), LE reads/writes.
+ * Returns 1 on success (value in *out for get), 0 on failure with last error set. */
+static int get_window_long_val(WND_ENTRY *w, int32_t offset, int size, int ansi,
+                               uint64_t *out) {
+    if (!w) { RtlSetLastWin32Error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (offset >= 0) {
+        /* Window extra memory, byte-addressed LE. */
+        if ((uint32_t)offset > w->cb_extra - (uint32_t)size || w->cb_extra < (uint32_t)size) {
+            RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0;
+        }
+        const uint8_t *p = w->extra + (uint32_t)offset;
+        if (size == 2) *out = mem_read_le16(p);
+        else if (size == 4) *out = mem_read_le32(p);
+        else *out = mem_read_le64(p);
+        return 1;
+    }
+    switch (offset) {
+    case -21: /* GWLP_USERDATA */ *out = (uint64_t)w->user_data; return 1;
+    case -16: /* GWL_STYLE */         *out = w->style; return 1;
+    case -20: /* GWL_EXSTYLE */       *out = w->ex_style; return 1;
+    case -12: /* GWLP_ID */           *out = w->id_or_menu; return 1;
+    case -6:  /* GWLP_HINSTANCE */    *out = w->hinstance; return 1;
+    case -4:  /* GWLP_WNDPROC */      *out = w->wndproc; return 1;
+    case -8:  /* GWLP_HWNDPARENT */   *out = w->owner ? w->owner : w->parent; return 1;
+    default: RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0;
+    }
+}
+
+static int set_window_long_val(WND_ENTRY *w, int32_t offset, int size, int ansi,
+                               uint64_t val, uint64_t *old_out) {
+    if (!w) { RtlSetLastWin32Error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    uint64_t old = 0;
+    if (offset >= 0) {
+        if ((uint32_t)offset > w->cb_extra - (uint32_t)size || w->cb_extra < (uint32_t)size) {
+            RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0;
+        }
+        uint8_t *p = w->extra + (uint32_t)offset;
+        if (size == 2) { old = mem_read_le16(p); mem_write_le16(p, (uint16_t)val); }
+        else if (size == 4) { old = mem_read_le32(p); mem_write_le32(p, (uint32_t)val); }
+        else { old = mem_read_le64(p); mem_write_le64(p, val); }
+        if (old_out) *old_out = old;
+        return 1;
+    }
+    switch (offset) {
+    case -21: old = (uint64_t)w->user_data; w->user_data = (int64_t)val; break;
+    case -16: old = w->style; w->style = (uint32_t)val; break;
+    case -20: old = w->ex_style; w->ex_style = (uint32_t)val; break;
+    case -12: old = w->id_or_menu; w->id_or_menu = val; break;
+    case -6:  old = w->hinstance; w->hinstance = val; break;
+    case -4:  old = (uint64_t)w->wndproc; w->wndproc = val; break;
+    case -8: old = w->owner ? w->owner : w->parent; w->owner = val; break;
+    default: RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0;
+    }
+    if (old_out) *old_out = old;
+    return 1;
 }
 
 /* NtUserCallHwndParam codes per ntuser.h enum (ClientToScreen=0 ...,
@@ -682,21 +988,41 @@ uint64_t NtUserCallHwndParam(HWND hwnd, uint64_t param, uint32_t code) {
     case 2: /* GetChildRect: window rect relative to parent */
         if (w && param) { int32_t *r = (int32_t *)(uintptr_t)param; r[0] = w->x; r[1] = w->y; r[2] = w->x + w->w; r[3] = w->y + w->h; return 1; }
         return 0;
-    case 10: case 11: case 12: case 13: /* GetWindowLong(W)(Ptr): style slots */
-        if (!w) return 0;
-        switch ((int32_t)param) {
-        case -16: return w->style; /* GWL_STYLE */
-        case -20: return w->ex_style; /* GWL_EXSTYLE */
-        case -21: return w->user_data; /* GWLP_USERDATA */
-        case -4: return w->wndproc; /* GWLP_WNDPROC */
-        case -8: return (uint64_t)g_self_base; /* GWLP_HINSTANCE (approx) */
-        default: return 0;
+    case 3: case 4: case 5: case 6: { /* GetClassLong(W)(Ptr) from matched class wc */
+        if (!w || w->class_idx < 0) { RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0; }
+        const uint8_t *wc = g_classes[w->class_idx].wc;
+        uint32_t off = 0;
+        switch (code) {
+        case 3: off = 4; break;   /* GetClassLongA: style @wc+4 */
+        case 4: off = 4; break;   /* GetClassLongW: style @wc+4 */
+        case 5: off = 8; break;   /* GetClassLongPtrA: wndproc @wc+8 */
+        case 6: off = 8; break;   /* GetClassLongPtrW: wndproc @wc+8 */
         }
-    case 18: { /* IsChild: walk parent chain */
-        HWND p = param ? (HWND)(uintptr_t)param : 0;
-        WND_ENTRY *c = w;
-        while (c && c->parent) { if (c->parent == p) return 1; c = find_wnd(c->parent); }
-        return 0;
+        uint64_t v = 0;
+        if (code == 3 || code == 4) v = mem_read_le32(wc + off);
+        else v = mem_read_le64(wc + off);
+        return v;
+    }
+    case 7: { /* GetClassWord: size 2, ansi TRUE; negative except GWLP_USERDATA invalid */
+        if (!w || w->class_idx < 0) { RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0; }
+        int32_t off = (int32_t)param;
+        if (off >= 0) {
+            const uint8_t *wc = g_classes[w->class_idx].wc;
+            if ((uint32_t)off > 128u - 2u) { RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0; }
+            return mem_read_le16(wc + (uint32_t)off);
+        }
+        if (off == -21) return (uint64_t)(uint16_t)w->user_data; /* GWLP_USERDATA */
+        RtlSetLastWin32Error(ERROR_INVALID_INDEX); return 0;
+    }
+    case 8: return 1; /* GetScrollInfo: placeholder */
+    case 9: return 1; /* GetWindowInfo: placeholder */
+    case 10: case 11: case 12: case 13: { /* GetWindowLong(W)(Ptr) */
+        if (!w) return 0;
+        uint64_t v = 0;
+        int size = (code == 12 || code == 13) ? 8 : 4;
+        int ansi = (code == 10 || code == 12) ? 1 : 0;
+        if (!get_window_long_val(w, (int32_t)param, size, ansi, &v)) return 0;
+        return v;
     }
     case 14: { /* NtUserCallHwndParam_GetWindowRects: { RECT *rect; BOOL client; UINT dpi; } */
         if (!w || !param) return 0;
@@ -711,14 +1037,39 @@ uint64_t NtUserCallHwndParam(HWND hwnd, uint64_t param, uint32_t code) {
         }
         return 1;
     }
+    case 15: { /* GetWindowRelative: get_window_relative(hwnd, param) */
+        if (!w) return 0;
+        uint32_t cmd = (uint32_t)param;
+        HWND target = 0;
+        if (cmd == 4) target = w->owner ? w->owner : w->parent;   /* GW_OWNER */
+        else if (cmd == 2) { /* GW_HWNDNEXT */ }                  /* not tracked */
+        else if (cmd == 3) { /* GW_HWNDPREV */ }
+        return target;
+    }
+    case 16: { /* GetWindowThread: write tid to (DWORD*)param if non-null, return tid */
+        if (param) { uint32_t *tid = (uint32_t *)(uintptr_t)param; *tid = 1; }
+        return 1;
+    }
+    case 18: { /* IsChild: walk parent chain */
+        HWND p = param ? (HWND)(uintptr_t)param : 0;
+        WND_ENTRY *c = w;
+        while (c && c->parent) { if (c->parent == p) return 1; c = find_wnd(c->parent); }
+        return 0;
+    }
+    case 20: return 1; /* MapWindowPoints: placeholder */
     case 22: return 1; /* MonitorFromWindow: primary monitor */
     case 23: return 1; /* ScreenToClient: identity */
-    case 32: { /* NtUserSetWindowStyle: STYLESTRUCT{styleOld, styleNew} */
+    case 32: { /* NtUserSetWindowStyle: STYLESTRUCT{styleOld, styleNew};
+                  new = (old | styleNew) & ~styleOld; do NOT write styleOld back. */
         uint32_t *s = (uint32_t *)(uintptr_t)param;
         if (!s || !w) return 0;
-        s[0] = w->style;
-        w->style = s[1];
-        return 1;
+        uint32_t old = w->style;
+        uint32_t set_bits = s[1];
+        uint32_t clear_bits = s[0]; /* caller passes styleOld as clear_bits per Wine */
+        uint32_t new_style = (old | set_bits) & ~clear_bits;
+        if (new_style == old) return new_style;
+        w->style = new_style;
+        return old;
     }
     default: return 0;
     }
@@ -730,8 +1081,50 @@ uint64_t NtUserCallNoParam(uint32_t code) {
 }
 
 uint64_t NtUserCallTwoParam(uint64_t a, uint64_t b, uint32_t code) {
-    (void)a; (void)b; (void)code;
-    return 0;
+    /* Codes per .ref/wine-10.0/include/ntuser.h (NtUserCallTwoParam enum):
+     * 0 GetDialogProc, 1 GetMenuInfo, 2 GetMonitorInfo, 3 GetSystemMetricsForDpi,
+     * 4 MonitorFromRect, 5 SetCaretPos, 6 SetIconParam, 7 SetIMECompositionRect,
+     * 8 UnhookWindowsHook, 9 AdjustWindowRect, 10 GetVirtualScreenRect, 11 NtUserAllocWinProc */
+    switch (code) {
+    case 0: /* GetDialogProc: resolve builtin if encoded, else return a */
+        return resolve_winproc(a, 0);
+    case 2: { /* GetMonitorInfo: MONITORINFO{cbSize,rcMonitor,rcWork,dwFlags} = 1920x1080 */
+        if (b) {
+            uint8_t *mi = (uint8_t *)(uintptr_t)b;
+            mem_write_le32(mi + 0, 40);            /* cbSize */
+            mem_write_le32(mi + 4, 0);             /* rcMonitor.left */
+            mem_write_le32(mi + 8, 0);             /* rcMonitor.top */
+            mem_write_le32(mi + 12, 1920);         /* rcMonitor.right */
+            mem_write_le32(mi + 16, 1080);         /* rcMonitor.bottom */
+            mem_write_le32(mi + 20, 0);            /* rcWork.left */
+            mem_write_le32(mi + 24, 0);            /* rcWork.top */
+            mem_write_le32(mi + 28, 1920);         /* rcWork.right */
+            mem_write_le32(mi + 32, 1080);         /* rcWork.bottom */
+            mem_write_le32(mi + 36, 1);            /* dwFlags = MONITORINFOF_PRIMARY */
+        }
+        return 1;
+    }
+    case 3: return (uint64_t)NtUserGetSystemMetrics((int32_t)a);
+    case 4: return 1; /* MonitorFromRect: primary monitor */
+    case 5: g_caret_x = (int32_t)a; g_caret_y = (int32_t)b; return 1; /* SetCaretPos */
+    case 9: { /* AdjustWindowRect: RECT* at arg2 */
+        if (b) {
+            int32_t *r = (int32_t *)(uintptr_t)b;
+            /* thin frame: add caption + borders approx */
+            r[3] += 32; r[1] -= 4; r[2] += 8; r[0] -= 4;
+        }
+        return 1;
+    }
+    case 10: { /* GetVirtualScreenRect: {0,0,1920,1080} */
+        if (a) {
+            int32_t *r = (int32_t *)(uintptr_t)a;
+            r[0] = 0; r[1] = 0; r[2] = 1920; r[3] = 1080;
+        }
+        return 1;
+    }
+    case 11: return a; /* NtUserAllocWinProc: identity */
+    default: return 0;
+    }
 }
 
 BOOL NtUserInitializeClientPfnArrays(void *pfnA, void *pfnW, void *pfnWorker, void *hMod) {
@@ -761,21 +1154,16 @@ BOOL NtUserShowWindow(HWND hwnd, int32_t cmd) {
     WND_ENTRY *w = find_wnd(hwnd);
     uint64_t wp = (w && w->wndproc) ? w->wndproc : 0;
     if (w) w->visible = (cmd != 0);
+    w32_log3("ShowW", hwnd, (uint64_t)cmd, wp);
     if (cmd != 0) {
         if (wp) {
             call_wndproc(wp, hwnd, 0x0018 /* WM_SHOWWINDOW */, 1, 0, 0);
-            call_wndproc(wp, hwnd, 0x0014 /* WM_ERASEBKGND */, 0xDC01, 0, 0);
-            call_wndproc(wp, hwnd, 0x000F /* WM_PAINT */, 0, 0, 0);
         }
-        /* Propagate erase + paint to visible WS_CHILD controls (e.g. Edit, StatusBar). */
-        for (int i = 0; i < MAX_HWNDS; i++) {
-            if (g_hwnds[i].used && g_hwnds[i].parent == hwnd && g_hwnds[i].visible && g_hwnds[i].wndproc) {
-                HWND ch = g_hwnds[i].hwnd;
-                uint64_t cwp = g_hwnds[i].wndproc;
-                call_wndproc(cwp, ch, 0x0014 /* WM_ERASEBKGND */, 0xDC01, 0, 0);
-                call_wndproc(cwp, ch, 0x000F /* WM_PAINT */, 0, 0, 0);
-            }
-        }
+        /* WM_ERASEBKGND / WM_PAINT are delivered via the message loop
+         * (g_need_paint → WM_PAINT for g_main_hwnd → app wndproc handles
+         * its own client + child painting). Direct paint here would hit
+         * non-builtin children (e.g. comctl32 StatusBar) whose internal
+         * paint code dereferences NULL internals. */
     }
     if (g_surf_alive && (hwnd == g_main_hwnd || !w)) {
         g_need_paint = 1;
@@ -791,10 +1179,13 @@ HWND NtUserCreateWindowEx(
     int32_t x, int32_t y, int32_t w, int32_t h,
     HWND parent, HANDLE menu, HANDLE inst, void *param, uint32_t flags, void *ctx
 ) {
-    (void)version; (void)inst; (void)param; (void)flags; (void)ctx;
+    (void)version; (void)param; (void)flags; (void)ctx;
     int is_child = ((style & WS_CHILD) != 0) || (parent != 0 && parent != g_main_hwnd && find_wnd(parent) != NULL);
     HWND hwnd = g_next_hwnd++;
     uint64_t wndproc = 0;
+    uint32_t cb_extra = 0;
+    uint64_t cls_hinst = 0;
+    int class_idx = -1;
     if (class_name && class_name->Buffer) {
         ensure_builtin_classes();
         for (int i = 0; i < g_class_count; i++) {
@@ -804,28 +1195,40 @@ HWND NtUserCreateWindowEx(
                                    g_classes[i].name, g_classes[i].name_len);
             if (match) {
                 wndproc = g_classes[i].wndproc;
+                class_idx = i;
+                /* Wine WNDCLASS layout: cbWndExtra @wc+20 (u32), hInstance @wc+24 (u64). */
+                cb_extra = mem_read_le32(g_classes[i].wc + 20);
+                cls_hinst = mem_read_le64(g_classes[i].wc + 24);
                 break;
             }
         }
     }
+    /* Clamp cbWndExtra to our fixed extra[] window extra memory. */
+    if (cb_extra > MAX_WIN_EXTRA) cb_extra = MAX_WIN_EXTRA;
     for (int i = 0; i < MAX_HWNDS; i++) {
         if (!g_hwnds[i].used) {
             WND_ENTRY *e = &g_hwnds[i];
             e->used = 1;
             e->hwnd = hwnd;
             e->parent = parent;
+            e->owner = 0;
             e->style = style;
             e->ex_style = ex_style;
             e->x = (x >= 0 && x < 1920) ? x : 0;
             e->y = (y >= 0 && y < 1080) ? y : 0;
-            e->w = (w > 0 && w <= 1920) ? w : (is_child ? 100 : 480);
-            e->h = (h > 0 && h <= 1080) ? h : (is_child ? 24 : 320);
+            e->w = (w > 0 && w <= 1920) ? w : (is_child ? 480 : 480);
+            e->h = (h > 0 && h <= 1080) ? h : (is_child ? 320 : 320);
             e->wndproc = wndproc;
             e->user_data = 0;
             e->id_or_menu = menu;
             e->visible = (style & WS_VISIBLE) ? 1 : 0;
             e->enabled = 1;
+            e->cb_extra = cb_extra;
+            e->hinstance = inst ? inst : cls_hinst;
+            e->class_idx = class_idx;
+            for (int k = 0; k < MAX_WIN_EXTRA; k++) e->extra[k] = 0;
             e->text_len = 0;
+            for (int pi = 0; pi < MAX_WIN_PROPS; pi++) e->props[pi].used = 0;
             if (window_name && window_name->Buffer) {
                 uint16_t chars = window_name->Length / 2;
                 if (chars > 63) chars = 63;
@@ -851,12 +1254,14 @@ HWND NtUserCreateWindowEx(
         );
         if (st == STATUS_SUCCESS && g_surf.user_va) {
             g_surf_alive = 1;
-            fill_surface_rect(0, 0, (int32_t)g_surf.width, (int32_t)g_surf.height, 0xFF1E1E24u);
+            fill_surface_rect(0, 0, (int32_t)g_surf.width, (int32_t)g_surf.height, 0xFFF0F0F0u);
             draw_titlebar_chrome();
             raw_syscall6(SSDT_GDI_PRESENT_SURFACE, g_surf.handle, 0, 0, g_surf.width, g_surf.height, 0);
         }
         g_need_paint = 1;
     }
+    w32_log3("CreateW", hwnd, (uint64_t)parent, wndproc);
+    w32_log3("CreateW2", (uint64_t)is_child, (uint64_t)w, (uint64_t)h);
     if (wndproc) {
         WND_ENTRY *we = find_wnd(hwnd);
         int32_t ew = we ? we->w : w;
@@ -875,6 +1280,7 @@ HWND NtUserCreateWindowEx(
         cs.lpszClass = (class_name && class_name->Buffer) ? class_name->Buffer : NULL;
         cs.dwExStyle = ex_style;
         int64_t ncr = call_wndproc(wndproc, hwnd, 0x0081 /* WM_NCCREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
+        w32_log3("NCR", hwnd, (uint64_t)ncr, (uint64_t)is_child);
         if (ncr != 0 || is_child) {
             call_wndproc(wndproc, hwnd, 0x0001 /* WM_CREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
             call_wndproc(wndproc, hwnd, 0x0005 /* WM_SIZE */, 0,
@@ -949,6 +1355,67 @@ HWND NtUserSetParent(HWND child, HWND new_parent) {
     return old;
 }
 
+/* Per-window properties (NtUserGetProp/SetProp/RemoveProp). Wine user32
+ * GetPropW passes either an atom (IS_INTRESOURCE) or a NUL-terminated wide
+ * string straight through to win32u, as does comctl32 SetWindowSubclass. */
+static int prop_key_eq(const WIN_PROP *p, const WCHAR *str) {
+    if ((uint64_t)(uintptr_t)str < 0x10000ull) {
+        return p->is_atom && p->atom == (uint16_t)(uint64_t)(uintptr_t)str;
+    }
+    if (p->is_atom || !str) return 0;
+    for (int i = 0; i < 63; i++) {
+        if (p->name[i] != str[i]) return 0;
+        if (str[i] == 0) return 1;
+    }
+    return p->name[63] == 0;
+}
+
+static WIN_PROP *find_prop(WND_ENTRY *w, const WCHAR *str) {
+    if (!w || !str) return NULL;
+    for (int i = 0; i < MAX_WIN_PROPS; i++) {
+        if (w->props[i].used && prop_key_eq(&w->props[i], str)) return &w->props[i];
+    }
+    return NULL;
+}
+
+HANDLE NtUserGetProp(HWND hwnd, const WCHAR *str) {
+    WIN_PROP *p = find_prop(find_wnd(hwnd), str);
+    return p ? (HANDLE)p->value : 0;
+}
+
+BOOL NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle) {
+    WND_ENTRY *w = find_wnd(hwnd);
+    if (!w || !str) return FALSE;
+    WIN_PROP *p = find_prop(w, str);
+    if (!p) {
+        for (int i = 0; i < MAX_WIN_PROPS; i++) {
+            if (!w->props[i].used) { p = &w->props[i]; break; }
+        }
+        if (!p) return FALSE;
+        p->used = 1;
+        p->atom = 0;
+        for (int j = 0; j < 64; j++) p->name[j] = 0;
+        if ((uint64_t)(uintptr_t)str < 0x10000ull) {
+            p->is_atom = 1;
+            p->atom = (uint16_t)(uint64_t)(uintptr_t)str;
+        } else {
+            p->is_atom = 0;
+            for (int j = 0; j < 63 && str[j]; j++) p->name[j] = str[j];
+        }
+    }
+    p->value = handle;
+    return TRUE;
+}
+
+HANDLE NtUserRemoveProp(HWND hwnd, const WCHAR *str) {
+    WIN_PROP *p = find_prop(find_wnd(hwnd), str);
+    if (!p) return 0;
+    HANDLE v = (HANDLE)p->value;
+    p->used = 0;
+    p->value = 0;
+    return v;
+}
+
 HWND NtUserGetAncestor(HWND hwnd, uint32_t ga_flags) {
     (void)ga_flags;
     WND_ENTRY *w = find_wnd(hwnd);
@@ -964,7 +1431,15 @@ HWND NtUserGetAncestor(HWND hwnd, uint32_t ga_flags) {
 
 HWND NtUserSetFocus(HWND hwnd) {
     HWND old = g_focus_hwnd;
+    if (old && old != hwnd) {
+        WND_ENTRY *wo = find_wnd(old);
+        if (wo && wo->wndproc) call_wndproc(wo->wndproc, old, WM_KILLFOCUS, (uint64_t)(uintptr_t)hwnd, 0, 0);
+    }
     g_focus_hwnd = hwnd;
+    if (hwnd) {
+        WND_ENTRY *wn = find_wnd(hwnd);
+        if (wn && wn->wndproc) call_wndproc(wn->wndproc, hwnd, WM_SETFOCUS, (uint64_t)(uintptr_t)old, 0, 0);
+    }
     return old;
 }
 
@@ -1030,23 +1505,21 @@ BOOL NtUserKillTimer(HWND hwnd, uint64_t id) {
 }
 
 int32_t NtUserSetWindowLong(HWND hwnd, int32_t idx, int32_t val, BOOL ansi) {
-    (void)ansi;
     WND_ENTRY *w = find_wnd(hwnd);
     if (!w) return 0;
-    if (idx == -16 /* GWL_STYLE */) { int32_t o = (int32_t)w->style; w->style = (uint32_t)val; return o; }
-    if (idx == -20 /* GWL_EXSTYLE */) { int32_t o = (int32_t)w->ex_style; w->ex_style = (uint32_t)val; return o; }
-    if (idx == -12 /* GWL_ID */) { int32_t o = (int32_t)w->id_or_menu; w->id_or_menu = (uint64_t)(uint32_t)val; return o; }
-    return 0;
+    uint64_t old = 0;
+    if (!set_window_long_val(w, idx, 4, ansi ? 1 : 0, (uint64_t)(uint32_t)val, &old))
+        return 0;
+    return (int32_t)old;
 }
 
 int64_t NtUserSetWindowLongPtr(HWND hwnd, int32_t idx, int64_t val, BOOL ansi) {
-    (void)ansi;
     WND_ENTRY *w = find_wnd(hwnd);
     if (!w) return 0;
-    if (idx == -21 /* GWLP_USERDATA */) { int64_t o = w->user_data; w->user_data = val; return o; }
-    if (idx == -4  /* GWLP_WNDPROC */) { int64_t o = (int64_t)w->wndproc; w->wndproc = (uint64_t)val; return o; }
-    if (idx == -12 /* GWLP_ID */)      { int64_t o = (int64_t)w->id_or_menu; w->id_or_menu = (uint64_t)val; return o; }
-    return 0;
+    uint64_t old = 0;
+    if (!set_window_long_val(w, idx, 8, ansi ? 1 : 0, (uint64_t)val, &old))
+        return 0;
+    return (int64_t)old;
 }
 
 /* Caret */
@@ -1135,15 +1608,21 @@ uint32_t NtUserMsgWaitForMultipleObjectsEx(uint32_t count, const HANDLE *handles
     return 0x00000102u; /* WAIT_TIMEOUT */
 }
 
+static HWND target_hwnd_for_input(void) {
+    /* Route keyboard input to the focus window if live, else the main hwnd. */
+    if (g_focus_hwnd && find_wnd(g_focus_hwnd)) return g_focus_hwnd;
+    return g_main_hwnd;
+}
+
 static BOOL translate_input_event(const INPUT_EVENT *ev, MSG *msg) {
     g_cursor_x = ev->x;
     g_cursor_y = ev->y;
-    msg->hwnd = g_main_hwnd;
     msg->pt.x = ev->x;
     msg->pt.y = ev->y;
     msg->time = ev->timestamp_us / 1000;
     msg->lParam = ((int64_t)(ev->y & 0xFFFF) << 16) | (ev->x & 0xFFFF);
     if (ev->kind == 9 /* CLOSE */) {
+        msg->hwnd = g_main_hwnd;
         msg->message = WM_CLOSE;
         msg->wParam = 0;
         return TRUE;
@@ -1151,13 +1630,14 @@ static BOOL translate_input_event(const INPUT_EVENT *ev, MSG *msg) {
     if (ev->kind == 2 /* MOUSE_DOWN */) {
         /* Clicking the top-right [X] button sends immediate WM_CLOSE. */
         if (ev->y >= 0 && ev->y < 36 && ev->x >= (int32_t)g_surf.width - 40 && ev->x < (int32_t)g_surf.width) {
+            msg->hwnd = g_main_hwnd;
             msg->message = WM_CLOSE;
             msg->wParam = 0;
             return TRUE;
         }
         HWND hit = NtUserChildWindowFromPointEx(g_main_hwnd, msg->pt, 0);
+        msg->hwnd = hit ? hit : g_main_hwnd;
         if (hit && hit != g_main_hwnd) {
-            msg->hwnd = hit;
             WND_ENTRY *cw = find_wnd(hit);
             if (cw) {
                 msg->lParam = ((int64_t)((ev->y - cw->y) & 0xFFFF) << 16) | ((ev->x - cw->x) & 0xFFFF);
@@ -1168,23 +1648,27 @@ static BOOL translate_input_event(const INPUT_EVENT *ev, MSG *msg) {
         return TRUE;
     }
     if (ev->kind == 3 /* MOUSE_UP */) {
+        msg->hwnd = target_hwnd_for_input();
         msg->message = WM_LBUTTONUP;
         msg->wParam = 0;
         return TRUE;
     }
     if (ev->kind == 1 /* MOUSE_MOVE */) {
+        msg->hwnd = target_hwnd_for_input();
         msg->message = WM_MOUSEMOVE;
         msg->wParam = 0;
         return TRUE;
     }
     if (ev->kind == 5 /* KEY_DOWN */) {
         if (ev->code < 256) g_key_state[ev->code] = 0x80;
+        msg->hwnd = target_hwnd_for_input();
         msg->message = WM_KEYDOWN;
         msg->wParam = ev->code;
         return TRUE;
     }
     if (ev->kind == 6 /* KEY_UP */) {
         if (ev->code < 256) g_key_state[ev->code] = 0;
+        msg->hwnd = target_hwnd_for_input();
         msg->message = WM_KEYUP;
         msg->wParam = ev->code;
         return TRUE;
@@ -1277,8 +1761,22 @@ int64_t NtUserDispatchMessage(MSG *msg) {
  * SendMessage=0x02b1). result_info carries the target proc for CallWindowProc. */
 int64_t NtUserMessageCall(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lParam,
                           void *result_info, uint32_t type, BOOL ansi) {
-    if (type == 0x02AB) { /* NtUserCallWindowProc */
-        return call_wndproc((uint64_t)(uintptr_t)result_info, hwnd, msg, wParam, lParam, ansi);
+    if (msg == 0x0081 || type == 0x029E) w32_log3("MC", hwnd, msg, type);
+    if (type == 0x02AB) { /* NtUserCallWindowProc: fill params only, caller dispatches */
+        WIN_PROC_PARAMS *p = (WIN_PROC_PARAMS *)result_info;
+        if (!p) return 0;
+        if (!fill_win_proc_params(p, hwnd, msg, wParam, lParam, ansi, 5 /* CALLWINDOWPROC */))
+            return 0;
+        return 1;
+    }
+    if (type == 0x3001) { /* NtUserGetDispatchParams: fill params for DispatchMessage */
+        WIN_PROC_PARAMS *p = (WIN_PROC_PARAMS *)result_info;
+        if (!p) return 0;
+        WND_ENTRY *w = find_wnd(hwnd);
+        if (!w) { RtlSetLastWin32Error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        if (!fill_win_proc_params(p, hwnd, msg, wParam, lParam, ansi, 4 /* DISPATCHMESSAGE */))
+            return 0;
+        return 1;
     }
     if (type == 0x029E) { /* NtUserDefWindowProc */
         if (msg == 0x0081 /* WM_NCCREATE */) return 1;
@@ -1288,16 +1786,46 @@ int64_t NtUserMessageCall(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lPar
         }
         return 0;
     }
-    if (type != 0x02B1 /* NtUserSendMessage */ &&
-        type != 0x02B3 /* NtUserSendMessageTimeout */ &&
-        type != 0x02B7 /* NtUserSendNotifyMessage */ &&
-        type != 0x02B8 /* NtUserSendMessageCallback */) {
-        return 0; /* Do NOT recurse on SpyEnter/SpyExit/GetDispatchParams/etc. */
+    if (type == 0x02B1) { /* NtUserSendMessage: fill params only, caller dispatches via dispatch_send_message */
+        WIN_PROC_PARAMS *p = (WIN_PROC_PARAMS *)result_info;
+        WND_ENTRY *w = find_wnd(hwnd);
+        if (!w || !p) { if (p) p->hwnd = 0; return 0; }
+        if (!fill_win_proc_params(p, hwnd, msg, wParam, lParam, ansi, 1 /* SENDMESSAGE */))
+            { p->hwnd = 0; return 0; }
+        return 0; /* Wine user32 SendMessage checks params.hwnd != 0 then dispatches */
     }
-    WND_ENTRY *w = find_wnd(hwnd);
-    uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
-    if (!wp) return 0;
-    return call_wndproc(wp, hwnd, msg, wParam, lParam, ansi);
+    if (type == 0x02B3) { /* NtUserSendMessageTimeout: direct call, write result */
+        WND_ENTRY *w = find_wnd(hwnd);
+        uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
+        if (!wp) {
+            if (result_info) *(uint64_t *)((uint8_t *)result_info + 8) = 0;
+            return 0;
+        }
+        int64_t r = call_wndproc(wp, hwnd, msg, wParam, lParam, ansi);
+        if (result_info) *(uint64_t *)((uint8_t *)result_info + 8) = (uint64_t)r;
+        return r;
+    }
+    if (type == 0x02B7) { /* NtUserSendNotifyMessage: direct call, return BOOL */
+        WND_ENTRY *w = find_wnd(hwnd);
+        uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
+        if (!wp) return 0;
+        call_wndproc(wp, hwnd, msg, wParam, lParam, ansi);
+        return 1;
+    }
+    if (type == 0x02B8) { /* NtUserSendMessageCallback: direct call then callback */
+        WND_ENTRY *w = find_wnd(hwnd);
+        uint64_t wp = (w && w->wndproc) ? w->wndproc : g_window_wndproc;
+        if (!wp) return 0;
+        int64_t lret = call_wndproc(wp, hwnd, msg, wParam, lParam, ansi);
+        if (result_info) {
+            void (*callback)(HWND, uint32_t, uint64_t, int64_t) =
+                (void (*)(HWND, uint32_t, uint64_t, int64_t))*(uint64_t *)(uintptr_t)result_info;
+            uint64_t data = *(uint64_t *)((uint8_t *)result_info + 8);
+            if (callback) callback(hwnd, msg, data, lret);
+        }
+        return 1;
+    }
+    return 0; /* Do NOT recurse on SpyEnter/SpyExit/etc. */
 }
 
 BOOL NtUserTranslateMessage(MSG *msg) {
@@ -1315,7 +1843,9 @@ BOOL NtUserTranslateMessage(MSG *msg) {
 }
 
 HDC NtUserBeginPaint(HWND hwnd, PAINTSTRUCT *ps) {
-    (void)hwnd;
+    bind_dc_to_hwnd((HDC)0xDC01, hwnd);
+    DC_STATE *dc = find_dc((HDC)0xDC01);
+    w32_log3("BeginP", hwnd, (uint64_t)dc->win_w, (uint64_t)dc->win_h);
     if (ps) {
         ps->hdc = (HDC)0xDC01;
         ps->fErase = 1;
@@ -1324,8 +1854,8 @@ HDC NtUserBeginPaint(HWND hwnd, PAINTSTRUCT *ps) {
         ps->fGraphicsMode = 1;
         ps->rcPaint.left = 0;
         ps->rcPaint.top = 0;
-        ps->rcPaint.right = (int32_t)g_surf.width;
-        ps->rcPaint.bottom = (int32_t)g_surf.height;
+        ps->rcPaint.right = dc->win_w;
+        ps->rcPaint.bottom = dc->win_h;
         ps->eraseCount = 0;
         ps->reserved1 = 0;
         ps->reserved2 = 0;
@@ -1356,8 +1886,17 @@ BOOL NtUserSystemParametersInfo(uint32_t action, uint32_t param, void *pv, uint3
     return FALSE;
 }
 
-HDC NtUserGetDC(HWND hwnd) { (void)hwnd; return g_surf_alive ? (HDC)0xDC01 : 0; }
-HDC NtUserGetWindowDC(HWND hwnd) { (void)hwnd; return g_surf_alive ? (HDC)0xDC01 : 0; }
+HDC NtUserGetDC(HWND hwnd) {
+    if (!g_surf_alive) return 0;
+    bind_dc_to_hwnd((HDC)0xDC01, hwnd);
+    return (HDC)0xDC01;
+}
+HDC NtUserGetWindowDC(HWND hwnd) {
+    if (!g_surf_alive) return 0;
+    bind_dc_to_hwnd((HDC)0xDC01, hwnd);
+    find_dc((HDC)0xDC01)->org_y = 0;
+    return (HDC)0xDC01;
+}
 
 NTSTATUS NtUserQueryWindow(HWND hwnd, uint32_t field, void *data) {
     if (!data) return STATUS_INVALID_PARAMETER;
@@ -1404,6 +1943,7 @@ uint16_t NtUserRegisterClassExWOW(
         const uint8_t *src = (const uint8_t *)wc;
         for (int i = 0; i < 128; i++) e->wc[i] = src[i];
     }
+    w32_log3("RegC", atom, name ? (uint64_t)name->Length : 0, wc ? *(uint64_t *)((uint8_t *)wc + 8) : 0);
     return atom;
 }
 
@@ -1592,6 +2132,20 @@ int32_t NtGdiIntersectClipRect(HDC hdc, int32_t l, int32_t t, int32_t r, int32_t
     return (dc->clip.right > dc->clip.left && dc->clip.bottom > dc->clip.top) ? 2 : 1;
 }
 
+int32_t NtGdiGetAppClipBox(HDC hdc, RECT *rect) {
+    if (!rect) return 0;
+    DC_STATE *dc = find_dc(hdc);
+    if (dc->has_clip) {
+        *rect = dc->clip;
+    } else {
+        rect->left = 0;
+        rect->top = 0;
+        rect->right = dc->win_w > 0 ? dc->win_w : (int32_t)g_surf.width;
+        rect->bottom = dc->win_h > 0 ? dc->win_h : (int32_t)g_surf.height;
+    }
+    return (rect->right > rect->left && rect->bottom > rect->top) ? 2 /* SIMPLEREGION */ : 1 /* NULLREGION */;
+}
+
 int32_t NtGdiExcludeClipRect(HDC hdc, int32_t l, int32_t t, int32_t r, int32_t b) {
     (void)hdc; (void)l; (void)t; (void)r; (void)b;
     return 2;
@@ -1642,6 +2196,7 @@ BOOL NtGdiPatBlt(HDC hdc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t r
     DC_STATE *dc = find_dc(hdc);
     GDI_OBJ *br = find_obj(dc->brush);
     uint32_t col = br ? br->color : 0xFF3A3A4Cu;
+    w32_log3("PatB", (uint64_t)(uint32_t)w, (uint64_t)(uint32_t)h, col);
     for (int32_t py = y; py < y + h; py++) {
         for (int32_t px = x; px < x + w; px++) draw_pixel_clipped(hdc, px, py, col);
     }
@@ -1799,6 +2354,7 @@ BOOL NtGdiExtTextOutW(HDC hdc, int32_t x, int32_t y, uint32_t flags, RECT *clip,
     DC_STATE *dc = find_dc(hdc);
     uint32_t fg = dc->text_color;
     uint32_t bg = dc->bk_color;
+    w32_log3("TextO", len, fg, bg);
     int opaque = (dc->bk_mode == 2);
     for (uint32_t i = 0; i < len; i++) {
         uint8_t ch = (uint8_t)(str[i] & 0x7F);
