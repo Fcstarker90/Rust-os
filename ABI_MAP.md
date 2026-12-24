@@ -532,6 +532,20 @@ Reference: `IMAGE_*` structs in `Win11Src-main/NT/public/sdk/inc/winnt.h`
 No new SSDT syscalls in M12: AFD is an internal layer over the stack
 API (ob-backed AFD objects are future work, S15e).
 
+### Phase W1: Streaming PE32+ Loader + SSDTs 81–89 (`nt/src/ssdt.rs`, `ntdll_pe/ntdll.c`, `kernel/src/main.rs`, `fs/src/fat32.rs`, 2026-12-24, WHPX `WIN-CLI-PASS`)
+
+| SSDT | Name | Role / Signature Notes |
+|---:|---|---|
+| 81 | `PROTECT_VIRTUAL_MEMORY` | `NtProtectVirtualMemory`: real leaf PTE RW/RX/RO updates + `invlpg` TLB flush |
+| 82 | `CREATE_SECTION` | `NtCreateSection`: anonymous `SEC_COMMIT` and file-backed section objects (`W1_SECTIONS`) |
+| 83 | `MAP_VIEW_OF_SECTION` | `NtMapViewOfSection`: maps section backing frames into user VA |
+| 84 | `UNMAP_VIEW_OF_SECTION` | `NtUnmapViewOfSection`: unmaps view from user VA |
+| 85 | `CREATE_PIPE` | `NtCreateNamedPipeFile` / `CreatePipe`: `W1_PIPES` ring-buffer pipe hooked into `read_file`/`write_file`/`close_handle` |
+| 86 | `SET_INFORMATION_FILE` | `NtSetInformationFile`: `FileRenameInformation`(10, FAT32 `rename_file`), `FileDispositionInformation`(13), `FilePositionInformation`(14), `FileEndOfFileInformation`(20) |
+| 87 | `QUERY_INFORMATION_FILE` | `NtQueryInformationFile`: `FileBasicInformation`(4), `FileStandardInformation`(5), `FileNameInformation`(9), `FilePositionInformation`(14) |
+| 88 | `QUERY_DIRECTORY_FILE_NT` | `NtQueryDirectoryFile`: handle-based wildcard `*`/`?` matching (`w1_match_wildcard_ci`), classes 1/2/3/12 |
+| 89 | `LDR_LOAD_DLL` | `NtLdrLoadDll`: seeds from `PEB.Ldr`, recursively stream-loads missing DLLs via `load_pe_streaming_fat32`, patches IATs/forwarders, returns 64-byte leaf-first `(DllBase, EntryPoint)` records for ring-3 `DllMain` |
+
 ---
 
 ## 4. Planned ABI Surfaces (not yet defined — do not invent layouts early)

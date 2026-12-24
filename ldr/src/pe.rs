@@ -6,7 +6,7 @@
 //! truncated/lying headers are `STATUS_INVALID_IMAGE_FORMAT`.
 
 use crate::VaMem;
-use mm::paging::{PageFlags, PTE_NX, PTE_PRESENT, PTE_USER};
+use mm::paging::{PageFlags, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE};
 use ntabi::{KernelResult, NtStatus};
 
 /// IMAGE_* constants (winnt.h values).
@@ -114,9 +114,19 @@ fn u64_at(b: &[u8], off: usize) -> KernelResult<u64> {
 /// Map section characteristics to page flags under strict W^X.
 /// RWX sections are rejected (no audited exception in the image path).
 pub fn section_protection(characteristics: u32) -> KernelResult<PageFlags> {
+    section_protection_ex(characteristics, false)
+}
+
+/// Map section characteristics to page flags; when `allow_rwx` is true
+/// (legacy PE32/WOW64 compat binaries such as retail Win32 games),
+/// RWX sections are mapped RWX instead of failing `INVALID_IMAGE_FORMAT`.
+pub fn section_protection_ex(characteristics: u32, allow_rwx: bool) -> KernelResult<PageFlags> {
     let exec = characteristics & img::SCN_MEM_EXECUTE != 0;
     let write = characteristics & img::SCN_MEM_WRITE != 0;
     if exec && write {
+        if allow_rwx {
+            return Ok(PageFlags(PTE_PRESENT | PTE_WRITE | PTE_USER));
+        }
         return Err(err());
     }
     Ok(if exec {
@@ -132,6 +142,18 @@ pub fn section_protection(characteristics: u32) -> KernelResult<PageFlags> {
 /// (machine, magic) pair must agree: AMD64ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂPE32+, I386ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂPE32 ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â
 /// mismatched pairs are `STATUS_INVALID_IMAGE_FORMAT`.
 pub fn parse_pe(bytes: &[u8]) -> KernelResult<PeInfo> {
+    parse_pe_with_len(bytes, bytes.len() as u64)
+}
+
+/// Parse PE32+/PE32 headers from a header prefix slice (`hdr_bytes`),
+/// validating section raw-data ranges against the full `file_len` so
+/// streaming loaders can handle >100 MiB binaries without buffering the
+/// entire file in the kernel heap.
+pub fn parse_pe_streaming(hdr_bytes: &[u8], file_len: u64) -> KernelResult<PeInfo> {
+    parse_pe_with_len(hdr_bytes, file_len)
+}
+
+fn parse_pe_with_len(bytes: &[u8], file_len: u64) -> KernelResult<PeInfo> {
     if bytes.len() < 64 || u16_at(bytes, 0)? != img::DOS_SIGNATURE {
         return Err(err());
     }
@@ -224,8 +246,8 @@ pub fn parse_pe(bytes: &[u8]) -> KernelResult<PeInfo> {
         };
         // Raw data must lie inside the file (when present).
         if s.raw_size > 0 {
-            let end = s.raw_offset.checked_add(s.raw_size).ok_or_else(err)? as usize;
-            if end > bytes.len() {
+            let end = s.raw_offset.checked_add(s.raw_size).ok_or_else(err)? as u64;
+            if end > file_len {
                 return Err(err());
             }
         }
@@ -277,6 +299,12 @@ pub fn rva_to_offset(info: &PeInfo, rva: u64) -> KernelResult<u64> {
 
 /// Build the mapping plan, enforcing W^X and non-overlap.
 pub fn load_plan(info: &PeInfo) -> KernelResult<LoadPlan> {
+    load_plan_ex(info, false)
+}
+
+/// Build the mapping plan; when `allow_rwx` is true, RWX sections are
+/// permitted for legacy PE32/WOW64 compat binaries.
+pub fn load_plan_ex(info: &PeInfo, allow_rwx: bool) -> KernelResult<LoadPlan> {
     let mut segments = [LoadSegment {
         va_offset: 0,
         file_offset: 0,
@@ -318,7 +346,7 @@ pub fn load_plan(info: &PeInfo) -> KernelResult<LoadPlan> {
             file_offset: s.raw_offset as u64,
             file_size: s.raw_size as u64,
             mem_size,
-            flags: section_protection(s.characteristics)?,
+            flags: section_protection_ex(s.characteristics, allow_rwx)?,
         };
         count += 1;
     }
@@ -1063,6 +1091,37 @@ mod tests {
         let plan = super::load_plan(&info).unwrap();
         assert_eq!(plan.segment_count, 1);
         assert!(plan.segments[0].flags.is_executable());
+        // Verify streaming header parse accepts >100 MiB PE32+ without buffering.
+        let mut hdr = [0u8; 512];
+        hdr[0..2].copy_from_slice(&img::DOS_SIGNATURE.to_le_bytes());
+        hdr[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        hdr[0x40..0x44].copy_from_slice(&img::NT_SIGNATURE.to_le_bytes());
+        hdr[0x44..0x46].copy_from_slice(&img::MACHINE_AMD64.to_le_bytes());
+        hdr[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        hdr[0x54..0x56].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = 0x58usize;
+        hdr[opt..opt + 2].copy_from_slice(&img::MAGIC_PE32_PLUS.to_le_bytes());
+        hdr[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        hdr[opt + 24..opt + 32].copy_from_slice(&0x14000_0000u64.to_le_bytes());
+        hdr[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        hdr[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        let big_size = 120u32 * 1024 * 1024;
+        hdr[opt + 56..opt + 60].copy_from_slice(&(big_size + 0x1000).to_le_bytes());
+        hdr[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        hdr[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sh = opt + 0xF0;
+        hdr[sh..sh + 5].copy_from_slice(b".text");
+        hdr[sh + 8..sh + 12].copy_from_slice(&big_size.to_le_bytes());
+        hdr[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        hdr[sh + 16..sh + 20].copy_from_slice(&big_size.to_le_bytes());
+        hdr[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        hdr[sh + 36..sh + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let sinfo = parse_pe_streaming(&hdr, (0x200 + big_size) as u64).unwrap();
+        assert_eq!(sinfo.size_of_image, big_size + 0x1000);
+        assert_eq!(
+            parse_pe_streaming(&hdr, (0x200 + big_size - 1) as u64).unwrap_err(),
+            NtStatus::INVALID_IMAGE_FORMAT
+        );
         // Mismatched (machine, magic) pairs fail closed.
         let bad1 = pe32_header(img::MACHINE_AMD64, img::MAGIC_PE32);
         assert_eq!(parse_pe(&bad1).unwrap_err(), NtStatus::INVALID_IMAGE_FORMAT);

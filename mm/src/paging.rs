@@ -202,12 +202,43 @@ impl Mapper {
         phys: u64,
         flags: PageFlags,
     ) -> KernelResult<()> {
+        self.map_inner(mem, alloc_frame, va, phys, flags, false)
+    }
+
+    /// Map one 4 KiB page for an audited legacy PE32/WOW64 compat image
+    /// that carries RWX sections (e.g. retail Win32 games). All other
+    /// callers must use [`Self::map`], which enforces strict W^X.
+    pub fn map_compat_rwx<M: PhysMem, F: FnMut() -> KernelResult<u64>>(
+        &self,
+        mem: &mut M,
+        alloc_frame: &mut F,
+        va: u64,
+        phys: u64,
+        flags: PageFlags,
+    ) -> KernelResult<()> {
+        if !flags.is_user() {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        self.map_inner(mem, alloc_frame, va, phys, flags, true)
+    }
+
+    fn map_inner<M: PhysMem, F: FnMut() -> KernelResult<u64>>(
+        &self,
+        mem: &mut M,
+        alloc_frame: &mut F,
+        va: u64,
+        phys: u64,
+        flags: PageFlags,
+        allow_rwx: bool,
+    ) -> KernelResult<()> {
         if !is_canonical(va) || va % crate::PAGE_SIZE != 0 || phys % crate::PAGE_SIZE != 0 {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        flags.validate_wx()?;
-        if flags.is_executable() && flags.is_writable() {
-            return Err(NtStatus::INVALID_PARAMETER); // unreachable; belt+braces
+        if !allow_rwx {
+            flags.validate_wx()?;
+            if flags.is_executable() && flags.is_writable() {
+                return Err(NtStatus::INVALID_PARAMETER); // unreachable; belt+braces
+            }
         }
         let pdpt = self.descend(mem, alloc_frame, self.root_phys, pml4_index(va), flags)?;
         let pd = self.descend(mem, alloc_frame, pdpt, pdpt_index(va), flags)?;

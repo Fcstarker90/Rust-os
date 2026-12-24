@@ -685,9 +685,50 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
     }
     serial::write_str("\n");
 
+    if vector == 13 && rip >= 0x10000 && rip < 0x0000_8000_0000_0000 {
+        let rax = unsafe { *frame.add(14) };
+        let rcx = unsafe { *frame.add(13) };
+        let rdx = unsafe { *frame.add(12) };
+        let rbx = unsafe { *frame.add(11) };
+        let cs = unsafe { *frame.add(18) };
+        let usp = unsafe { *frame.add(20) };
+        serial::write_str("HAL #GP cs=");
+        serial::write_u64_hex(cs);
+        serial::write_str(" rax=");
+        serial::write_u64_hex(rax);
+        serial::write_str(" rcx=");
+        serial::write_u64_hex(rcx);
+        serial::write_str(" rdx=");
+        serial::write_u64_hex(rdx);
+        serial::write_str(" rbx=");
+        serial::write_u64_hex(rbx);
+        serial::write_str(" usp=");
+        serial::write_u64_hex(usp);
+        serial::write_str("\n");
+        if usp >= 0x1000 && usp < 0x0000_8000_0000_0000 {
+            serial::write_str("HAL #GP stack:");
+            for i in 0..8u64 {
+                let v = unsafe { *((usp + i * 4) as *const u32) };
+                serial::write_str(" ");
+                serial::write_u64_hex(v as u64);
+            }
+            serial::write_str("\n");
+        }
+    }
+
     // User-mode ud2 (Rust panic abort): dump the user stack top so
     // the panic call chain is identifiable.
     if vector == 6 && rip >= 0x10000 && rip < 0x0000_8000_0000_0000 {
+        let cs = unsafe { *frame.add(if has_err { 18 } else { 17 }) };
+        serial::write_str("HAL #UD cs=");
+        serial::write_u64_hex(cs);
+        serial::write_str(" bytes:");
+        for i in 0..16u64 {
+            let b = unsafe { *((rip + i) as *const u8) };
+            serial::write_str(" ");
+            serial::write_u64_hex(b as u64);
+        }
+        serial::write_str("\n");
         let usp = unsafe { *frame.add(if has_err { 20 } else { 19 }) };
         serial::write_str("HAL user stack @");
         serial::write_u64_hex(usp);
@@ -740,6 +781,43 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
                     let v = unsafe { *((usp + i * 4) as *const u32) };
                     serial::write_str(" ");
                     serial::write_u64_hex(v as u64);
+                }
+            }
+            serial::write_str("\n");
+        } else {
+            // Kernel-mode #PF: dump CS, RSP, regs, and top 8 stack qwords.
+            // SAFETY: fault frame layout from dispatcher asm; stack is readable.
+            let cs = unsafe { *frame.add(18) };
+            let ksp = unsafe { *frame.add(20) };
+            let rax = unsafe { *frame.add(14) };
+            let rcx = unsafe { *frame.add(13) };
+            let rdx = unsafe { *frame.add(12) };
+            let rbx = unsafe { *frame.add(11) };
+            let rbp = unsafe { *frame.add(10) };
+            serial::write_str("HAL kPF cs=");
+            serial::write_u64_hex(cs);
+            serial::write_str(" ksp=");
+            serial::write_u64_hex(ksp);
+            serial::write_str(" rax=");
+            serial::write_u64_hex(rax);
+            serial::write_str(" rcx=");
+            serial::write_u64_hex(rcx);
+            serial::write_str(" rdx=");
+            serial::write_u64_hex(rdx);
+            serial::write_str(" rbx=");
+            serial::write_u64_hex(rbx);
+            serial::write_str(" rbp=");
+            serial::write_u64_hex(rbp);
+            serial::write_str("\n");
+            let sp_base = frame as u64 + 22 * 8;
+            serial::write_str("HAL kPF stack @");
+            serial::write_u64_hex(sp_base);
+            serial::write_str(":");
+            if sp_base >= 0xFFFF_8000_0000_0000 {
+                for i in 0..8u64 {
+                    let v = unsafe { *((sp_base + i * 8) as *const u64) };
+                    serial::write_str(" ");
+                    serial::write_u64_hex(v);
                 }
             }
             serial::write_str("\n");

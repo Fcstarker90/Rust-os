@@ -3,6 +3,16 @@
 Read at the start of every session. Update at the end of every finished module.
 ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
+## Phase W1 — Windows NT / Win32 Compatibility (2026-12-24, WHPX `WIN-CLI-PASS`)
+
+- **`COMPAT_SCORECARD.md` created**: tracks objective export coverage and unmodified x64 `.exe` test matrix (0 `ldr/src/shim.rs` shims).
+- **`ntdll.dll` exports**: `170 / 534` (364 stubs) → **`193 / 541` real (348 stubs)** (+23 real exports, −16 stubs).
+- **Streaming PE32+ loader**: `ldr::parse_pe_streaming` + `kernel::load_pe_streaming_fat32` (256 KiB fixed scratch → user physical frames; removes 96 MiB `kheap` ceiling).
+- **New SSDTs 81–89**: `PROTECT_VIRTUAL_MEMORY`, `CREATE_SECTION`/`MAP_VIEW_OF_SECTION`/`UNMAP_VIEW_OF_SECTION`, `CREATE_PIPE` (`W1_PIPES`), `SET_INFORMATION_FILE` (incl. `FileRenameInformation=10` via FAT32 `rename_file`), `QUERY_INFORMATION_FILE`, `QUERY_DIRECTORY_FILE_NT` (wildcard `*`/`?`), and **`LDR_LOAD_DLL`** (recursive streaming load + leaf-first ring-3 `DllMain`).
+- **Staged**: **45** real LGPL-2.1 Wine 10.0 `System32` DLLs + 5 unmodified Wine 10.0 x64 `.exe`s (`cmd.exe`, `notepad.exe`, `regedit.exe`, `hostname.exe`, `whoami.exe`).
+- **WHPX `target/w1-cli11.log` (0 shims)**: `WIN-HOST` (`hostname.exe`) **PASS**, `WIN-WHO` (`whoami.exe`) **PASS**, `WIN-CMD` (`cmd.exe /c echo WIN-CLI-ECHO-OK && dir C:\`) **PASS** (`WIN-CLI-ECHO-OK` printed, `dir C:\` parsed through `Writing volume for 'C:'`, 0 `DLL-MISSING` on `dir`, `overflow=0`). Honest caveat: `dir C:\` volume-header query (`cannot open device`) awaits `FileFsVolumeInformation` in `NtQueryVolumeInformationFile`.
+- **Next**: Phase W2 — fix async Wine `×` close teardown (`< 500 ms`, `overflow=0`), expand `win32u.dll` (child HWNDs, GDI memory DCs/bitmaps/fonts/brushes/pens/clipping, menus, caret, `CF_UNICODETEXT` clipboard), test unmodified `notepad.exe` + `regedit.exe` live under WHPX, and re-probe streaming `rustyfiles.exe`.
+
 ## Current Phase
 
 **Autonomous execution mode** (directive 2026-12-12): work `ROADMAP.md`

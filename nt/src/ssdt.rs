@@ -124,6 +124,20 @@ pub mod number {
     pub const ENUMERATE_VALUE_KEY: u64 = 79;
     /// NtQueryKey (Stage 3C Registry): key info (class, counts).
     pub const QUERY_KEY: u64 = 80;
+    /// Phase W1: VirtualProtect (`NtProtectVirtualMemory`).
+    pub const PROTECT_VIRTUAL_MEMORY: u64 = 81;
+    /// Phase W1: anonymous + file-backed sections.
+    pub const CREATE_SECTION: u64 = 82;
+    pub const MAP_VIEW_OF_SECTION: u64 = 83;
+    pub const UNMAP_VIEW_OF_SECTION: u64 = 84;
+    /// Phase W1: anonymous ring-buffer pipe (`CreatePipe`).
+    pub const CREATE_PIPE: u64 = 85;
+    /// Phase W1: complete FAT32 file & directory info syscalls.
+    pub const SET_INFORMATION_FILE: u64 = 86;
+    pub const QUERY_INFORMATION_FILE: u64 = 87;
+    pub const QUERY_DIRECTORY_FILE_NT: u64 = 88;
+    /// Phase W1: runtime recursive streaming `LdrLoadDll` (leaf-first ring-3 DllMain).
+    pub const LDR_LOAD_DLL: u64 = 89;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -603,6 +617,88 @@ pub trait SysServices {
     fn gdi_inject_input_event(&mut self, _handle: u64, _event_bytes: &[u8; 32]) -> NtStatus {
         NtStatus::NOT_IMPLEMENTED
     }
+    /// Phase W1: update page-table protection for `[base, base+size)` (SSDT 81).
+    /// Returns previous Win32 `PAGE_*` protection.
+    fn protect_virtual_memory(
+        &mut self,
+        _base: u64,
+        _size: u64,
+        _new_protect: u32,
+    ) -> KernelResult<u32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: create an anonymous or file-backed section (SSDT 82).
+    fn create_section(
+        &mut self,
+        _max_size: u64,
+        _protect: u32,
+        _alloc_attrs: u32,
+        _file_handle: u64,
+    ) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: map a view of a section into the current process (SSDT 83).
+    /// Returns `(mapped_base, mapped_view_size)`.
+    fn map_view_of_section(
+        &mut self,
+        _section_handle: u64,
+        _base_hint: u64,
+        _view_size: u64,
+        _file_offset: u64,
+        _protect: u32,
+    ) -> KernelResult<(u64, u64)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: unmap a mapped section view (SSDT 84).
+    fn unmap_view_of_section(&mut self, _base: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Phase W1: create an anonymous ring-buffer pipe (SSDT 85).
+    /// Returns `(read_handle, write_handle)`.
+    fn create_pipe(&mut self, _capacity: u32) -> KernelResult<(u64, u64)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: `NtSetInformationFile` (SSDT 86).
+    fn set_information_file(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _data: &[u8],
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Phase W1: `NtQueryInformationFile` (SSDT 87). Returns bytes written.
+    fn query_information_file(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _out: &mut [u8],
+    ) -> KernelResult<usize> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: `NtQueryDirectoryFile` handle-based enumeration (SSDT 88).
+    /// Returns bytes written (0 when no more entries match).
+    fn query_directory_file_nt(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _pattern: &[u8],
+        _restart: bool,
+        _out: &mut [u8],
+    ) -> KernelResult<usize> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Phase W1: runtime `LdrLoadDll` (SSDT 89). Loads `name` and missing
+    /// transitive deps into the active process CR3, patches IATs, and fills
+    /// `out_recs` (64-byte leaf-first records: base@0, entry@8, size@16,
+    /// name_len@20, name@24). Returns `(primary_base, newly_loaded_count)`.
+    fn ldr_load_dll(
+        &mut self,
+        _name: &[u8],
+        _out_recs: &mut [[u8; 64]],
+    ) -> KernelResult<(u64, usize)> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
 }
 
 /// In/out parameters for `NtAllocateVirtualMemory` (copied once from
@@ -735,6 +831,15 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::DEBUG_TRACE_STUB, handle_debug_trace_stub);
     table.register(number::GLOBAL_MEMORY_STATUS_EX, handle_global_memory_status_ex);
     table.register(number::QUERY_VIRTUAL_MEMORY, handle_query_virtual_memory);
+    table.register(number::PROTECT_VIRTUAL_MEMORY, handle_protect_virtual_memory);
+    table.register(number::CREATE_SECTION, handle_create_section);
+    table.register(number::MAP_VIEW_OF_SECTION, handle_map_view_of_section);
+    table.register(number::UNMAP_VIEW_OF_SECTION, handle_unmap_view_of_section);
+    table.register(number::CREATE_PIPE, handle_create_pipe);
+    table.register(number::SET_INFORMATION_FILE, handle_set_information_file);
+    table.register(number::QUERY_INFORMATION_FILE, handle_query_information_file);
+    table.register(number::QUERY_DIRECTORY_FILE_NT, handle_query_directory_file_nt);
+    table.register(number::LDR_LOAD_DLL, handle_ldr_load_dll);
     table
 }
 
@@ -857,12 +962,29 @@ fn handle_set_file_pointer(request: &SysRequest, services: &mut dyn SysServices)
 }
 
 /// `NtGetProcAddress` (SSDT 13, internal): (module_base,
-/// name*, out_addr*).
+/// name_or_ordinal, out_addr*).
 fn handle_get_proc_address(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
     let mut name = [0u8; 128];
-    let nlen = match copy_ansi_cstr(services, request.arg(1), &mut name) {
-        Ok(n) => n,
-        Err(s) => return s,
+    let nlen = if request.arg(1) > 0 && request.arg(1) < 0x10000 {
+        // Win32 MAKEINTRESOURCEA(ordinal) lookup: encode as "#<dec>".
+        name[0] = b'#';
+        let mut tmp = [0u8; 8];
+        let mut v = request.arg(1) as u16;
+        let mut i = 0usize;
+        while v > 0 {
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            i += 1;
+        }
+        for k in 0..i {
+            name[1 + k] = tmp[i - 1 - k];
+        }
+        1 + i
+    } else {
+        match copy_ansi_cstr(services, request.arg(1), &mut name) {
+            Ok(n) => n,
+            Err(s) => return s,
+        }
     };
     match services.get_proc_address(request.arg(0), &name[..nlen]) {
         Ok(addr) => {
@@ -2131,6 +2253,265 @@ impl IoStatusBlock {
         // byte view is exactly its representation (no padding reads
         // beyond the initialized _reserved field, which we zero).
         unsafe { &*(self as *const IoStatusBlock as *const [u8; 16]) }
+    }
+}
+
+/// `NtProtectVirtualMemory` (SSDT 81): (proc, base*, size*, new_prot, old_prot*).
+fn handle_protect_virtual_memory(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let base_ptr = request.arg(1);
+    let size_ptr = request.arg(2);
+    let new_prot = request.arg(3) as u32;
+    let old_prot_ptr = request.arg(4);
+    if base_ptr == 0 || size_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let (base, size) = match (
+        read_user_value::<dyn UserMemory, u64>(services.user_mem(), base_ptr),
+        read_user_value::<dyn UserMemory, u64>(services.user_mem(), size_ptr),
+    ) {
+        (Ok(b), Ok(s)) => (b, s),
+        _ => return NtStatus::ACCESS_VIOLATION,
+    };
+    let page_base = base & !0xFFF;
+    let page_end = (base.saturating_add(size).saturating_add(0xFFF)) & !0xFFF;
+    let aligned_size = page_end.saturating_sub(page_base);
+    if aligned_size == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    match services.protect_virtual_memory(page_base, aligned_size, new_prot) {
+        Ok(old_prot) => {
+            let _ = crate::probe::write_user_value(services.user_mem(), base_ptr, page_base);
+            let _ = crate::probe::write_user_value(services.user_mem(), size_ptr, aligned_size);
+            if old_prot_ptr != 0 {
+                let _ = crate::probe::write_user_value(services.user_mem(), old_prot_ptr, old_prot);
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtCreateSection` (SSDT 82): (out_handle*, max_size, protect, alloc_attrs, file_handle).
+fn handle_create_section(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_handle = request.arg(0);
+    let max_size = request.arg(1);
+    let protect = request.arg(2) as u32;
+    let alloc_attrs = request.arg(3) as u32;
+    let file_handle = request.arg(4);
+    if out_handle == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    match services.create_section(max_size, protect, alloc_attrs, file_handle) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_handle, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => {
+                let _ = services.close_handle(h);
+                s
+            }
+        },
+        Err(s) => s,
+    }
+}
+
+/// `NtMapViewOfSection` (SSDT 83): (sec_h, proc, base*, view_size*, file_offset, protect).
+fn handle_map_view_of_section(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let sec_h = request.arg(0);
+    let base_ptr = request.arg(2);
+    let view_size_ptr = request.arg(3);
+    let file_offset = request.arg(4);
+    let protect = request.arg(5) as u32;
+    if base_ptr == 0 || view_size_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let (base_hint, view_size) = match (
+        read_user_value::<dyn UserMemory, u64>(services.user_mem(), base_ptr),
+        read_user_value::<dyn UserMemory, u64>(services.user_mem(), view_size_ptr),
+    ) {
+        (Ok(b), Ok(s)) => (b, s),
+        _ => return NtStatus::ACCESS_VIOLATION,
+    };
+    match services.map_view_of_section(sec_h, base_hint, view_size, file_offset, protect) {
+        Ok((mapped_base, mapped_size)) => {
+            if let Err(s) =
+                crate::probe::write_user_value(services.user_mem(), base_ptr, mapped_base)
+            {
+                return s;
+            }
+            if let Err(s) =
+                crate::probe::write_user_value(services.user_mem(), view_size_ptr, mapped_size)
+            {
+                return s;
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtUnmapViewOfSection` (SSDT 84): (proc, base).
+fn handle_unmap_view_of_section(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.unmap_view_of_section(request.arg(1))
+}
+
+/// `NtCreatePipe` (SSDT 85): (out_read*, out_write*, capacity).
+fn handle_create_pipe(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_read = request.arg(0);
+    let out_write = request.arg(1);
+    let cap = request.arg(2) as u32;
+    if out_read == 0 || out_write == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    match services.create_pipe(cap) {
+        Ok((rh, wh)) => {
+            if let Err(s) = crate::probe::write_user_value(services.user_mem(), out_read, rh) {
+                let _ = services.close_handle(rh);
+                let _ = services.close_handle(wh);
+                return s;
+            }
+            if let Err(s) = crate::probe::write_user_value(services.user_mem(), out_write, wh) {
+                let _ = services.close_handle(rh);
+                let _ = services.close_handle(wh);
+                return s;
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtSetInformationFile` (SSDT 86): (handle, info_class, buf*, len).
+fn handle_set_information_file(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    let info_class = request.arg(1) as u32;
+    let buf_ptr = request.arg(2);
+    let len = request.arg(3) as usize;
+    if len > 512 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut kbuf = [0u8; 512];
+    if len > 0 {
+        if let Err(s) = copy_from_user(services.user_mem(), buf_ptr, &mut kbuf[..len]) {
+            return s;
+        }
+    }
+    services.set_information_file(handle, info_class, &kbuf[..len])
+}
+
+/// `NtQueryInformationFile` (SSDT 87): (handle, info_class, buf*, len, ret_len*).
+fn handle_query_information_file(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let handle = request.arg(0);
+    let info_class = request.arg(1) as u32;
+    let buf_ptr = request.arg(2);
+    let len = (request.arg(3) as usize).min(512);
+    let ret_len_ptr = request.arg(4);
+    let mut kbuf = [0u8; 512];
+    match services.query_information_file(handle, info_class, &mut kbuf[..len]) {
+        Ok(written) => {
+            if written > 0 {
+                if let Err(s) = copy_to_user(services.user_mem(), buf_ptr, &kbuf[..written]) {
+                    return s;
+                }
+            }
+            if ret_len_ptr != 0 {
+                let _ = crate::probe::write_user_value(
+                    services.user_mem(),
+                    ret_len_ptr,
+                    written as u64,
+                );
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtQueryDirectoryFile` handle-based (SSDT 88):
+/// (handle, info_class, out_buf*, out_len, pattern_ansi*, restart, ret_len*).
+fn handle_query_directory_file_nt(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    let handle = request.arg(0);
+    let info_class = request.arg(1) as u32;
+    let buf_ptr = request.arg(2);
+    let len = (request.arg(3) as usize).min(4096);
+    let pat_ptr = request.arg(4);
+    let restart = request.arg(5) != 0;
+    let ret_len_ptr = request.arg(6);
+    let mut pat = [0u8; 128];
+    let pat_len = if pat_ptr != 0 {
+        match copy_ansi_cstr(services, pat_ptr, &mut pat) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
+    } else {
+        0
+    };
+    let mut kbuf = [0u8; 4096];
+    match services.query_directory_file_nt(handle, info_class, &pat[..pat_len], restart, &mut kbuf[..len]) {
+        Ok(0) => NtStatus(0x8000_0006), // STATUS_NO_MORE_FILES
+        Ok(written) => {
+            if let Err(s) = copy_to_user(services.user_mem(), buf_ptr, &kbuf[..written]) {
+                return s;
+            }
+            if ret_len_ptr != 0 {
+                let _ = crate::probe::write_user_value(
+                    services.user_mem(),
+                    ret_len_ptr,
+                    written as u64,
+                );
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// `NtLdrLoadDll` (SSDT 89): (name_ansi*, out_base*, out_recs*, max_recs, out_count*).
+fn handle_ldr_load_dll(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let name_ptr = request.arg(0);
+    let out_base_ptr = request.arg(1);
+    let out_recs_ptr = request.arg(2);
+    let max_recs = (request.arg(3) as usize).min(32);
+    let out_count_ptr = request.arg(4);
+    if name_ptr == 0 || out_base_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut name = [0u8; 128];
+    let nlen = match copy_ansi_cstr(services, name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    let mut recs = [[0u8; 64]; 32];
+    match services.ldr_load_dll(&name[..nlen], &mut recs[..max_recs]) {
+        Ok((base, count)) => {
+            if let Err(s) = crate::probe::write_user_value(services.user_mem(), out_base_ptr, base) {
+                return s;
+            }
+            if out_recs_ptr != 0 && count > 0 {
+                let raw = unsafe {
+                    core::slice::from_raw_parts(recs.as_ptr() as *const u8, count * 64)
+                };
+                if let Err(s) = copy_to_user(services.user_mem(), out_recs_ptr, raw) {
+                    return s;
+                }
+            }
+            if out_count_ptr != 0 {
+                let _ = crate::probe::write_user_value(
+                    services.user_mem(),
+                    out_count_ptr,
+                    count as u64,
+                );
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
     }
 }
 

@@ -609,6 +609,75 @@ impl Fat32Volume {
         self.mark_deleted(dev, parent_cluster, &raw_name)
     }
 
+    /// Rename a file within its parent directory (`FileRenameInformation`).
+    pub fn rename_file(
+        &self,
+        dev: &mut dyn BlockDevice,
+        old_path: &str,
+        new_name: &str,
+    ) -> KernelResult<()> {
+        let (parent, old_file) = match old_path.rfind('/') {
+            Some(i) => (&old_path[..i], &old_path[i + 1..]),
+            None => ("", old_path),
+        };
+        let new_file = match new_name.rfind('/') {
+            Some(i) => &new_name[i + 1..],
+            None => new_name,
+        };
+        if old_file.is_empty() || new_file.is_empty() {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let parent_cluster = if parent.is_empty() {
+            self.root_cluster
+        } else {
+            let e = self.resolve(dev, parent)?;
+            if e.attr & ATTR_DIRECTORY == 0 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            e.first_cluster
+        };
+        let mut old_raw = [0u8; 11];
+        let mut new_raw = [0u8; 11];
+        encode_name_83(old_file, &mut old_raw)?;
+        encode_name_83(new_file, &mut new_raw)?;
+        if self.find_in_dir(dev, parent_cluster, new_file)?.is_some() {
+            return Err(NtStatus::OBJECT_NAME_COLLISION);
+        }
+        let mut sector = [0u8; 512];
+        let mut renamed = false;
+        walk_chain(self, dev, parent_cluster, |cluster, dev| {
+            if renamed {
+                return Ok(());
+            }
+            let lba = self.cluster_lba(cluster)?;
+            for s in 0..self.sectors_per_cluster {
+                let n = (self.bytes_per_sector as usize).min(sector.len());
+                dev.read_sectors(lba + s as u64, &mut sector[..n])?;
+                for e in 0..(n / 32) {
+                    let off = e * 32;
+                    if sector[off] == 0x00 {
+                        return Ok(());
+                    }
+                    if sector[off] == 0xE5 || sector[off + 11] == ATTR_LFN {
+                        continue;
+                    }
+                    if sector[off..off + 11] == old_raw {
+                        sector[off..off + 11].copy_from_slice(&new_raw);
+                        dev.write_sectors(lba + s as u64, &sector[..n])?;
+                        renamed = true;
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if renamed {
+            Ok(())
+        } else {
+            Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+        }
+    }
+
     /// Stat a path (file or directory).
     pub fn stat(&self, dev: &mut dyn BlockDevice, path: &str) -> KernelResult<FileInfo> {
         if path.is_empty() || path == "/" {

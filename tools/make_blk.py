@@ -521,12 +521,33 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "msimg32.dll": ("MSIMG32", "DLL"),
         "pdh.dll": ("PDH", "DLL"),
         "dxgi.dll": ("DXGI", "DLL"),
+        "comdlg32.dll": ("COMDLG32", "DLL"),
+        "winspool.drv": ("WINSPOOL", "DRV"),
+        "mpr.dll": ("MPR", "DLL"),
+        "propsys.dll": ("PROPSYS", "DLL"),
+        "netapi32.dll": ("NETAPI32", "DLL"),
+        "setupapi.dll": ("SETUPAPI", "DLL"),
+        "wlanapi.dll": ("WLANAPI", "DLL"),
+        "wininet.dll": ("WININET", "DLL"),
+        "winhttp.dll": ("WINHTTP", "DLL"),
+        "wintrust.dll": ("WINTRUST", "DLL"),
+        "powrprof.dll": ("POWRPROF", "DLL"),
+        "wtsapi32.dll": ("WTSAPI32", "DLL"),
+        "secur32.dll": ("SECUR32", "DLL"),
     }
     if os.path.isdir(wine_sys32):
         for fn, (stem, ext) in wine_83_map.items():
             fp = os.path.join(wine_sys32, fn)
             if os.path.isfile(fp):
                 sys32_entries.append((name83(stem, ext), False, fp, []))
+    # Stage unmodified Wine 10.0 Windows x64 executables into C:\Windows\System32\.
+    wine_exes_dir = os.path.join(repo_root, ".ref", "wine_dlls", "exes")
+    if os.path.isdir(wine_exes_dir):
+        for fn in sorted(os.listdir(wine_exes_dir)):
+            if fn.lower().endswith(".exe"):
+                stem, ext = os.path.splitext(fn)
+                fp = os.path.join(wine_exes_dir, fn)
+                sys32_entries.append((name83(stem.upper()[:8], "EXE"), False, fp, []))
     wine_nls_dir = os.path.join(repo_root, ".ref", "wine_dlls", "nls")
     nls_83_map = {
         "locale.nls": ("LOCALE", "NLS"),

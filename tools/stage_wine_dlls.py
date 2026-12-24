@@ -49,6 +49,20 @@ CORE_DLLS = [
     "msimg32.dll",
     "pdh.dll",
     "dxgi.dll",
+    # Phase W2 desktop/dialog/common-control DLLs
+    "comdlg32.dll",
+    "winspool.drv",
+    "mpr.dll",
+    "propsys.dll",
+    "netapi32.dll",
+    "setupapi.dll",
+    "wlanapi.dll",
+    "wininet.dll",
+    "winhttp.dll",
+    "wintrust.dll",
+    "powrprof.dll",
+    "wtsapi32.dll",
+    "secur32.dll",
 ]
 
 

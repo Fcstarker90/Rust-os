@@ -171,10 +171,14 @@ fn append_xstub(
         put32(out, names_off + k * 4, name_vas[idx]);
         put16(out, ords_off + k * 2, idx as u16);
     }
-    // Back-patch the `push nameVA` immediates inside the new stubs.
+    // Back-patch the `push nameVA` immediates inside generic stubs only
+    // (`emit_xstub` emits `68 00 00 00 00`); never clobber `kstub_raw!` bodies.
     for j in 0..ns {
-        let va = name_vas[old_names.len() + j];
-        out[new_stubs[j].0 + 1..new_stubs[j].0 + 5].copy_from_slice(&va.to_le_bytes());
+        let s = new_stubs[j].0;
+        if out[s] == 0x68 && out[s + 1..s + 5] == [0, 0, 0, 0] {
+            let va = name_vas[old_names.len() + j];
+            out[s + 1..s + 5].copy_from_slice(&va.to_le_bytes());
+        }
     }
     // Zero-fill to FileAlignment boundary.
     let aligned_end = (soff + 0x1FF) & !0x1FF;
@@ -691,24 +695,24 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
         0x10, 0xC7, 0x41, 0x18, 0x00, 0x00, 0xFF, 0x7F, 0xC7, 0x41, 0x1C, 0x00, 0x00, 0xFF, 0x7F,
         0xC2, 0x04, 0x00,
     ]);
-    // HeapAlloc @0x14f0 (73B)
-    out[text + 0x4f0..text + 0x4f0 + 73].copy_from_slice(&[
-        0x83, 0x3c, 0x24, 0x01, 0x74, 0x05, 0x31, 0xc0, 0xc2, 0x0c, 0x00, 0x53, 0x56, 0x57, 0x55,
-        0x6a, 0x00, 0x8b, 0x44, 0x24, 0x20, 0x50, 0x6a, 0x00, 0x6a, 0x00, 0xbf, 0x00, 0x30, 0x00,
-        0x00, 0xbd, 0x04, 0x00, 0x00, 0x00, 0x31, 0xdb, 0x4b, 0x8d, 0x0c, 0x24, 0x31, 0xd2, 0x8d,
-        0x74, 0x24, 0x08, 0x31, 0xc0, 0xcd, 0x2e, 0x85, 0xc0, 0x75, 0x05, 0x8b, 0x04, 0x24, 0xeb,
-        0x02, 0x31, 0xc0, 0x83, 0xc4, 0x10, 0x5d, 0x5f, 0x5e, 0x5b, 0xc2, 0x0c, 0x00,
+    // HeapAlloc @0x14f0 (74B): check hHeap at [esp+4], not return address at [esp].
+    out[text + 0x4f0..text + 0x4f0 + 74].copy_from_slice(&[
+        0x83, 0x7c, 0x24, 0x04, 0x01, 0x74, 0x05, 0x31, 0xc0, 0xc2, 0x0c, 0x00, 0x53, 0x56, 0x57,
+        0x55, 0x6a, 0x00, 0x8b, 0x44, 0x24, 0x20, 0x50, 0x6a, 0x00, 0x6a, 0x00, 0xbf, 0x00, 0x30,
+        0x00, 0x00, 0xbd, 0x04, 0x00, 0x00, 0x00, 0x31, 0xdb, 0x4b, 0x8d, 0x0c, 0x24, 0x31, 0xd2,
+        0x8d, 0x74, 0x24, 0x08, 0x31, 0xc0, 0xcd, 0x2e, 0x85, 0xc0, 0x75, 0x05, 0x8b, 0x04, 0x24,
+        0xeb, 0x02, 0x31, 0xc0, 0x83, 0xc4, 0x10, 0x5d, 0x5f, 0x5e, 0x5b, 0xc2, 0x0c, 0x00,
     ]);
     // HeapCreate @0x1570 (8B)
     out[text + 0x570..text + 0x570 + 8]
         .copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc2, 0x0c, 0x00]);
-    // HeapFree @0x1580 (71B)
-    out[text + 0x580..text + 0x580 + 71].copy_from_slice(&[
-        0x83, 0x3c, 0x24, 0x01, 0x74, 0x05, 0x31, 0xc0, 0xc2, 0x0c, 0x00, 0x53, 0x56, 0x57, 0x55,
-        0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x8b, 0x44, 0x24, 0x28, 0x50, 0x31, 0xdb, 0x4b, 0x8d,
-        0x0c, 0x24, 0x8d, 0x74, 0x24, 0x08, 0xbe, 0x00, 0x80, 0x00, 0x00, 0xb8, 0x03, 0x00, 0x00,
-        0x00, 0xcd, 0x2e, 0x85, 0xc0, 0x75, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x02, 0x31,
-        0xc0, 0x83, 0xc4, 0x10, 0x5d, 0x5f, 0x5e, 0x5b, 0xc2, 0x0c, 0x00,
+    // HeapFree @0x1580 (72B): check hHeap at [esp+4], not return address at [esp].
+    out[text + 0x580..text + 0x580 + 72].copy_from_slice(&[
+        0x83, 0x7c, 0x24, 0x04, 0x01, 0x74, 0x05, 0x31, 0xc0, 0xc2, 0x0c, 0x00, 0x53, 0x56, 0x57,
+        0x55, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x8b, 0x44, 0x24, 0x28, 0x50, 0x31, 0xdb, 0x4b,
+        0x8d, 0x0c, 0x24, 0x8d, 0x74, 0x24, 0x08, 0xbe, 0x00, 0x80, 0x00, 0x00, 0xb8, 0x03, 0x00,
+        0x00, 0x00, 0xcd, 0x2e, 0x85, 0xc0, 0x75, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x02,
+        0x31, 0xc0, 0x83, 0xc4, 0x10, 0x5d, 0x5f, 0x5e, 0x5b, 0xc2, 0x0c, 0x00,
     ]);
     // InitializeCriticalSection @0x15e0 (18B)
     out[text + 0x5e0..text + 0x5e0 + 18].copy_from_slice(&[
@@ -891,7 +895,7 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
     // probe-only placeholders (loaded+freed by GTA3's capability
     // probe, never GetProcAddress-walked in practice).
     {
-        let ll_table: [(&str, u32); 12] = [
+        let ll_table: [(&str, u32); 13] = [
             ("kernel32.dll", 0x1000_0000),
             ("user32.dll", 0x2000_0000),
             ("mss32.dll", 0x3000_0000),
@@ -901,12 +905,13 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
             ("ddraw.dll", 0x3400_0000),
             ("dinput8.dll", 0x3500_0000),
             ("d3d8.dll", 0x3600_0000),
-            ("dpnhpast.dll", 0x3700_0000),
+            ("d3d9.dll", 0x3700_0000),
+            ("dpnhpast.dll", 0x3900_0000),
             ("dsound.dll", 0x3800_0000),
             ("ntdll.dll", 0x1000_0000),
         ];
         let mut ll_off = 0x240usize;
-        let mut ll_vas = [0u32; 12];
+        let mut ll_vas = [0u32; 13];
         for (i, (name, _)) in ll_table.iter().enumerate() {
             ll_vas[i] = KERNEL32_32_BASE as u32 + 0x3000 + ll_off as u32;
             put_str(out, data + ll_off, name);
@@ -918,8 +923,8 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
             put32(out, data + table_off + i * 8, ll_vas[i]);
             put32(out, data + table_off + i * 8 + 4, *base);
         }
-        put32(out, data + table_off + 12 * 8, 0);
-        put32(out, data + table_off + 12 * 8 + 4, 0);
+        put32(out, data + table_off + 13 * 8, 0);
+        put32(out, data + table_off + 13 * 8 + 4, 0);
         // Patch the table VA into the LoadLibraryA stub's mov esi,imm32.
         put32(
             out,
@@ -972,13 +977,14 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
         ]
     );
 
-    // GetModuleFileNameA (36 bytes)
+    // GetModuleFileNameA (38 bytes): writes "gta_sa.exe\0" directly to
+    // lpFilename, preserving esi/edi and balancing esp before ret 12.
     kstub_raw!(
         "GetModuleFileNameA",
         &[
-            0x68, 0x67, 0x74, 0x61, 0x2D, 0x68, 0x73, 0x61, 0x2E, 0x65, 0x68, 0x78, 0x65, 0x00,
-            0x00, 0x8B, 0x7C, 0x24, 0x14, 0x89, 0xE6, 0xB9, 0x03, 0x00, 0x00, 0x00, 0xF3, 0xA5,
-            0xB8, 0x0A, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00,
+            0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x85, 0xFF, 0x74, 0x14, 0xC7, 0x07, 0x67, 0x74, 0x61,
+            0x5F, 0xC7, 0x47, 0x04, 0x73, 0x61, 0x2E, 0x65, 0xC7, 0x47, 0x08, 0x78, 0x65, 0x00,
+            0x00, 0x5F, 0xB8, 0x0A, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00,
         ]
     );
 
@@ -1183,6 +1189,22 @@ pub fn build_kernel32_32_image(out: &mut [u8], std_handle: u32) -> KernelResult<
     kstub_gen!("GetDriveTypeW", 4, Some(3));
     kstub_gen!("SetCurrentDirectoryW", 4, Some(1));
     kstub_gen!("SetHandleCount", 4, None);
+    // GTA SA (v1.0 US) static kernel32 imports.
+    // VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect) -> BOOL (1; writes old prot = PAGE_EXECUTE_READWRITE 0x40).
+    kstub_raw!(
+        "VirtualProtect",
+        &[
+            0x8B, 0x44, 0x24, 0x10, 0x85, 0xC0, 0x74, 0x06, 0xC7, 0x00, 0x40, 0x00, 0x00, 0x00,
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x10, 0x00,
+        ]
+    );
+    kstub_gen!("IsBadCodePtr", 4, None);
+    kstub_gen!("IsBadReadPtr", 8, None);
+    kstub_gen!("IsBadWritePtr", 8, None);
+    kstub_gen!("GetStringTypeA", 20, Some(1));
+    kstub_gen!("LCMapStringA", 24, None);
+    kstub_gen!("GetTimeFormatA", 24, None);
+    kstub_gen!("CompareStringA", 24, Some(2));
 
     let old_funcs: [u32; 79] = [
         0x1010, 0x1030, 0x1c70, 0x1040, 0x1c00, 0x1b70, 0x10a0, 0x10c0, 0x10e0, 0x10f0, 0x1120,
@@ -1584,12 +1606,30 @@ const WS2_32_IMG: &[u8; 2048] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// Fix auto-generated SA stub DLLs whose `call rel32` targets `0x1010`
+/// (mid-logger) instead of `0x1006` (logger entry).
+fn fix_sa_stub_logger(out: &mut [u8]) {
+    let mut off = 0x22cusize;
+    while off + 5 <= 0x380 && off + 5 <= out.len() {
+        if out[off] == 0xE8 {
+            let rel = i32::from_le_bytes([out[off + 1], out[off + 2], out[off + 3], out[off + 4]]);
+            let rva = 0x1000 + (off as i32 - 0x200);
+            if rva + 5 + rel == 0x1010 {
+                let fixed = rel - 10; // target 0x1006 (push ebx; push esi; push edi; ...)
+                out[off + 1..off + 5].copy_from_slice(&fixed.to_le_bytes());
+            }
+        }
+        off += 1;
+    }
+}
+
 /// Build synthetic 32-bit `ws2_32.dll` (SA ordinal/named stubs).
 pub fn build_ws2_32_image(out: &mut [u8]) -> KernelResult<usize> {
     if out.len() < WS2_32_IMG.len() {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..WS2_32_IMG.len()].copy_from_slice(WS2_32_IMG);
+    fix_sa_stub_logger(out);
     Ok(WS2_32_IMG.len())
 }
 
@@ -1702,6 +1742,7 @@ pub fn build_d3d9_image(out: &mut [u8]) -> KernelResult<usize> {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..D3D9_IMG.len()].copy_from_slice(D3D9_IMG);
+    fix_sa_stub_logger(out);
     Ok(D3D9_IMG.len())
 }
 
@@ -1814,6 +1855,9 @@ pub fn build_dsound_image(out: &mut [u8]) -> KernelResult<usize> {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..DSOUND_IMG.len()].copy_from_slice(DSOUND_IMG);
+    fix_sa_stub_logger(out);
+    // DirectSoundCreate8(lpcGuid, ppDS8, pUnkOuter) -> honest DSERR_NODRIVER (stdcall ret 12).
+    out[0x22c..0x234].copy_from_slice(&[0xB8, 0x78, 0x00, 0x78, 0x88, 0xC2, 0x0C, 0x00]);
     Ok(DSOUND_IMG.len())
 }
 
@@ -2038,6 +2082,7 @@ pub fn build_eax_image(out: &mut [u8]) -> KernelResult<usize> {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..EAX_IMG.len()].copy_from_slice(EAX_IMG);
+    fix_sa_stub_logger(out);
     Ok(EAX_IMG.len())
 }
 
@@ -2150,6 +2195,7 @@ pub fn build_gdi32_image(out: &mut [u8]) -> KernelResult<usize> {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..GDI32_IMG.len()].copy_from_slice(GDI32_IMG);
+    fix_sa_stub_logger(out);
     Ok(GDI32_IMG.len())
 }
 
@@ -2262,6 +2308,7 @@ pub fn build_vorbisfile_image(out: &mut [u8]) -> KernelResult<usize> {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     out[..VORBISFILE_IMG.len()].copy_from_slice(VORBISFILE_IMG);
+    fix_sa_stub_logger(out);
     Ok(VORBISFILE_IMG.len())
 }
 
@@ -2462,7 +2509,7 @@ mod tests32 {
         // header's AddressOfFunctions pointer.)
         let rd = 0x1400usize;
         let n_names = u32::from_le_bytes(buf[rd + 24..rd + 28].try_into().unwrap());
-        assert_eq!(n_names, 153);
+        assert_eq!(n_names, 161);
         assert_eq!(info.directories[0].rva, 0x2000);
         let af_rva = u32::from_le_bytes(buf[rd + 28..rd + 32].try_into().unwrap());
         let funcs_off = info
@@ -4166,12 +4213,12 @@ pub fn build_ddraw_32_image(out: &mut [u8]) -> KernelResult<usize> {
         out[text + off..text + off + 8]
             .copy_from_slice(&[0xb8, 0x01, 0x40, 0x00, 0x80, 0xc2, n, 0x00]);
     }
-    // GetCaps @0x1170 (stdcall ret 16: this,desc,&total,&free):
-    // GTA3's probe calls vtable+0x5C here and requires free VRAM
-    // >= 12MB (0xC00000) or it MessageBox-fails the boot.
+    // GetAvailableVidMem @0x1170 (stdcall ret 16: this,desc,&total,&free):
+    // Report 256 MB total / 240 MB free VRAM (GTA III requires >= 12 MB;
+    // GTA SA requires >= 64 MB).
     out[text + 0x170..text + 0x170 + 33].copy_from_slice(&[
-        0x8b, 0x44, 0x24, 0x0c, 0x85, 0xc0, 0x74, 0x06, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x02, 0x8b,
-        0x44, 0x24, 0x10, 0x85, 0xc0, 0x74, 0x06, 0xc7, 0x00, 0x00, 0x00, 0xf0, 0x01, 0x31, 0xc0,
+        0x8b, 0x44, 0x24, 0x0c, 0x85, 0xc0, 0x74, 0x06, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x10, 0x8b,
+        0x44, 0x24, 0x10, 0x85, 0xc0, 0x74, 0x06, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x31, 0xc0,
         0xc2, 0x10, 0x00,
     ]);
     // .data: fake IDirectDraw7 object + vtable (absolute VAs; no
@@ -5343,6 +5390,72 @@ pub fn build_gta3_loader_stub_image(out: &mut [u8]) -> KernelResult<usize> {
     ];
     out[TEXT_RAW32..TEXT_RAW32 + GTA3_LOADER_STUB_CODE.len()]
         .copy_from_slice(&GTA3_LOADER_STUB_CODE);
+    Ok(0x400)
+}
+
+/// Build a generic 32-bit PE32 compat loader stub that invokes
+/// `DllMain(base, DLL_PROCESS_ATTACH, NULL)` for each loaded synthetic DLL
+/// base and then jumps directly to `entry_va` (`gta_sa.exe` entry point).
+pub fn build_compat_loader_stub_image(
+    out: &mut [u8],
+    entry_va: u32,
+    dll_bases: &[u32],
+) -> KernelResult<usize> {
+    if out.len() < 0x400 {
+        return Err(NtStatus::BUFFER_TOO_SMALL);
+    }
+    for b in out.iter_mut() {
+        *b = 0;
+    }
+    const TEXT_RAW32: usize = 0x200;
+    put16(out, 0, 0x5A4D);
+    put32(out, 0x3C, 0x80);
+    put32(out, 0x80, 0x0000_4550);
+    let fh = 0x84;
+    put16(out, fh, 0x014C); // Machine I386
+    put16(out, fh + 2, 1); // NumberOfSections
+    put16(out, fh + 16, 224); // SizeOfOptionalHeader (PE32)
+    put16(out, fh + 18, 0x2002); // EXECUTABLE | DLL
+    let opt = fh + 20;
+    put16(out, opt, 0x10B); // Magic PE32
+    put32(out, opt + 16, 0x1000); // AddressOfEntryPoint
+    put32(out, opt + 20, 0x1000); // BaseOfCode
+    put32(out, opt + 24, 0x2000); // BaseOfData
+    put32(out, opt + 28, GTA3_LOADER_STUB_BASE as u32);
+    put32(out, opt + 32, 0x1000);
+    put32(out, opt + 36, 0x200);
+    put32(out, opt + 56, 0x2000);
+    put32(out, opt + 60, 0x200);
+    put16(out, opt + 68, 3);
+    put32(out, opt + 92, 16);
+    let sect = opt + 224;
+    out[sect..sect + 5].copy_from_slice(b".text");
+    put32(out, sect + 8, 0x200);
+    put32(out, sect + 12, 0x1000);
+    put32(out, sect + 16, 0x200);
+    put32(out, sect + 20, TEXT_RAW32 as u32);
+    put32(out, sect + 36, 0x6000_0020);
+
+    let mut pos = TEXT_RAW32;
+    let mut push = |out: &mut [u8], pos: &mut usize, b: &[u8]| {
+        out[*pos..*pos + b.len()].copy_from_slice(b);
+        *pos += b.len();
+    };
+    for &base in dll_bases {
+        if pos + 20 >= 0x400 {
+            break;
+        }
+        push(out, &mut pos, &[0x6A, 0x00]); // push 0 (lpvReserved)
+        push(out, &mut pos, &[0x6A, 0x01]); // push 1 (DLL_PROCESS_ATTACH)
+        push(out, &mut pos, &[0x68]);       // push base
+        push(out, &mut pos, &base.to_le_bytes());
+        push(out, &mut pos, &[0xB8]);       // mov eax, base + 0x1000
+        push(out, &mut pos, &(base.wrapping_add(0x1000)).to_le_bytes());
+        push(out, &mut pos, &[0xFF, 0xD0]); // call eax
+    }
+    push(out, &mut pos, &[0xB8]);           // mov eax, entry_va
+    push(out, &mut pos, &entry_va.to_le_bytes());
+    push(out, &mut pos, &[0xFF, 0xE0]);     // jmp eax
     Ok(0x400)
 }
 

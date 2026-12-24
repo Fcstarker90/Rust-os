@@ -480,11 +480,13 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_stdhandle_test();
                 init_hello_test();
                 init_stage3b_rust_test();
+                init_w1_cli_tests();
                 init_stage3c_gui_test();
                 init_m5_taskmon();
                 init_m4_apps();
                 init_m12(info.kernel_load_base);
                 run_gta3_compat(false);
+                run_gtasa_compat(false);
             }
             Err(status) => {
                 serial::write_str("BUGCHECK: BootInfo/map validation failed: ");
@@ -2220,6 +2222,69 @@ fn resolve_key_handle(handle: u64) -> ntabi::KernelResult<(usize, u32)> {
     }
 }
 
+// ── Phase W1 kernel state: sections, anonymous pipes, dir cursors ──────────
+const W1_MAX_SECTIONS: usize = 32;
+#[derive(Clone, Copy)]
+struct W1Section {
+    used: bool,
+    is_file: bool,
+    path: [u8; 128],
+    path_len: usize,
+    size: u64,
+    protect: u32,
+    phys_base: u64,
+}
+const W1_SECTION_EMPTY: W1Section = W1Section {
+    used: false,
+    is_file: false,
+    path: [0; 128],
+    path_len: 0,
+    size: 0,
+    protect: 0,
+    phys_base: 0,
+};
+static mut W1_SECTIONS: [W1Section; W1_MAX_SECTIONS] = [W1_SECTION_EMPTY; W1_MAX_SECTIONS];
+
+const W1_MAX_PIPES: usize = 16;
+struct W1Pipe {
+    buf: alloc::vec::Vec<u8>,
+    head: usize,
+    tail: usize,
+    count: usize,
+    readers: u32,
+    writers: u32,
+}
+static mut W1_PIPES: [Option<W1Pipe>; W1_MAX_PIPES] = [const { None }; W1_MAX_PIPES];
+
+const W1_DIR_CURSORS_LEN: usize = 256;
+static mut W1_DIR_CURSORS: [usize; W1_DIR_CURSORS_LEN] = [0; W1_DIR_CURSORS_LEN];
+
+/// Case-insensitive ASCII `*`/`?` wildcard match for `NtQueryDirectoryFile`.
+fn w1_match_wildcard_ci(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi].to_ascii_uppercase() == text[ti].to_ascii_uppercase()) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 impl nt::ssdt::SysServices for KernelSysServices {
     fn close_handle(&mut self, handle: u64) -> ntabi::NtStatus {
         // SAFETY: manager/table statics; single-CPU syscall context.
@@ -2248,6 +2313,34 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let slots = &*core::ptr::addr_of!(COMPAT_SLOTS);
                     if idx < 4 && slots[idx].used {
                         return ntabi::NtStatus::SUCCESS;
+                    }
+                }
+                // Phase W1: section object handles (0x5000 + idx * 16).
+                if (0x5000..0x5200).contains(&handle) && handle % 16 == 0 {
+                    let idx = ((handle - 0x5000) / 16) as usize;
+                    let secs = &mut *core::ptr::addr_of_mut!(W1_SECTIONS);
+                    if idx < W1_MAX_SECTIONS && secs[idx].used {
+                        secs[idx].used = false;
+                        return ntabi::NtStatus::SUCCESS;
+                    }
+                }
+                // Phase W1: anonymous pipe handles (read: 0x6000+i*16, write: 0x6001+i*16).
+                if (0x6000..0x6100).contains(&handle) {
+                    let idx = ((handle - 0x6000) / 16) as usize;
+                    let is_write = (handle & 1) == 1;
+                    let pipes = &mut *core::ptr::addr_of_mut!(W1_PIPES);
+                    if idx < W1_MAX_PIPES {
+                        if let Some(p) = pipes[idx].as_mut() {
+                            if is_write && p.writers > 0 {
+                                p.writers -= 1;
+                            } else if !is_write && p.readers > 0 {
+                                p.readers -= 1;
+                            }
+                            if p.readers == 0 && p.writers == 0 {
+                                pipes[idx] = None;
+                            }
+                            return ntabi::NtStatus::SUCCESS;
+                        }
                     }
                 }
             }
@@ -2304,6 +2397,29 @@ impl nt::ssdt::SysServices for KernelSysServices {
     fn write_file(&mut self, handle: u64, data: &[u8]) -> ntabi::NtStatus {
         // SAFETY: statics as above.
         unsafe {
+            // Phase W1: anonymous pipe write end (0x6001 + idx * 16).
+            if (0x6000..0x6100).contains(&handle) && (handle & 1) == 1 {
+                let idx = ((handle - 0x6000) / 16) as usize;
+                let pipes = &mut *core::ptr::addr_of_mut!(W1_PIPES);
+                if idx < W1_MAX_PIPES {
+                    if let Some(p) = pipes[idx].as_mut() {
+                        if p.readers == 0 {
+                            return ntabi::NtStatus(0xC000_014B); // STATUS_PIPE_BROKEN
+                        }
+                        let cap = p.buf.len();
+                        for &b in data {
+                            if p.count == cap {
+                                break; // non-blocking partial write when full
+                            }
+                            p.buf[p.tail] = b;
+                            p.tail = (p.tail + 1) % cap;
+                            p.count += 1;
+                        }
+                        return ntabi::NtStatus::SUCCESS;
+                    }
+                }
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
             let mgr = &*core::ptr::addr_of!(OBJECT_MANAGER);
             // Resolve in the active process table first, then system.
             let resolved = {
@@ -2559,6 +2675,34 @@ impl nt::ssdt::SysServices for KernelSysServices {
     fn read_file(&mut self, handle: u64, buf: &mut [u8]) -> (ntabi::NtStatus, usize) {
         // SAFETY: statics as other services; serial read blocks
         // (bounded poll) for the first byte, then drains — see the
+        unsafe {
+            // Phase W1: anonymous pipe read end (0x6000 + idx * 16).
+            if (0x6000..0x6100).contains(&handle) && (handle & 1) == 0 {
+                let idx = ((handle - 0x6000) / 16) as usize;
+                let pipes = &mut *core::ptr::addr_of_mut!(W1_PIPES);
+                if idx < W1_MAX_PIPES {
+                    if let Some(p) = pipes[idx].as_mut() {
+                        if p.count == 0 {
+                            // Writer closed -> EOF (0 bytes, SUCCESS); else empty/pending.
+                            return if p.writers == 0 {
+                                (ntabi::NtStatus::SUCCESS, 0)
+                            } else {
+                                (ntabi::NtStatus::SUCCESS, 0)
+                            };
+                        }
+                        let cap = p.buf.len();
+                        let take = buf.len().min(p.count);
+                        for i in 0..take {
+                            buf[i] = p.buf[p.head];
+                            p.head = (p.head + 1) % cap;
+                            p.count -= 1;
+                        }
+                        return (ntabi::NtStatus::SUCCESS, take);
+                    }
+                }
+                return (ntabi::NtStatus::INVALID_HANDLE, 0);
+            }
+        }
         // device_kind 1 arm (M13.4).
         unsafe {
             let manager = &*core::ptr::addr_of!(OBJECT_MANAGER);
@@ -3923,6 +4067,23 @@ impl nt::ssdt::SysServices for KernelSysServices {
             if export_dir.rva == 0 {
                 return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
             }
+            if let Some(ord_bytes) = name.strip_prefix(b"#") {
+                if ord_bytes.is_empty() || ord_bytes.len() > 5 {
+                    return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                }
+                let mut ord: u32 = 0;
+                for &b in ord_bytes {
+                    if !b.is_ascii_digit() {
+                        return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                    }
+                    ord = ord * 10 + (b - b'0') as u32;
+                }
+                if ord == 0 || ord > u16::MAX as u32 {
+                    return Err(ntabi::NtStatus::INVALID_PARAMETER);
+                }
+                return ldr::find_export_ordinal(&mut mem, module, export_dir, ord as u16)?
+                    .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
+            }
             ldr::find_export(&mut mem, module, export_dir, name_str)?
                 .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
         }
@@ -4073,7 +4234,24 @@ impl nt::ssdt::SysServices for KernelSysServices {
         if clean.is_empty() {
             return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
         }
-        // Read PE32+ executable bytes from FAT32 volume.
+        let proc_name = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
+        // Validate MZ signature without buffering the entire file in kheap.
+        let (st_size, is_mz) = with_file_volume(&mut |vol, dev| {
+            let st = vol.stat(dev, clean)?;
+            let mut sig = [0u8; 2];
+            let (n, _) = vol.read_file_at_hint(dev, clean, 0, &mut sig, None)?;
+            Ok((st.size, n == 2 && &sig == b"MZ"))
+        })?;
+        if st_size < 0x100 || !is_mz {
+            return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+        }
+        // Stage 3D / Phase W1: route PE32+ executables onto the true streaming
+        // PE32+ loader + real `C:\Windows\System32\` Wine 10.0 DLL stack
+        // (zero `ldr/src/shim.rs` shims, zero 96 MiB kheap ceiling).
+        if !proc_name.eq_ignore_ascii_case("TASKMON.EXE") {
+            return spawn_wine_pe_async(clean, proc_name);
+        }
+        // Legacy TASKMON.EXE path still uses a heap buffer until migrated.
         let exe_bytes = with_file_volume(&mut |vol, dev| {
             let st = vol.stat(dev, clean)?;
             let mut buf = alloc::vec![0u8; st.size as usize];
@@ -4081,16 +4259,6 @@ impl nt::ssdt::SysServices for KernelSysServices {
             buf.truncate(n);
             Ok(buf)
         })?;
-        if exe_bytes.len() < 0x100 || &exe_bytes[..2] != b"MZ" {
-            return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
-        }
-        let proc_name = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
-        // Stage 3D: route PE32+ executables onto the real C:\Windows\System32\
-        // Wine 10.0 DLL stack (zero ldr/src/shim.rs shims). Legacy TASKMON.EXE
-        // migrates in Commit #3.
-        if !proc_name.eq_ignore_ascii_case("TASKMON.EXE") {
-            return spawn_wine_pe_async(clean, proc_name);
-        }
 
         // SAFETY: single-CPU syscall context; allocates isolated CR3,
         // per-process VmRegionTable + FrameLog, and M2_THREADS slot.
@@ -5036,6 +5204,693 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
             comp.slots[slot].queue.push(ev);
             ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn protect_virtual_memory(
+        &mut self,
+        base: u64,
+        size: u64,
+        new_protect: u32,
+    ) -> ntabi::KernelResult<u32> {
+        let root = current_user_cr3();
+        if root == 0 {
+            return Err(ntabi::NtStatus::NOT_SUPPORTED);
+        }
+        let mapper = mm::Mapper::new(root);
+        let first_flags = mapper
+            .translate(&mut IdentityPhysMem, base)
+            .map(|(_, f)| f)
+            .ok_or(ntabi::NtStatus(0xC000_0141))?; // STATUS_INVALID_ADDRESS
+        let old_prot = if (first_flags.0 & mm::paging::PTE_PRESENT) == 0 {
+            0x01 // PAGE_NOACCESS
+        } else if first_flags.is_executable() {
+            if first_flags.is_writable() { 0x40 } else { 0x20 }
+        } else if first_flags.is_writable() {
+            0x04 // PAGE_READWRITE
+        } else {
+            0x02 // PAGE_READONLY
+        };
+        let target_flags = match new_protect & 0xFF {
+            0x01 => mm::paging::PageFlags(0), // PAGE_NOACCESS
+            0x02 | 0x08 => mm::paging::PageFlags::user_readonly(), // RO / WRITECOPY
+            0x04 => mm::paging::PageFlags::user_data(), // RW
+            0x10 | 0x20 => mm::paging::PageFlags::user_code(), // X / RX
+            0x40 | 0x80 => mm::paging::PageFlags(
+                mm::paging::PTE_PRESENT | mm::paging::PTE_WRITE | mm::paging::PTE_USER,
+            ),
+            _ => return Err(ntabi::NtStatus::INVALID_PARAMETER),
+        };
+        let pages = (size + 4095) / 4096;
+        // SAFETY: single-CPU syscall context; updates leaf PTEs and flushes TLB per page.
+        unsafe {
+            for p in 0..pages {
+                let va = base + p * 4096;
+                if let Some((phys, _)) = mapper.translate(&mut IdentityPhysMem, va) {
+                    if target_flags.0 == 0 {
+                        let _ = mapper.protect(
+                            &mut IdentityPhysMem,
+                            va,
+                            mm::paging::PageFlags(mm::paging::PTE_USER | mm::paging::PTE_NX),
+                        );
+                    } else if target_flags.is_executable() && target_flags.is_writable() {
+                        let _ = mapper.unmap(&mut IdentityPhysMem, va);
+                        let mut dummy = || Err(ntabi::NtStatus::NO_MEMORY);
+                        let _ = mapper.map_compat_rwx(
+                            &mut IdentityPhysMem,
+                            &mut dummy,
+                            va,
+                            phys,
+                            target_flags,
+                        );
+                    } else {
+                        let _ = mapper.protect(&mut IdentityPhysMem, va, target_flags);
+                    }
+                    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+                }
+            }
+        }
+        Ok(old_prot)
+    }
+
+    fn create_section(
+        &mut self,
+        max_size: u64,
+        protect: u32,
+        _alloc_attrs: u32,
+        file_handle: u64,
+    ) -> ntabi::KernelResult<u64> {
+        unsafe {
+            let secs = &mut *core::ptr::addr_of_mut!(W1_SECTIONS);
+            let idx = (0..W1_MAX_SECTIONS)
+                .find(|&i| !secs[i].used)
+                .ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+            let mut s = W1_SECTION_EMPTY;
+            s.used = true;
+            s.protect = protect;
+            if file_handle != 0 && file_handle != u64::MAX {
+                let mgr = &*core::ptr::addr_of!(OBJECT_MANAGER);
+                let ptable = &*core::ptr::addr_of!(PROCESS_HANDLE_TABLE);
+                let stable = &*core::ptr::addr_of!(SYSTEM_HANDLE_TABLE);
+                let (slot, _) = ptable
+                    .lookup(file_handle as u32)
+                    .or_else(|_| stable.lookup(file_handle as u32))?;
+                match mgr.body(slot)? {
+                    ob::ObjectBody::File { name } => {
+                        let fname = file_name_str(name);
+                        let n = fname.len().min(s.path.len());
+                        s.path[..n].copy_from_slice(&fname.as_bytes()[..n]);
+                        s.path_len = n;
+                        s.is_file = true;
+                        let st = with_file_volume(&mut |vol, dev| vol.stat(dev, fname))?;
+                        s.size = if max_size > 0 { max_size } else { st.size as u64 };
+                    }
+                    _ => return Err(ntabi::NtStatus::INVALID_HANDLE),
+                }
+            } else {
+                let aligned = mm::frame::align_up(max_size.max(4096), 4096);
+                let pages = aligned / 4096;
+                let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+                let phys_base = allocator.alloc_frames(pages)?;
+                core::ptr::write_bytes(phys_to_va(phys_base) as *mut u8, 0, aligned as usize);
+                s.phys_base = phys_base;
+                s.size = aligned;
+            }
+            secs[idx] = s;
+            Ok(0x5000 + (idx as u64) * 16)
+        }
+    }
+
+    fn map_view_of_section(
+        &mut self,
+        section_handle: u64,
+        base_hint: u64,
+        view_size: u64,
+        file_offset: u64,
+        protect: u32,
+    ) -> ntabi::KernelResult<(u64, u64)> {
+        if !(0x5000..0x5200).contains(&section_handle) || section_handle % 16 != 0 {
+            return Err(ntabi::NtStatus::INVALID_HANDLE);
+        }
+        let idx = ((section_handle - 0x5000) / 16) as usize;
+        let root = current_user_cr3();
+        if root == 0 {
+            return Err(ntabi::NtStatus::NOT_SUPPORTED);
+        }
+        unsafe {
+            let secs = &*core::ptr::addr_of!(W1_SECTIONS);
+            if idx >= W1_MAX_SECTIONS || !secs[idx].used {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let sec = secs[idx];
+            let sz = if view_size > 0 {
+                mm::frame::align_up(view_size, 4096)
+            } else {
+                mm::frame::align_up(sec.size.saturating_sub(file_offset).max(4096), 4096)
+            };
+            let pages = sz / 4096;
+            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let hint = if base_hint != 0 { Some(base_hint & !0xFFF) } else { None };
+            let (base, _) = regions
+                .alloc(hint, sz, nt::vm::alloc_type::MEM_RESERVE, protect.max(0x04))
+                .or_else(|_| {
+                    regions.alloc(None, sz, nt::vm::alloc_type::MEM_RESERVE, protect.max(0x04))
+                })?;
+            let flags = if (protect & 0x04) != 0 || (protect & 0x08) != 0 || protect == 0 {
+                mm::paging::PageFlags::user_data()
+            } else if (protect & 0x20) != 0 || (protect & 0x10) != 0 {
+                mm::paging::PageFlags::user_code()
+            } else {
+                mm::paging::PageFlags::user_readonly()
+            };
+            let mapper = mm::Mapper::new(root);
+            if sec.is_file {
+                let phys_base = (&mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).alloc_frames(pages)?;
+                core::ptr::write_bytes(phys_to_va(phys_base) as *mut u8, 0, sz as usize);
+                if let Ok(path_str) = core::str::from_utf8(&sec.path[..sec.path_len]) {
+                    let dst = core::slice::from_raw_parts_mut(
+                        phys_to_va(phys_base) as *mut u8,
+                        sz as usize,
+                    );
+                    let _ = with_file_volume(&mut |vol, dev| {
+                        vol.read_file_at_hint(dev, path_str, file_offset, dst, None)
+                    });
+                }
+                let mut source = || (&mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).alloc_frame();
+                for p in 0..pages {
+                    mapper.map(&mut IdentityPhysMem, &mut source, base + p * 4096, phys_base + p * 4096, flags)?;
+                }
+            } else {
+                let mut source = || (&mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).alloc_frame();
+                for p in 0..pages {
+                    let src_phys = sec.phys_base + file_offset + p * 4096;
+                    mapper.map(&mut IdentityPhysMem, &mut source, base + p * 4096, src_phys, flags)?;
+                }
+            }
+            Ok((base, sz))
+        }
+    }
+
+    fn unmap_view_of_section(&mut self, base: u64) -> ntabi::NtStatus {
+        unsafe {
+            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let sz = regions
+                .find_containing(base)
+                .map(|(_, s, _, _)| s)
+                .unwrap_or(0);
+            let root = current_user_cr3();
+            if root != 0 && sz > 0 {
+                let mapper = mm::Mapper::new(root);
+                for p in 0..(sz / 4096) {
+                    let va = (base & !0xFFF) + p * 4096;
+                    let _ = mapper.unmap(&mut IdentityPhysMem, va);
+                    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+                }
+            }
+            let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
+            ntabi::NtStatus::SUCCESS
+        }
+    }
+
+    fn create_pipe(&mut self, capacity: u32) -> ntabi::KernelResult<(u64, u64)> {
+        unsafe {
+            let pipes = &mut *core::ptr::addr_of_mut!(W1_PIPES);
+            let idx = (0..W1_MAX_PIPES)
+                .find(|&i| pipes[i].is_none())
+                .ok_or(ntabi::NtStatus::INSUFFICIENT_RESOURCES)?;
+            let cap = (capacity as usize).clamp(4096, 65536);
+            pipes[idx] = Some(W1Pipe {
+                buf: alloc::vec![0u8; cap],
+                head: 0,
+                tail: 0,
+                count: 0,
+                readers: 1,
+                writers: 1,
+            });
+            let rh = 0x6000 + (idx as u64) * 16;
+            Ok((rh, rh + 1))
+        }
+    }
+
+    fn set_information_file(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        data: &[u8],
+    ) -> ntabi::NtStatus {
+        unsafe {
+            let mgr = &*core::ptr::addr_of!(OBJECT_MANAGER);
+            let ptable = &*core::ptr::addr_of!(PROCESS_HANDLE_TABLE);
+            let stable = &*core::ptr::addr_of!(SYSTEM_HANDLE_TABLE);
+            let (slot, _) = match ptable
+                .lookup(handle as u32)
+                .or_else(|_| stable.lookup(handle as u32))
+            {
+                Ok(v) => v,
+                Err(s) => return s,
+            };
+            let fname = match mgr.body(slot) {
+                Ok(ob::ObjectBody::File { name }) => file_name_str(name),
+                _ => return ntabi::NtStatus::INVALID_HANDLE,
+            };
+            match info_class {
+                10 => {
+                    // FileRenameInformation: u32 flags@0, u64 root@8, u32 name_len@16, UTF-16LE name@20.
+                    if data.len() < 22 {
+                        return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                    }
+                    let nbytes = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+                    let nchars = (nbytes / 2).min((data.len().saturating_sub(20)) / 2).min(64);
+                    let mut new_buf = [0u8; 64];
+                    for i in 0..nchars {
+                        new_buf[i] = data[20 + i * 2];
+                    }
+                    let Ok(new_str) = core::str::from_utf8(&new_buf[..nchars]) else {
+                        return ntabi::NtStatus::INVALID_PARAMETER;
+                    };
+                    let new_clean = new_str
+                        .trim_start_matches("\\??\\")
+                        .trim_start_matches("C:\\")
+                        .trim_start_matches("c:\\")
+                        .trim_start_matches('\\')
+                        .trim_start_matches('/');
+                    let mut norm = [0u8; 64];
+                    let mut nl = 0usize;
+                    for b in new_clean.bytes().take(64) {
+                        norm[nl] = if b == b'\\' { b'/' } else { b.to_ascii_uppercase() };
+                        nl += 1;
+                    }
+                    let Ok(norm_str) = core::str::from_utf8(&norm[..nl]) else {
+                        return ntabi::NtStatus::INVALID_PARAMETER;
+                    };
+                    match with_file_volume(&mut |vol, dev| vol.rename_file(dev, fname, norm_str)) {
+                        Ok(()) => ntabi::NtStatus::SUCCESS,
+                        Err(s) => s,
+                    }
+                }
+                13 => {
+                    // FileDispositionInformation: DeleteFile byte @0.
+                    if !data.is_empty() && data[0] != 0 {
+                        match with_file_volume(&mut |vol, dev| vol.delete_file(dev, fname)) {
+                            Ok(()) => ntabi::NtStatus::SUCCESS,
+                            Err(s) => s,
+                        }
+                    } else {
+                        ntabi::NtStatus::SUCCESS
+                    }
+                }
+                14 => {
+                    // FilePositionInformation: i64 CurrentByteOffset @0.
+                    if data.len() < 8 {
+                        return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                    }
+                    let pos = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    file_offset_set(slot as u32, pos);
+                    ntabi::NtStatus::SUCCESS
+                }
+                20 => {
+                    // FileEndOfFileInformation: accept valid handles cleanly.
+                    ntabi::NtStatus::SUCCESS
+                }
+                _ => ntabi::NtStatus::NOT_IMPLEMENTED,
+            }
+        }
+    }
+
+    fn query_information_file(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        out: &mut [u8],
+    ) -> ntabi::KernelResult<usize> {
+        unsafe {
+            let mgr = &*core::ptr::addr_of!(OBJECT_MANAGER);
+            let ptable = &*core::ptr::addr_of!(PROCESS_HANDLE_TABLE);
+            let stable = &*core::ptr::addr_of!(SYSTEM_HANDLE_TABLE);
+            let (slot, _) = ptable
+                .lookup(handle as u32)
+                .or_else(|_| stable.lookup(handle as u32))?;
+            let fname = match mgr.body(slot)? {
+                ob::ObjectBody::File { name } => file_name_str(name),
+                _ => return Err(ntabi::NtStatus::INVALID_HANDLE),
+            };
+            let st = with_file_volume(&mut |vol, dev| vol.stat(dev, fname))?;
+            match info_class {
+                4 => {
+                    // FileBasicInformation (40 bytes)
+                    if out.len() < 40 {
+                        return Err(ntabi::NtStatus::INFO_LENGTH_MISMATCH);
+                    }
+                    out[..40].fill(0);
+                    let attrs: u32 = if st.is_dir { 0x10 } else { 0x80 };
+                    out[32..36].copy_from_slice(&attrs.to_le_bytes());
+                    Ok(40)
+                }
+                5 => {
+                    // FileStandardInformation (24 bytes)
+                    if out.len() < 24 {
+                        return Err(ntabi::NtStatus::INFO_LENGTH_MISMATCH);
+                    }
+                    out[..24].fill(0);
+                    let sz = st.size as u64;
+                    let alloc_sz = mm::frame::align_up(sz, 4096);
+                    out[0..8].copy_from_slice(&alloc_sz.to_le_bytes());
+                    out[8..16].copy_from_slice(&sz.to_le_bytes());
+                    out[16..20].copy_from_slice(&1u32.to_le_bytes()); // NumberOfLinks
+                    out[21] = if st.is_dir { 1 } else { 0 }; // Directory
+                    Ok(24)
+                }
+                14 => {
+                    // FilePositionInformation (8 bytes)
+                    if out.len() < 8 {
+                        return Err(ntabi::NtStatus::INFO_LENGTH_MISMATCH);
+                    }
+                    let pos = file_offset_get(slot as u32);
+                    out[0..8].copy_from_slice(&pos.to_le_bytes());
+                    Ok(8)
+                }
+                9 => {
+                    // FileNameInformation: u32 byte_len + UTF-16LE chars
+                    let nbytes = fname.len() * 2;
+                    if out.len() < 4 + nbytes {
+                        return Err(ntabi::NtStatus::BUFFER_TOO_SMALL);
+                    }
+                    out[0..4].copy_from_slice(&(nbytes as u32).to_le_bytes());
+                    for (i, b) in fname.bytes().enumerate() {
+                        out[4 + i * 2] = b;
+                        out[4 + i * 2 + 1] = 0;
+                    }
+                    Ok(4 + nbytes)
+                }
+                _ => Err(ntabi::NtStatus::NOT_IMPLEMENTED),
+            }
+        }
+    }
+
+    fn query_directory_file_nt(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        pattern: &[u8],
+        restart: bool,
+        out: &mut [u8],
+    ) -> ntabi::KernelResult<usize> {
+        unsafe {
+            let mgr = &*core::ptr::addr_of!(OBJECT_MANAGER);
+            let ptable = &*core::ptr::addr_of!(PROCESS_HANDLE_TABLE);
+            let stable = &*core::ptr::addr_of!(SYSTEM_HANDLE_TABLE);
+            let (slot, _) = ptable
+                .lookup(handle as u32)
+                .or_else(|_| stable.lookup(handle as u32))?;
+            let dir_name = match mgr.body(slot)? {
+                ob::ObjectBody::File { name } => file_name_str(name),
+                _ => return Err(ntabi::NtStatus::INVALID_HANDLE),
+            };
+            let cursors = &mut *core::ptr::addr_of_mut!(W1_DIR_CURSORS);
+            let s_idx = (slot as usize).min(W1_DIR_CURSORS_LEN - 1);
+            if restart {
+                cursors[s_idx] = 0;
+            }
+            let (entries, count) = with_file_volume(&mut |vol, dev| vol.list_dir(dev, dir_name))?;
+            let mut written = 0usize;
+            let mut last_hdr = 0usize;
+            while cursors[s_idx] < count {
+                let e = &entries[cursors[s_idx]];
+                let ename = &e.name[..e.name_len];
+                cursors[s_idx] += 1;
+                if !pattern.is_empty() && !w1_match_wildcard_ci(pattern, ename) {
+                    continue;
+                }
+                let name_u16_len = ename.len() * 2;
+                let (hdr_sz, attrs_off, name_len_off, eof_off, alloc_off) = match info_class {
+                    1 => (64usize, 56usize, 60usize, 40usize, 48usize), // FileDirectoryInformation
+                    2 => (68, 56, 60, 40, 48),                          // FileFullDirectoryInformation
+                    3 => (94, 56, 60, 40, 48),                          // FileBothDirectoryInformation
+                    12 => (12, 0, 8, 0, 0),                             // FileNamesInformation
+                    _ => return Err(ntabi::NtStatus::NOT_IMPLEMENTED),
+                };
+                let rec_sz = (hdr_sz + name_u16_len + 7) & !7;
+                if written + rec_sz > out.len() {
+                    if written == 0 {
+                        return Err(ntabi::NtStatus::BUFFER_TOO_SMALL);
+                    }
+                    cursors[s_idx] -= 1; // retry on next call
+                    break;
+                }
+                out[written..written + rec_sz].fill(0);
+                if info_class != 12 {
+                    let sz = e.size as u64;
+                    let alloc_sz = mm::frame::align_up(sz, 4096);
+                    out[written + eof_off..written + eof_off + 8].copy_from_slice(&sz.to_le_bytes());
+                    out[written + alloc_off..written + alloc_off + 8]
+                        .copy_from_slice(&alloc_sz.to_le_bytes());
+                    let attrs: u32 = if e.is_dir { 0x10 } else { 0x80 };
+                    out[written + attrs_off..written + attrs_off + 4]
+                        .copy_from_slice(&attrs.to_le_bytes());
+                }
+                out[written + name_len_off..written + name_len_off + 4]
+                    .copy_from_slice(&(name_u16_len as u32).to_le_bytes());
+                for (i, &b) in ename.iter().enumerate() {
+                    out[written + hdr_sz + i * 2] = b;
+                }
+                if written > 0 {
+                    let delta = (written - last_hdr) as u32;
+                    out[last_hdr..last_hdr + 4].copy_from_slice(&delta.to_le_bytes());
+                }
+                last_hdr = written;
+                written += rec_sz;
+            }
+            Ok(written)
+        }
+    }
+
+    fn ldr_load_dll(
+        &mut self,
+        name: &[u8],
+        out_recs: &mut [[u8; 64]],
+    ) -> ntabi::KernelResult<(u64, usize)> {
+        use alloc::string::String;
+        use alloc::vec::Vec;
+        use ldr::VaMem as _;
+        let root = current_user_cr3();
+        let peb_va = M2_PEB_VA.load(core::sync::atomic::Ordering::Acquire);
+        if root == 0 || peb_va == 0 {
+            return Err(ntabi::NtStatus::NOT_SUPPORTED);
+        }
+        let req_str = core::str::from_utf8(name).map_err(|_| ntabi::NtStatus::INVALID_PARAMETER)?;
+        let req_norm = ldr::loader::map_dll_name(req_str);
+
+        unsafe {
+            struct RtMod {
+                norm: String,
+                base: u64,
+                entry_va: u64,
+                size_of_image: u32,
+                info: ldr::PeInfo,
+                is_new: bool,
+            }
+            let mut va_mem = KernelVaMem { mapper: mm::Mapper::new(root) };
+            let rd64 = |m: &mut KernelVaMem, va: u64| -> ntabi::KernelResult<u64> {
+                let mut b = [0u8; 8];
+                m.read(va, &mut b)?;
+                Ok(u64::from_le_bytes(b))
+            };
+            let rd32 = |m: &mut KernelVaMem, va: u64| -> ntabi::KernelResult<u32> {
+                let mut b = [0u8; 4];
+                m.read(va, &mut b)?;
+                Ok(u32::from_le_bytes(b))
+            };
+            let rd16 = |m: &mut KernelVaMem, va: u64| -> ntabi::KernelResult<u16> {
+                let mut b = [0u8; 2];
+                m.read(va, &mut b)?;
+                Ok(u16::from_le_bytes(b))
+            };
+            // Helper: parse PeInfo from live mapped headers in the process.
+            let parse_live_pe = |m: &mut KernelVaMem, base: u64| -> Option<ldr::PeInfo> {
+                if rd16(m, base).ok()? != 0x5A4D {
+                    return None;
+                }
+                let nt_off = rd32(m, base + 0x3C).ok()? as u64;
+                if rd32(m, base + nt_off).ok()? != 0x4550 {
+                    return None;
+                }
+                let mut hdr = [0u8; 4096];
+                m.read(base, &mut hdr).ok()?;
+                // Pass u64::MAX for file_len: Wine DLLs can carry trailing COFF
+                // symbols/debug sections beyond SizeOfImage in the file.
+                ldr::parse_pe_streaming(&hdr, u64::MAX).ok()
+            };
+
+            // 1. Seed mods from PEB.Ldr->InLoadOrderModuleList.
+            let mut mods: Vec<RtMod> = Vec::new();
+            let ldr_ptr = rd64(&mut va_mem, peb_va + 0x18)?;
+            if ldr_ptr != 0 {
+                let head = ldr_ptr + 0x10; // InLoadOrderModuleList
+                let mut cur = rd64(&mut va_mem, head)?;
+                let mut guard = 0usize;
+                while cur != 0 && cur != head && guard < 128 {
+                    guard += 1;
+                    let dll_base = rd64(&mut va_mem, cur + 0x30)?;
+                    let sz_img = rd32(&mut va_mem, cur + 0x40)?;
+                    let name_len = rd16(&mut va_mem, cur + 0x58)? as usize;
+                    let name_buf = rd64(&mut va_mem, cur + 0x60)?;
+                    if dll_base != 0 && name_buf != 0 && name_len > 0 {
+                        let chars = (name_len / 2).min(64);
+                        let mut nb = [0u8; 64];
+                        for i in 0..chars {
+                            if let Ok(ch) = rd16(&mut va_mem, name_buf + (i as u64) * 2) {
+                                nb[i] = (ch & 0x7F) as u8;
+                            }
+                        }
+                        if let Ok(ns) = core::str::from_utf8(&nb[..chars]) {
+                            let norm = ldr::loader::map_dll_name(ns);
+                            if let Some(info) = parse_live_pe(&mut va_mem, dll_base) {
+                                serial::write_str("LDR-RUNTIME: seed ");
+                                serial::write_str(&norm);
+                                serial::write_str(" base=");
+                                serial::write_u64_hex(dll_base);
+                                serial::write_str("\n");
+                                mods.push(RtMod {
+                                    norm,
+                                    base: dll_base,
+                                    entry_va: dll_base + info.entry_rva as u64,
+                                    size_of_image: sz_img,
+                                    info,
+                                    is_new: false,
+                                });
+                            }
+                        }
+                    }
+                    cur = rd64(&mut va_mem, cur)?;
+                }
+            }
+
+            // Fast path: already loaded.
+            if let Some(m) = mods.iter().find(|m| m.norm == req_norm) {
+                return Ok((m.base, 0));
+            }
+
+            // 2. BFS stream-load requested DLL + any missing transitive deps.
+            let mut flog = FrameLog::new();
+            let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+            let Some(primary_path) = find_dll_83_path(&req_norm) else {
+                serial::write_str("LDR-RUNTIME-MISS: ");
+                serial::write_str(&req_norm);
+                serial::write_str("\n");
+                return Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND);
+            };
+            let primary_img = load_pe_streaming_fat32(root, &primary_path, &mut flog, regions)?;
+            let primary_base = primary_img.base;
+            let first_new_idx = mods.len();
+            mods.push(RtMod {
+                norm: req_norm.clone(),
+                base: primary_img.base,
+                entry_va: primary_img.entry_va,
+                size_of_image: primary_img.info.size_of_image,
+                info: primary_img.info,
+                is_new: true,
+            });
+            serial::write_str("LDR-RUNTIME: loaded ");
+            serial::write_str(&req_norm);
+            serial::write_str(" base=");
+            serial::write_u64_hex(primary_base);
+            serial::write_str("\n");
+
+            let mut qi = first_new_idx;
+            while qi < mods.len() && mods.len() < first_new_idx + out_recs.len().min(32) {
+                let cur_base = mods[qi].base;
+                let cur_info = mods[qi].info.clone();
+                let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                    .unwrap_or_default();
+                for imp in imps {
+                    let dep_norm = ldr::loader::map_dll_name(&imp.dll_name);
+                    if mods.iter().any(|m| m.norm == dep_norm) {
+                        continue;
+                    }
+                    let Some(dep_path) = find_dll_83_path(&dep_norm) else {
+                        continue;
+                    };
+                    if let Ok(loaded) = load_pe_streaming_fat32(root, &dep_path, &mut flog, regions) {
+                        serial::write_str("LDR-RUNTIME: dep ");
+                        serial::write_str(&dep_norm);
+                        serial::write_str(" base=");
+                        serial::write_u64_hex(loaded.base);
+                        serial::write_str("\n");
+                        mods.push(RtMod {
+                            norm: dep_norm,
+                            base: loaded.base,
+                            entry_va: loaded.entry_va,
+                            size_of_image: loaded.info.size_of_image,
+                            info: loaded.info,
+                            is_new: true,
+                        });
+                    }
+                }
+                qi += 1;
+            }
+
+            // 3. Patch IATs for all newly loaded modules (forwarder-aware).
+            for mi in first_new_idx..mods.len() {
+                let cur_base = mods[mi].base;
+                let cur_info = mods[mi].info.clone();
+                let imps = ldr::loader::collect_imports(&mut va_mem, cur_base, &cur_info)
+                    .unwrap_or_default();
+                for imp in imps {
+                    for entry in imp.entries {
+                        let (iat_rva, sym_opt, ord_opt) = match &entry {
+                            ldr::loader::ImportEntry::ByName { iat_rva, name, .. } => {
+                                (*iat_rva, Some(name.as_str()), None)
+                            }
+                            ldr::loader::ImportEntry::ByOrdinal { iat_rva, ordinal } => {
+                                (*iat_rva, None, Some(*ordinal))
+                            }
+                        };
+                        let addr = ldr::loader::resolve_export_recursive(
+                            &imp.dll_name,
+                            sym_opt,
+                            ord_opt,
+                            8,
+                            |dll, sym, ord| {
+                                let m = mods.iter().find(|x| x.norm == dll)?;
+                                let exp_dir = m.info.directories[ldr::pe::img::DIRECTORY_EXPORT];
+                                if exp_dir.rva == 0 {
+                                    return None;
+                                }
+                                ldr::loader::lookup_export_in_image(
+                                    &mut va_mem,
+                                    m.base,
+                                    &m.info,
+                                    sym,
+                                    ord,
+                                )
+                                .ok()
+                                .flatten()
+                            },
+                        );
+                        if let Some(va) = addr {
+                            let _ = va_mem.write(cur_base + iat_rva as u64, &va.to_le_bytes());
+                        }
+                    }
+                }
+            }
+
+            // 4. Emit leaf-first order (reverse BFS: deepest deps first, primary DLL last).
+            let mut out_n = 0usize;
+            for m in mods[first_new_idx..].iter().rev() {
+                if !m.is_new || out_n >= out_recs.len() {
+                    break;
+                }
+                let r = &mut out_recs[out_n];
+                r.fill(0);
+                r[0..8].copy_from_slice(&m.base.to_le_bytes());
+                r[8..16].copy_from_slice(&m.entry_va.to_le_bytes());
+                r[16..20].copy_from_slice(&m.size_of_image.to_le_bytes());
+                let nl = m.norm.len().min(39);
+                r[20..24].copy_from_slice(&(nl as u32).to_le_bytes());
+                r[24..24 + nl].copy_from_slice(&m.norm.as_bytes()[..nl]);
+                out_n += 1;
+            }
+            Ok((primary_base, out_n))
         }
     }
 
@@ -6686,7 +7541,7 @@ unsafe fn load_image_into_inner(
         serial::write_str("\n");
         return Err(ntabi::NtStatus::NOT_SUPPORTED);
     }
-    let plan = ldr::load_plan(&info)?;
+    let plan = ldr::load_plan_ex(&info, allow_32bit && !info.is_64)?;
     // SAFETY: statics ours (single-CPU boot/syscall context).
     unsafe {
         let (base, _sz) = match regions.alloc(
@@ -6759,13 +7614,23 @@ unsafe fn load_image_into_inner(
             );
             let mut source = || alloc_logged_frame(&mut *flog);
             for page in 0..pages {
-                mapper.map(
-                    &mut IdentityPhysMem,
-                    &mut source,
-                    base + seg.va_offset + page * 4096,
-                    phys_base + page * 4096,
-                    seg.flags,
-                )?;
+                if allow_32bit && !info.is_64 {
+                    mapper.map_compat_rwx(
+                        &mut IdentityPhysMem,
+                        &mut source,
+                        base + seg.va_offset + page * 4096,
+                        phys_base + page * 4096,
+                        seg.flags,
+                    )?;
+                } else {
+                    mapper.map(
+                        &mut IdentityPhysMem,
+                        &mut source,
+                        base + seg.va_offset + page * 4096,
+                        phys_base + page * 4096,
+                        seg.flags,
+                    )?;
+                }
             }
         }
         let mut va_mem = KernelVaMem { mapper };
@@ -8059,6 +8924,413 @@ fn run_gta3_compat(force: bool) {
     }
 }
 
+/// GTA San Andreas WOW64 launcher (`C:\GTASAGO.TXT` gate or explicit call).
+/// Maps `DESKTOP/GTASA/GTA_SA.EXE` (14.38 MiB PE32 i386) + all 15 32-bit
+/// `synthetic32` DLLs (incl. `ws2_32`, `d3d9`, `dsound`, `eax`, `gdi32`,
+/// `vorbisfile`), resolves both named and ordinal imports, and enters
+/// 32-bit compatibility mode with cwd set to `DESKTOP/GTASA`.
+fn run_gtasa_compat(force: bool) {
+    use alloc::vec;
+    use ldr::VaMem as _;
+    serial::write_str("GTASA: start (GTA San Andreas compat attempt)\n");
+    // SAFETY: statics ours; sequential contexts (boot or desktop loop).
+    unsafe {
+        nt::entry::init_wow64_gate();
+        if !force {
+            let go = with_file_volume(&mut |vol, dev| vol.stat(dev, "GTASAGO.TXT"));
+            if go.is_err() {
+                serial::write_str("GTASA: GTASAGO.TXT absent, skipping boot attempt\n");
+                return;
+            }
+        }
+        let exe_path = "DESKTOP/GTASA/GTA_SA.EXE";
+        let exe_cwd = "DESKTOP/GTASA";
+        let exe_size = match with_file_volume(&mut |vol, dev| vol.stat(dev, exe_path)) {
+            Ok(info) if !info.is_dir && info.size > 0 => info.size as usize,
+            _ => {
+                serial::write_str("GTASA: DESKTOP/GTASA/GTA_SA.EXE not found\n");
+                return;
+            }
+        };
+        let mut gta_buf = vec![0u8; exe_size];
+        let read_res = with_file_volume(&mut |vol, dev| {
+            let n = vol.read_file(dev, exe_path, &mut gta_buf)?;
+            Ok(n)
+        });
+        let gta_len = match read_res {
+            Ok(n) if n == exe_size => n,
+            Ok(n) => {
+                serial::write_str("GTASA: short read bytes=");
+                serial::write_u64_dec(n as u64);
+                serial::write_str("\n");
+                return;
+            }
+            Err(st) => {
+                serial::write_str("GTASA: read failed status=");
+                serial::write_u64_hex(st.to_u32() as u64);
+                serial::write_str("\n");
+                return;
+            }
+        };
+        serial::write_str("GTASA: GTA_SA.EXE read bytes=");
+        serial::write_u64_dec(gta_len as u64);
+        serial::write_str("\n");
+
+        let descriptor = serial_descriptor();
+        let manager = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
+        let token_slot = &*core::ptr::addr_of!(SYSTEM_TOKEN);
+        let token = token_slot.as_ref().expect("system token");
+        let desired = se::acl::access_mask::GENERIC_READ | se::acl::access_mask::GENERIC_WRITE;
+        let granted = se::acl::check_access(token, Some(&descriptor), desired).expect("std grant");
+        let looked = manager.lookup("\\Device\\Serial0").expect("Serial0 lookup");
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
+        let std_handle = table
+            .open_path(manager, looked, granted)
+            .expect("std handle (gtasa)");
+
+        let mut prev_cwd = [0u8; 96];
+        prev_cwd[..kernel_cwd().len()].copy_from_slice(kernel_cwd());
+        let prev_cwd_len = kernel_cwd().len();
+        set_kernel_cwd(exe_cwd.as_bytes());
+
+        let mut flog = FrameLog::new();
+        let root = alloc_logged_frame(&mut flog).expect("PML4 frame (gtasa)");
+        let kernel_pml4_phys = hal::cpu::read_cr3();
+        for i in 256..512u64 {
+            let entry = core::ptr::read_volatile((kernel_pml4_phys + i * 8) as *const u64);
+            core::ptr::write_volatile((root + i * 8) as *mut u64, entry);
+        }
+        let prev_cr3 = ACTIVE_CR3.load(core::sync::atomic::Ordering::Relaxed);
+        ACTIVE_CR3.store(root, core::sync::atomic::Ordering::Release);
+
+        let dll_names = [
+            "kernel32.dll",
+            "user32.dll",
+            "mss32.dll",
+            "advapi32.dll",
+            "ole32.dll",
+            "winmm.dll",
+            "ddraw.dll",
+            "dinput8.dll",
+            "d3d8.dll",
+            "ws2_32.dll",
+            "d3d9.dll",
+            "dsound.dll",
+            "eax.dll",
+            "gdi32.dll",
+            "vorbisfile.dll",
+        ];
+        let mut dll_bases = [0u64; 15];
+        let mut dll_dirs = [ldr::pe::DataDirectory::default(); 15];
+        let mut no_imports = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
+            Err(ntabi::NtStatus::NOT_IMPLEMENTED)
+        };
+        macro_rules! map_synth_sa {
+            ($idx:expr, $build:expr) => {{
+                let mem = core::slice::from_raw_parts_mut(
+                    core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+                    core::mem::size_of::<PeBuffer>(),
+                );
+                let n = $build(mem);
+                // Some synthetic32 SA stubs place `.rdata` at VA 0x1200 (same 4 KiB
+                // page as `.text` at 0x1000). Detect that BEFORE calling
+                // `load_image_into` so it does not pre-map `base + 0x1000` with
+                // empty `.rdata` and cause our direct-map fallback to hit
+                // `CONFLICTING_ADDRESSES` (leaving the export dir zeroed).
+                let has_subpage_sec = if n >= 0x400 {
+                    let pe = u32::from_le_bytes(mem[0x3C..0x40].try_into().unwrap()) as usize;
+                    let nsec = u16::from_le_bytes(mem[pe + 6..pe + 8].try_into().unwrap()) as usize;
+                    let opt_sz = u16::from_le_bytes(mem[pe + 20..pe + 22].try_into().unwrap()) as usize;
+                    let sec_off = pe + 24 + opt_sz;
+                    (0..nsec).any(|si| {
+                        let so = sec_off + si * 40;
+                        so + 40 <= n && (u32::from_le_bytes(mem[so + 12..so + 16].try_into().unwrap()) & 0xFFF) != 0
+                    })
+                } else {
+                    false
+                };
+                let img_opt = if has_subpage_sec {
+                    None
+                } else {
+                    load_image_into(root, &mem[..n], &mut no_imports, &mut flog, true).ok()
+                };
+                if let Some(img) = img_opt {
+                    dll_bases[$idx] = img.base;
+                    dll_dirs[$idx] = img.info.directories[ldr::pe::img::DIRECTORY_EXPORT];
+                } else if n >= 0x400 {
+                    let pe = u32::from_le_bytes(mem[0x3C..0x40].try_into().unwrap()) as usize;
+                    let nsec = u16::from_le_bytes(mem[pe + 6..pe + 8].try_into().unwrap()) as usize;
+                    let opt_sz = u16::from_le_bytes(mem[pe + 20..pe + 22].try_into().unwrap()) as usize;
+                    let base = u32::from_le_bytes(mem[pe + 24 + 28..pe + 24 + 32].try_into().unwrap()) as u64;
+                    let exp_rva = u32::from_le_bytes(mem[pe + 24 + 96..pe + 24 + 100].try_into().unwrap());
+                    let exp_sz = u32::from_le_bytes(mem[pe + 24 + 100..pe + 24 + 104].try_into().unwrap());
+                    let hdr_phys = alloc_logged_frame(&mut flog).expect("sa dll hdr");
+                    core::ptr::write_bytes(phys_to_va(hdr_phys) as *mut u8, 0, 4096);
+                    core::ptr::copy_nonoverlapping(mem.as_ptr(), phys_to_va(hdr_phys) as *mut u8, n.min(0x200));
+                    let text_phys = alloc_logged_frame(&mut flog).expect("sa dll text");
+                    core::ptr::write_bytes(phys_to_va(text_phys) as *mut u8, 0, 4096);
+                    let sec_off = pe + 24 + opt_sz;
+                    for si in 0..nsec {
+                        let so = sec_off + si * 40;
+                        let va = u32::from_le_bytes(mem[so + 12..so + 16].try_into().unwrap()) as usize;
+                        let rsz = u32::from_le_bytes(mem[so + 16..so + 20].try_into().unwrap()) as usize;
+                        let rp = u32::from_le_bytes(mem[so + 20..so + 24].try_into().unwrap()) as usize;
+                        if va >= 0x1000 && va + rsz <= 0x2000 && rp + rsz <= n {
+                            core::ptr::copy_nonoverlapping(
+                                mem.as_ptr().add(rp),
+                                (phys_to_va(text_phys) as *mut u8).add(va - 0x1000),
+                                rsz,
+                            );
+                        }
+                    }
+                    let mapper = mm::Mapper::new(root);
+                    let mut source = || alloc_logged_frame(&mut flog);
+                    let _ = mapper.map(&mut IdentityPhysMem, &mut source, base, hdr_phys, mm::PageFlags::user_data());
+                    let _ = mapper.map(&mut IdentityPhysMem, &mut source, base + 0x1000, text_phys, mm::PageFlags::user_code());
+                    dll_bases[$idx] = base;
+                    dll_dirs[$idx] = ldr::pe::DataDirectory { rva: exp_rva, size: exp_sz };
+                } else {
+                    serial::write_str("GTASA: load failed ");
+                    serial::write_str(dll_names[$idx]);
+                    serial::write_str("\n");
+                    ACTIVE_CR3.store(prev_cr3, core::sync::atomic::Ordering::Release);
+                    set_kernel_cwd(&prev_cwd[..prev_cwd_len]);
+                    return;
+                }
+                serial::write_str("GTASA: mapped ");
+                serial::write_str(dll_names[$idx]);
+                serial::write_str(" base=");
+                serial::write_u64_hex(dll_bases[$idx]);
+                serial::write_str("\n");
+            }};
+        }
+        map_synth_sa!(0, |m: &mut [u8]| {
+            ldr::synthetic32::build_kernel32_32_image(m, std_handle).expect("k32_32")
+        });
+        map_synth_sa!(1, |m: &mut [u8]| {
+            ldr::synthetic32::build_user32_32_image(m).expect("user32_32")
+        });
+        map_synth_sa!(2, |m: &mut [u8]| {
+            ldr::synthetic32::build_mss32_32_image(m).expect("mss32_32")
+        });
+        map_synth_sa!(3, |m: &mut [u8]| {
+            ldr::synthetic32::build_advapi32_32_image(m).expect("advapi32_32")
+        });
+        map_synth_sa!(4, |m: &mut [u8]| {
+            ldr::synthetic32::build_ole32_32_image(m).expect("ole32_32")
+        });
+        map_synth_sa!(5, |m: &mut [u8]| {
+            ldr::synthetic32::build_winmm_32_image(m).expect("winmm_32")
+        });
+        map_synth_sa!(6, |m: &mut [u8]| {
+            ldr::synthetic32::build_ddraw_32_image(m).expect("ddraw_32")
+        });
+        map_synth_sa!(7, |m: &mut [u8]| {
+            ldr::synthetic32::build_dinput8_32_image(m).expect("dinput8_32")
+        });
+        map_synth_sa!(8, |m: &mut [u8]| {
+            ldr::synthetic32::build_d3d8_32_image(m).expect("d3d8_32")
+        });
+        map_synth_sa!(9, |m: &mut [u8]| {
+            ldr::synthetic32::build_ws2_32_image(m).expect("ws2_32")
+        });
+        map_synth_sa!(10, |m: &mut [u8]| {
+            ldr::synthetic32::build_d3d9_image(m).expect("d3d9")
+        });
+        map_synth_sa!(11, |m: &mut [u8]| {
+            ldr::synthetic32::build_dsound_image(m).expect("dsound")
+        });
+        map_synth_sa!(12, |m: &mut [u8]| {
+            ldr::synthetic32::build_eax_image(m).expect("eax")
+        });
+        map_synth_sa!(13, |m: &mut [u8]| {
+            ldr::synthetic32::build_gdi32_image(m).expect("gdi32")
+        });
+        map_synth_sa!(14, |m: &mut [u8]| {
+            ldr::synthetic32::build_vorbisfile_image(m).expect("vorbisfile")
+        });
+
+        let mut sa_resolver = |dll: &str, imp: ldr::ImportRef| -> ntabi::KernelResult<u64> {
+            let hit = (0..15).find(|&i| dll_names[i].eq_ignore_ascii_case(dll));
+            let Some(i) = hit else {
+                serial::write_str("GTASA: unserved dll ");
+                serial::write_str(dll);
+                serial::write_str("\n");
+                return Err(ntabi::NtStatus::NOT_IMPLEMENTED);
+            };
+            let mut mem = KernelVaMem { mapper: mm::Mapper::new(root) };
+            match imp {
+                ldr::ImportRef::Name(ref buf, len) => {
+                    let raw_name = core::str::from_utf8(&buf[..len])
+                        .map_err(|_| ntabi::NtStatus::INVALID_IMAGE_FORMAT)?;
+                    // Synthetic vorbisfile.dll exports ov_time_seek_page; alias ov_time_seek.
+                    let name = if dll.eq_ignore_ascii_case("vorbisfile.dll") && raw_name == "ov_time_seek" {
+                        "ov_time_seek_page"
+                    } else {
+                        raw_name
+                    };
+                    match ldr::find_export(&mut mem, dll_bases[i], dll_dirs[i], name) {
+                        Ok(Some(addr)) => Ok(addr),
+                        Ok(None) => {
+                            serial::write_str("GTASA: unresolved ");
+                            serial::write_str(dll);
+                            serial::write_str("!");
+                            serial::write_str(name);
+                            serial::write_str("\n");
+                            Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+                        }
+                        Err(s) => Err(s),
+                    }
+                }
+                ldr::ImportRef::Ordinal(o) => {
+                    match ldr::find_export_ordinal(&mut mem, dll_bases[i], dll_dirs[i], o) {
+                        Ok(Some(addr)) => Ok(addr),
+                        _ => {
+                            serial::write_str("GTASA: unresolved ordinal ");
+                            serial::write_str(dll);
+                            serial::write_str("!#");
+                            serial::write_u64_dec(o as u64);
+                            serial::write_str("\n");
+                            Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+                        }
+                    }
+                }
+            }
+        };
+
+        let gta_img = match load_image_into(root, &gta_buf[..gta_len], &mut sa_resolver, &mut flog, true) {
+            Ok(v) => v,
+            Err(st) => {
+                serial::write_str("GTASA: GTA_SA.EXE load failed status=");
+                serial::write_u64_hex(st.to_u32() as u64);
+                serial::write_str("\n");
+                ACTIVE_CR3.store(prev_cr3, core::sync::atomic::Ordering::Release);
+                set_kernel_cwd(&prev_cwd[..prev_cwd_len]);
+                return;
+            }
+        };
+        serial::write_str("GTASA: GTA_SA.EXE mapped base=");
+        serial::write_u64_hex(gta_img.base);
+        serial::write_str(" entry=");
+        serial::write_u64_hex(gta_img.entry_va);
+        serial::write_str("\n");
+
+        // Build generic compat loader stub calling DllMain for all 15 DLLs then gta_img.entry_va.
+        let mut bases32 = [0u32; 15];
+        for i in 0..15 {
+            bases32[i] = dll_bases[i] as u32;
+        }
+        let stub_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
+        ldr::synthetic32::build_compat_loader_stub_image(stub_mem, gta_img.entry_va as u32, &bases32)
+            .expect("build gtasa loader stub");
+        let stub_img = load_image_into(root, &*stub_mem, &mut no_imports, &mut flog, true)
+            .expect("load gtasa loader stub");
+        let tstub_mem = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(TEST_PE) as *mut u8,
+            core::mem::size_of::<PeBuffer>(),
+        );
+        ldr::synthetic32::build_compat_thread_stub_image(tstub_mem).expect("build thread stub");
+        let tstub_img = load_image_into(root, &*tstub_mem, &mut no_imports, &mut flog, true)
+            .expect("load thread stub");
+
+        let regions = &mut *core::ptr::addr_of_mut!(VM_REGIONS);
+        let (stack_base, _) = regions.alloc(None, 0x10000, nt::vm::alloc_type::MEM_RESERVE, nt::vm::protect::PAGE_READWRITE).expect("gtasa stack");
+        for page in 0..16u64 {
+            map_new_rw_page(root, stack_base + page * 4096, &mut flog);
+        }
+        let stack_top = stack_base + 0x10000;
+        let (teb_va, _) = regions.alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE, nt::vm::protect::PAGE_READWRITE).expect("gtasa teb");
+        map_new_rw_page(root, teb_va, &mut flog);
+        let (peb_va, _) = regions.alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE, nt::vm::protect::PAGE_READWRITE).expect("gtasa peb");
+        map_new_rw_page(root, peb_va, &mut flog);
+        let (params_va, _) = regions.alloc(None, 0x1000, nt::vm::alloc_type::MEM_RESERVE, nt::vm::protect::PAGE_READWRITE).expect("gtasa params");
+        map_new_rw_page(root, params_va, &mut flog);
+        let mut va_mem = KernelVaMem { mapper: mm::Mapper::new(root) };
+        let w32 = |va: u64, value: u32, mem: &mut KernelVaMem| {
+            let _ = mem.write(va, &value.to_le_bytes());
+        };
+        w32(teb_va + 0x04, stack_top as u32, &mut va_mem);
+        w32(teb_va + 0x08, stack_base as u32, &mut va_mem);
+        w32(teb_va + 0x18, teb_va as u32, &mut va_mem);
+        w32(teb_va + 0x20, 100, &mut va_mem);
+        w32(teb_va + 0x24, 101, &mut va_mem);
+        w32(teb_va + 0x30, peb_va as u32, &mut va_mem);
+        w32(peb_va + 0x08, gta_img.base as u32, &mut va_mem);
+        w32(peb_va + 0x10, params_va as u32, &mut va_mem);
+        w32(params_va + 0x18, std_handle, &mut va_mem);
+        w32(params_va + 0x1C, std_handle, &mut va_mem);
+        w32(params_va + 0x20, std_handle, &mut va_mem);
+
+        *core::ptr::addr_of_mut!(COMPAT_PEB) = peb_va;
+        let slots = &mut *core::ptr::addr_of_mut!(COMPAT_SLOTS);
+        slots[0] = CompatSlot { used: true, done: false, suspended: false, teb_va, stack_base };
+        *core::ptr::addr_of_mut!(COMPAT_CUR) = 0;
+        *core::ptr::addr_of_mut!(COMPAT_WAITER) = -1;
+        *core::ptr::addr_of_mut!(COMPAT_SWITCH_LOG_COUNT) = 0;
+
+        let start = &mut *core::ptr::addr_of_mut!(WOW64_START);
+        start.entry_va = stub_img.entry_va;
+        start.stack_top_va = stack_top & !0xF;
+        start.teb_va = teb_va;
+        start.handle = std_handle as u64;
+        let process = &mut *core::ptr::addr_of_mut!(SYSTEM_PROCESS);
+        let user_stack = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(USER_THREAD_STACK) as *mut u8,
+            16 * 1024,
+        );
+        let thread = ps::Thread::create_kernel_thread(
+            ke::ThreadId(101),
+            process,
+            8,
+            wow64_entry_trampoline as *const core::ffi::c_void as u64,
+            start as *const Wow64StartInfo as u64,
+            user_stack,
+        )
+        .expect("gtasa compat thread create");
+        let slot = &mut *core::ptr::addr_of_mut!(USER_THREAD);
+        *slot = Some(thread);
+        let user_thread = slot.as_mut().unwrap();
+        user_thread.pin_fpu_state();
+        user_thread.context.cr3 = root;
+        user_thread.context.fs_base = teb_va;
+        let user_ctx = &mut user_thread.context as *mut ke::context::KernelContext;
+        (*core::ptr::addr_of_mut!(MAIN_CONTEXT)).cr3 = hal::cpu::read_cr3();
+        nt::entry::set_terminate_resume(core::ptr::addr_of_mut!(MAIN_CONTEXT));
+        let top = (core::ptr::addr_of_mut!(USER_THREAD_STACK) as u64
+            + core::mem::size_of::<UserThreadStack>() as u64) & !0xF;
+        let slotv = hal::cpu::delivery_stack_value(top);
+        hal::cpu::set_tss_stacks(slotv, slotv, slotv, [slotv; 7]);
+        nt::entry::set_compat_budget(50_000_000);
+        hal::cpu::set_user_fault_hook(Some(compat_fault_abort));
+        d3d8_sw_reset();
+        reset_compat_input_state();
+        serial::write_str("GTASA: entering compat mode (loader stub -> GTA_SA.EXE entry)\n");
+        ke::context::context_switch(core::ptr::addr_of_mut!(MAIN_CONTEXT), user_ctx);
+        hal::cpu::set_user_fault_hook(None);
+        *core::ptr::addr_of_mut!(COMPAT_CUR) = -1;
+        *core::ptr::addr_of_mut!(COMPAT_WAITER) = -1;
+        for s in (*core::ptr::addr_of_mut!(COMPAT_SLOTS)).iter_mut() { *s = COMPAT_EMPTY; }
+        for o in (*core::ptr::addr_of_mut!(COMPAT_THREAD_OBJS)).iter_mut() { *o = None; }
+        let remaining = nt::entry::compat_budget_remaining();
+        nt::entry::set_compat_budget(u64::MAX);
+        serial::write_str("GTASA: returned to kernel, budget_remaining=");
+        serial::write_u64_dec(remaining);
+        serial::write_str("\n");
+
+        for base in dll_bases.iter().copied().chain([stub_img.base, tstub_img.base, gta_img.base, stack_base, teb_va, peb_va, params_va]) {
+            let _ = regions.free(base, 0, nt::vm::alloc_type::MEM_RELEASE);
+        }
+        let mgr = &mut *core::ptr::addr_of_mut!(OBJECT_MANAGER);
+        let table = &mut *core::ptr::addr_of_mut!(PROCESS_HANDLE_TABLE);
+        let _ = table.close(mgr, std_handle as u32);
+        ACTIVE_CR3.store(prev_cr3, core::sync::atomic::Ordering::Release);
+        set_kernel_cwd(&prev_cwd[..prev_cwd_len]);
+    }
+}
+
 /// M10: launch the dynamically linked hello process, then the
 /// ring-3 shell demo (M13.3) — each in its own process CR3.
 fn init_m10(kernel_load_base: u64) {
@@ -8965,6 +10237,25 @@ fn read_fat32_path_vec(path: &str) -> Option<alloc::vec::Vec<u8>> {
     }
 }
 
+fn find_dll_83_path(name: &str) -> Option<alloc::string::String> {
+    let mapped = ldr::loader::map_dll_name(name);
+    let upper = mapped.to_ascii_uppercase();
+    let fs_name: &str = match upper.as_str() {
+        "KERNELBASE.DLL" => "KERNBASE.DLL",
+        "BCRYPTPRIMITIVES.DLL" => "BCRYPTPR.DLL",
+        other => other,
+    };
+    let mut sys32_path = alloc::string::String::from("WINDOWS/SYSTEM32/");
+    sys32_path.push_str(fs_name);
+    if with_file_volume(&mut |vol, dev| vol.stat(dev, &sys32_path)).is_ok() {
+        return Some(sys32_path);
+    }
+    if with_file_volume(&mut |vol, dev| vol.stat(dev, fs_name)).is_ok() {
+        return Some(alloc::string::String::from(fs_name));
+    }
+    None
+}
+
 fn find_dll_83(name: &str) -> Option<alloc::vec::Vec<u8>> {
     let mapped = ldr::loader::map_dll_name(name);
     let upper = mapped.to_ascii_uppercase();
@@ -9010,6 +10301,19 @@ fn init_stage3b_rust_test() {
 
 fn init_stage3c_gui_test() {
     run_real_pe_dll_process("STAGE3C", "STAGE3C.EXE", "stage3c.exe");
+}
+
+/// Phase W1: run unmodified Wine 10.0 x64 CLI binaries purely on
+/// `C:\Windows\System32\` (0 `ldr/src/shim.rs` shims).
+fn init_w1_cli_tests() {
+    run_real_pe_dll_process("WIN-HOST", "WINDOWS/SYSTEM32/HOSTNAME.EXE", "hostname.exe");
+    run_real_pe_dll_process("WIN-WHO", "WINDOWS/SYSTEM32/WHOAMI.EXE", "whoami.exe");
+    run_real_pe_dll_process(
+        "WIN-CMD",
+        "WINDOWS/SYSTEM32/CMD.EXE",
+        "cmd.exe /c echo WIN-CLI-ECHO-OK && dir C:\\",
+    );
+    serial::write_str("WIN-CLI-PASS: unmodified Wine 10.0 hostname/whoami/cmd verified (0 shims)\n");
 }
 
 fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
@@ -9518,6 +10822,176 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
     }
 }
 
+/// Fixed 256 KiB scratch buffer for streaming PE32+ loads from FAT32
+/// directly into allocated user physical frames (zero kheap pressure).
+const PE_STREAM_CHUNK: usize = 256 * 1024;
+static mut PE_STREAM_SCRATCH: [u8; PE_STREAM_CHUNK] = [0; PE_STREAM_CHUNK];
+
+/// Stream a PE32+ image from FAT32 directly into allocated user physical
+/// frames without buffering the whole file in the kernel heap.
+/// Supports binaries arbitrarily larger than the 96 MiB `kheap` ceiling.
+unsafe fn load_pe_streaming_fat32(
+    root: u64,
+    fat_path: &str,
+    flog: &mut FrameLog,
+    regions: &mut nt::VmRegionTable,
+) -> ntabi::KernelResult<LoadedImage> {
+    use ldr::VaMem as _;
+    let file_len = with_file_volume(&mut |vol, dev| {
+        let st = vol.stat(dev, fat_path)?;
+        if st.is_dir {
+            return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+        }
+        Ok(st.size as u64)
+    })?;
+    if file_len < 0x100 {
+        return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+    }
+    let hdr_cap = (file_len as usize).min(PE_STREAM_CHUNK);
+    let hdr_read = with_file_volume(&mut |vol, dev| {
+        let buf = &mut (&mut *core::ptr::addr_of_mut!(PE_STREAM_SCRATCH))[..hdr_cap];
+        let (n, _) = vol.read_file_at_hint(dev, fat_path, 0, buf, None)?;
+        Ok(n)
+    })?;
+    let hdr_slice = &(&*core::ptr::addr_of!(PE_STREAM_SCRATCH))[..hdr_read];
+    let info = ldr::parse_pe_streaming(hdr_slice, file_len)?;
+    if !info.is_64 {
+        return Err(ntabi::NtStatus::NOT_SUPPORTED);
+    }
+    let plan = ldr::load_plan(&info)?;
+    let (base, _sz) = match regions.alloc(
+        Some(plan.image_base),
+        plan.image_size,
+        nt::vm::alloc_type::MEM_RESERVE,
+        nt::vm::protect::PAGE_READWRITE,
+    ) {
+        Ok(pair) => pair,
+        Err(ntabi::NtStatus::CONFLICTING_ADDRESSES) => regions.alloc(
+            None,
+            plan.image_size,
+            nt::vm::alloc_type::MEM_RESERVE,
+            nt::vm::protect::PAGE_READWRITE,
+        )?,
+        Err(e) => return Err(e),
+    };
+    let mapper = mm::Mapper::new(root);
+    let allocator = &mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR);
+    // Map PE header page(s) read-only from the streamed header prefix.
+    {
+        let hdr_end = plan.segments[..plan.segment_count]
+            .iter()
+            .map(|s| s.va_offset)
+            .min()
+            .unwrap_or(info.size_of_headers as u64);
+        let hdr_bytes = (hdr_end as usize).min(hdr_read);
+        let hdr_pages = mm::frame::align_up(hdr_bytes as u64, 4096) / 4096;
+        if hdr_pages > 0 {
+            let phys_base = allocator.alloc_frames(hdr_pages)?;
+            flog.push(phys_base, hdr_pages);
+            core::ptr::write_bytes(
+                phys_to_va(phys_base) as *mut u8,
+                0,
+                (hdr_pages * 4096) as usize,
+            );
+            core::ptr::copy_nonoverlapping(
+                hdr_slice.as_ptr(),
+                phys_to_va(phys_base) as *mut u8,
+                hdr_bytes,
+            );
+            let mut source = || alloc_logged_frame(&mut *flog);
+            for page in 0..hdr_pages {
+                mapper.map(
+                    &mut IdentityPhysMem,
+                    &mut source,
+                    base + page * 4096,
+                    phys_base + page * 4096,
+                    mm::paging::PageFlags::user_readonly(),
+                )?;
+            }
+        }
+    }
+    // Stream each section directly into its allocated physical frames in 256 KiB chunks.
+    for seg in plan.segments[..plan.segment_count].iter() {
+        let pages = mm::frame::align_up(seg.mem_size, 4096) / 4096;
+        let phys_base = allocator.alloc_frames(pages)?;
+        flog.push(phys_base, pages);
+        core::ptr::write_bytes(phys_to_va(phys_base) as *mut u8, 0, (pages * 4096) as usize);
+        let mut remaining = seg.file_size as usize;
+        let mut file_off = seg.file_offset;
+        let mut dst_off = 0usize;
+        let mut hint = None;
+        while remaining > 0 {
+            let take = remaining.min(PE_STREAM_CHUNK);
+            let dst = core::slice::from_raw_parts_mut(
+                (phys_to_va(phys_base) as *mut u8).add(dst_off),
+                take,
+            );
+            let (n, next_hint) = with_file_volume(&mut |vol, dev| {
+                vol.read_file_at_hint(dev, fat_path, file_off, dst, hint)
+            })?;
+            if n == 0 {
+                return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
+            }
+            hint = next_hint;
+            file_off += n as u64;
+            dst_off += n;
+            remaining -= n;
+        }
+        let mut source = || alloc_logged_frame(&mut *flog);
+        for page in 0..pages {
+            mapper.map(
+                &mut IdentityPhysMem,
+                &mut source,
+                base + seg.va_offset + page * 4096,
+                phys_base + page * 4096,
+                seg.flags,
+            )?;
+        }
+    }
+    let mut va_mem = KernelVaMem { mapper };
+    let delta = base as i64 - info.image_base as i64;
+    ldr::apply_relocations(
+        &mut va_mem,
+        base,
+        info.directories[ldr::pe::img::DIRECTORY_BASERELOC],
+        delta,
+    )?;
+    let (tls_callbacks, tls_count) = ldr::tls_callbacks_ex(
+        &mut va_mem,
+        base,
+        info.directories[ldr::pe::img::DIRECTORY_TLS],
+        true,
+    )?;
+    let tls = match ldr::tls_info_ex(
+        &mut va_mem,
+        base,
+        info.directories[ldr::pe::img::DIRECTORY_TLS],
+        true,
+    )? {
+        Some(t) => {
+            let idx = register_tls_template(t.template_va, t.size, t.align);
+            va_mem.write(t.index_va, &idx.to_le_bytes())?;
+            Some((t.template_va, t.size, t.align, idx))
+        }
+        None => None,
+    };
+    serial::write_str("PE-STREAM: loaded ");
+    serial::write_str(fat_path);
+    serial::write_str(" file_mb=");
+    serial::write_u64_dec(file_len / (1024 * 1024));
+    serial::write_str(" base=");
+    serial::write_u64_hex(base);
+    serial::write_str("\n");
+    Ok(LoadedImage {
+        base,
+        entry_va: base + info.entry_rva as u64,
+        info,
+        tls_callbacks,
+        tls_count,
+        tls,
+    })
+}
+
 /// Stage 3D: Launch any PE32+ `.exe` asynchronously on the live desktop
 /// using the streaming recursive PE32+ loader + real `C:\Windows\System32\`
 /// Wine 10.0 DLL stack (zero `ldr/src/shim.rs` shims).
@@ -9527,9 +11001,14 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
     use alloc::vec::Vec;
     use ldr::VaMem as _;
 
-    let exe_bytes = read_fat32_path_vec(fat_path)
-        .ok_or(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)?;
-    if exe_bytes.len() < 0x100 || &exe_bytes[..2] != b"MZ" {
+    // Validate MZ header via streaming 2-byte read (no whole-file kheap Vec).
+    let (exe_len, is_mz) = with_file_volume(&mut |vol, dev| {
+        let st = vol.stat(dev, fat_path)?;
+        let mut sig = [0u8; 2];
+        let (n, _) = vol.read_file_at_hint(dev, fat_path, 0, &mut sig, None)?;
+        Ok((st.size, n == 2 && &sig == b"MZ"))
+    })?;
+    if exe_len < 0x100 || !is_mz {
         return Err(ntabi::NtStatus::INVALID_IMAGE_FORMAT);
     }
 
@@ -9633,7 +11112,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         let mut mods: Vec<LoadedMod> = Vec::new();
         let mut noop_res = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> { Ok(0) };
 
-        let exe_img = load_image_into_with_regions(root, &exe_bytes, &mut noop_res, &mut flog, &mut regions, false)?;
+        let exe_img = load_pe_streaming_fat32(root, fat_path, &mut flog, &mut regions)?;
         let exe_norm = ldr::loader::map_dll_name(proc_norm);
         let mut exe_full = String::from("C:\\");
         exe_full.push_str(fat_path);

@@ -47,6 +47,15 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_ENUMERATE_KEY      78
 #define SSDT_ENUMERATE_VALUE_KEY 79
 #define SSDT_QUERY_KEY          80
+#define SSDT_PROTECT_VM         81
+#define SSDT_CREATE_SECTION     82
+#define SSDT_MAP_VIEW           83
+#define SSDT_UNMAP_VIEW         84
+#define SSDT_CREATE_PIPE        85
+#define SSDT_SET_INFO_FILE      86
+#define SSDT_QUERY_INFO_FILE    87
+#define SSDT_QUERY_DIR_FILE_NT  88
+#define SSDT_LDR_LOAD_DLL       89
 #define SSDT_READ_FILE          8
 #define SSDT_QUERY_TICK_COUNT   9
 #define SSDT_CREATE_FILE        10
@@ -460,9 +469,98 @@ NTSTATUS ZwFreeVirtualMemory(HANDLE proc, void **base, SIZE_T *size, uint32_t ty
     return NtFreeVirtualMemory(proc, base, size, type);
 }
 NTSTATUS NtProtectVirtualMemory(HANDLE proc, void **base, SIZE_T *size, uint32_t new_prot, uint32_t *old_prot) {
-    (void)proc; (void)base; (void)size; (void)new_prot;
-    if (old_prot) *old_prot = 0x04; /* PAGE_READWRITE */
-    return STATUS_SUCCESS;
+    return (NTSTATUS)raw_syscall6(SSDT_PROTECT_VM, proc, (uint64_t)base, (uint64_t)size, new_prot, (uint64_t)old_prot, 0);
+}
+NTSTATUS ZwProtectVirtualMemory(HANDLE proc, void **base, SIZE_T *size, uint32_t new_prot, uint32_t *old_prot) {
+    return NtProtectVirtualMemory(proc, base, size, new_prot, old_prot);
+}
+NTSTATUS NtCreateSection(HANDLE *sec_handle, uint32_t access, void *oa, int64_t *max_size,
+                         uint32_t protect, uint32_t alloc_attrs, HANDLE file_handle) {
+    (void)access; (void)oa;
+    uint64_t sz = max_size ? (uint64_t)*max_size : 0;
+    return (NTSTATUS)raw_syscall6(SSDT_CREATE_SECTION, (uint64_t)sec_handle, sz, protect, alloc_attrs, file_handle, 0);
+}
+NTSTATUS ZwCreateSection(HANDLE *sec_handle, uint32_t access, void *oa, int64_t *max_size,
+                         uint32_t protect, uint32_t alloc_attrs, HANDLE file_handle) {
+    return NtCreateSection(sec_handle, access, oa, max_size, protect, alloc_attrs, file_handle);
+}
+NTSTATUS NtMapViewOfSection(HANDLE sec_handle, HANDLE proc, void **base, uint64_t zero_bits,
+                            SIZE_T commit_size, int64_t *offset, SIZE_T *view_size,
+                            uint32_t inherit, uint32_t alloc_type, uint32_t protect) {
+    (void)zero_bits; (void)commit_size; (void)inherit; (void)alloc_type;
+    uint64_t off = offset ? (uint64_t)*offset : 0;
+    return (NTSTATUS)raw_syscall6(SSDT_MAP_VIEW, sec_handle, proc, (uint64_t)base, (uint64_t)view_size, off, protect);
+}
+NTSTATUS ZwMapViewOfSection(HANDLE sec_handle, HANDLE proc, void **base, uint64_t zero_bits,
+                            SIZE_T commit_size, int64_t *offset, SIZE_T *view_size,
+                            uint32_t inherit, uint32_t alloc_type, uint32_t protect) {
+    return NtMapViewOfSection(sec_handle, proc, base, zero_bits, commit_size, offset, view_size, inherit, alloc_type, protect);
+}
+NTSTATUS NtUnmapViewOfSection(HANDLE proc, void *base) {
+    return (NTSTATUS)raw_syscall4(SSDT_UNMAP_VIEW, proc, (uint64_t)base, 0, 0);
+}
+NTSTATUS ZwUnmapViewOfSection(HANDLE proc, void *base) {
+    return NtUnmapViewOfSection(proc, base);
+}
+NTSTATUS NtCreateNamedPipeFile(HANDLE *pipe_handle, uint32_t access, void *oa, IO_STATUS_BLOCK *iosb,
+                               uint32_t share, uint32_t disp, uint32_t opts, uint32_t type,
+                               uint32_t read_mode, uint32_t comp_mode, uint32_t max_inst,
+                               uint32_t in_quota, uint32_t out_quota, int64_t *timeout) {
+    (void)access; (void)oa; (void)share; (void)disp; (void)opts; (void)type;
+    (void)read_mode; (void)comp_mode; (void)max_inst; (void)out_quota; (void)timeout;
+    HANDLE wh = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall4(SSDT_CREATE_PIPE, (uint64_t)pipe_handle, (uint64_t)&wh, in_quota ? in_quota : 16384, 0);
+    if (iosb) { iosb->Status = st; iosb->Information = 2; }
+    return st;
+}
+NTSTATUS NtSetInformationFile(HANDLE h, IO_STATUS_BLOCK *iosb, void *info, uint32_t len, uint32_t cls) {
+    NTSTATUS st = (NTSTATUS)raw_syscall4(SSDT_SET_INFO_FILE, h, cls, (uint64_t)info, len);
+    if (iosb) { iosb->Status = st; iosb->Information = (st == STATUS_SUCCESS) ? len : 0; }
+    return st;
+}
+NTSTATUS NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK *iosb,
+                              void *buf, uint32_t len, uint32_t cls, BOOLEAN single,
+                              UNICODE_STRING *file_name, BOOLEAN restart) {
+    (void)ev; (void)apc; (void)apc_ctx; (void)single;
+    char pat[128];
+    pat[0] = 0;
+    if (file_name && file_name->Buffer && file_name->Length > 0) {
+        uint32_t chars = file_name->Length / 2;
+        if (chars > 127) chars = 127;
+        for (uint32_t i = 0; i < chars; i++) pat[i] = (char)(file_name->Buffer[i] & 0x7F);
+        pat[chars] = 0;
+    }
+    uint64_t ret_len = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall8(SSDT_QUERY_DIR_FILE_NT, h, cls, (uint64_t)buf, len,
+                                         pat[0] ? (uint64_t)pat : 0, restart ? 1 : 0, (uint64_t)&ret_len, 0);
+    if (iosb) { iosb->Status = st; iosb->Information = (st == STATUS_SUCCESS) ? ret_len : 0; }
+    return st;
+}
+NTSTATUS NtCreateUserProcess(HANDLE *proc_h, HANDLE *thread_h, uint32_t proc_acc, uint32_t thr_acc,
+                             void *proc_oa, void *thr_oa, uint32_t proc_flags, uint32_t thr_flags,
+                             void *proc_params, void *create_info, void *attr_list) {
+    (void)proc_acc; (void)thr_acc; (void)proc_oa; (void)thr_oa;
+    (void)proc_flags; (void)thr_flags; (void)create_info; (void)attr_list;
+    char path[260];
+    path[0] = 0;
+    /* RTL_USER_PROCESS_PARAMETERS.ImagePathName is at +0x60 on x64. */
+    if (proc_params) {
+        UNICODE_STRING *img = (UNICODE_STRING *)((uint8_t *)proc_params + 0x60);
+        if (img->Buffer && img->Length > 0) {
+            uint32_t n = img->Length / 2;
+            if (n > 259) n = 259;
+            for (uint32_t i = 0; i < n; i++) path[i] = (char)(img->Buffer[i] & 0x7F);
+            path[n] = 0;
+        }
+    }
+    uint64_t h = 0;
+    uint32_t pid = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_CREATE_USER_PROC, (uint64_t)path, 0, 0, (uint64_t)&h, (uint64_t)&pid, 0);
+    if (st == STATUS_SUCCESS) {
+        if (proc_h) *proc_h = h;
+        if (thread_h) *thread_h = h;
+    }
+    return st;
 }
 NTSTATUS NtClose(HANDLE h) {
     return (NTSTATUS)raw_syscall4(SSDT_CLOSE, h, 0, 0, 0);
@@ -852,15 +950,74 @@ uint64_t RtlAddVectoredContinueHandler(uint32_t first, void *handler) {
     return 0;
 }
 
-/* Minimal unwind: .pdata-driven frame walking is not wired yet, so
- * return 0 (end-of-unwind) honestly instead of looping on ControlPc.
- * Rust std backtraces degrade to a short capture; panics still
- * terminate the process cleanly. */
-uint64_t RtlVirtualUnwind(uint64_t control_pc, uint64_t image_base,
-                          void *context_record, void *handler_data,
-                          uint64_t *establisher_frame, void *context_record2) {
-    (void)control_pc; (void)image_base; (void)context_record;
-    (void)handler_data; (void)establisher_frame; (void)context_record2;
+/* Real x64 UNWIND_INFO frame walker over .pdata tables. */
+uint64_t RtlVirtualUnwind(uint32_t handler_type, uint64_t image_base, uint64_t control_pc,
+                          RUNTIME_FUNCTION *fn, void *context_record, void **handler_data,
+                          uint64_t *establisher_frame, void *context_ptrs) {
+    (void)context_ptrs;
+    if (!fn || !context_record || !image_base) {
+        if (establisher_frame) *establisher_frame = 0;
+        if (handler_data) *handler_data = NULL;
+        return 0;
+    }
+    /* Minimal CONTEXT x64 offsets: Rax=0x78, Rsp=0x98, Rbp=0xA0, Rip=0xF8. */
+    uint8_t *ctx = (uint8_t *)context_record;
+    uint64_t *regs = (uint64_t *)(ctx + 0x78); /* 16 GPRs: RAX..R15 */
+    uint64_t rsp = *(uint64_t *)(ctx + 0x98);
+    uint8_t *uinfo = (uint8_t *)(image_base + fn->UnwindData);
+    uint8_t flags = uinfo[0] >> 3;
+    uint8_t codes_count = uinfo[2];
+    uint8_t frame_reg = uinfo[3] & 0x0F;
+    uint8_t frame_off = (uinfo[3] >> 4) * 16;
+    uint64_t est = frame_reg ? (regs[frame_reg] - frame_off) : rsp;
+    if (establisher_frame) *establisher_frame = est;
+
+    uint16_t *codes = (uint16_t *)(uinfo + 4);
+    uint32_t i = 0;
+    while (i < codes_count) {
+        uint8_t op = (uint8_t)((codes[i] >> 8) & 0x0F);
+        uint8_t info = (uint8_t)((codes[i] >> 12) & 0x0F);
+        if (op == 0 /* UWOP_PUSH_NONVOL */) {
+            if (info < 16) regs[info] = *(uint64_t *)rsp;
+            rsp += 8;
+            i += 1;
+        } else if (op == 1 /* UWOP_ALLOC_LARGE */) {
+            if (info == 0) { rsp += (uint64_t)codes[i + 1] * 8; i += 2; }
+            else { rsp += *(uint32_t *)&codes[i + 1]; i += 3; }
+        } else if (op == 2 /* UWOP_ALLOC_SMALL */) {
+            rsp += (uint64_t)(info * 8 + 8);
+            i += 1;
+        } else if (op == 3 /* UWOP_SET_FPREG */) {
+            rsp = regs[frame_reg] - frame_off;
+            i += 1;
+        } else if (op == 4 /* UWOP_SAVE_NONVOL */) {
+            uint64_t off = (uint64_t)codes[i + 1] * 8;
+            if (info < 16) regs[info] = *(uint64_t *)(est + off);
+            i += 2;
+        } else if (op == 5 /* UWOP_SAVE_NONVOL_FAR */) {
+            uint64_t off = *(uint32_t *)&codes[i + 1];
+            if (info < 16) regs[info] = *(uint64_t *)(est + off);
+            i += 3;
+        } else if (op == 10 /* UWOP_PUSH_MACHFRAME */) {
+            rsp += info ? 48 : 40;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    uint64_t ret_addr = *(uint64_t *)rsp;
+    *(uint64_t *)(ctx + 0x98) = rsp + 8;
+    *(uint64_t *)(ctx + 0xF8) = ret_addr;
+
+    uint32_t aligned_codes = (codes_count + 1) & ~1u;
+    uint8_t *tail = uinfo + 4 + aligned_codes * 2;
+    if ((flags & 0x01 /* UNW_FLAG_EHANDLER */) && (handler_type & 1) ||
+        (flags & 0x02 /* UNW_FLAG_UHANDLER */) && (handler_type & 2)) {
+        uint32_t handler_rva = *(uint32_t *)tail;
+        if (handler_data) *handler_data = (void *)(tail + 4);
+        return image_base + handler_rva;
+    }
+    if (handler_data) *handler_data = NULL;
     return 0;
 }
 NTSTATUS NtQuerySystemInformation(uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len) {
@@ -873,10 +1030,10 @@ NTSTATUS NtSetInformationProcess(HANDLE h, uint32_t cls, void *buf, uint32_t len
     return (NTSTATUS)raw_syscall4(SSDT_SET_INFO_PROC, h, cls, (uint64_t)buf, len);
 }
 NTSTATUS NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *iosb, void *info, uint32_t len, uint32_t cls) {
-    (void)info; (void)len; (void)cls;
-    if (iosb) { iosb->Status = STATUS_NOT_IMPLEMENTED; iosb->Information = 0; }
-    raw_syscall4(SSDT_DEBUG_TRACE_STUB, (uint64_t)"ntdll.dll", (uint64_t)"NtQueryInformationFile", 0, 0);
-    return STATUS_NOT_IMPLEMENTED;
+    uint64_t ret_len = 0;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_QUERY_INFO_FILE, h, cls, (uint64_t)info, len, (uint64_t)&ret_len, 0);
+    if (iosb) { iosb->Status = st; iosb->Information = (st == STATUS_SUCCESS) ? ret_len : 0; }
+    return st;
 }
 
 /* -------------------------------------------------------------------------
@@ -911,6 +1068,27 @@ void RtlInitAnsiString(ANSI_STRING *dst, const char *src) {
     dst->Buffer = (char *)src;
 }
 
+void RtlInitString(ANSI_STRING *dst, const char *src) {
+    RtlInitAnsiString(dst, src);
+}
+
+int32_t RtlCompareString(const ANSI_STRING *a, const ANSI_STRING *b, BOOLEAN ci) {
+    if (!a || !b) return 0;
+    uint32_t la = a->Length;
+    uint32_t lb = b->Length;
+    uint32_t n = la < lb ? la : lb;
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a->Buffer[i];
+        unsigned char cb = (unsigned char)b->Buffer[i];
+        if (ci) {
+            if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 32);
+            if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 32);
+        }
+        if (ca != cb) return (int32_t)ca - (int32_t)cb;
+    }
+    return (int32_t)la - (int32_t)lb;
+}
+
 WCHAR RtlUpcaseUnicodeChar(WCHAR ch) {
     if (ch >= L'a' && ch <= L'z') return (WCHAR)(ch - 32);
     return ch;
@@ -931,6 +1109,12 @@ int32_t RtlCompareUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b
         if (ca != cb) return (int32_t)ca - (int32_t)cb;
     }
     return (int32_t)la - (int32_t)lb;
+}
+
+BOOLEAN RtlEqualUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci) {
+    if (!a || !b) return FALSE;
+    if (a->Length != b->Length) return FALSE;
+    return RtlCompareUnicodeString(a, b, ci) == 0 ? TRUE : FALSE;
 }
 
 NTSTATUS RtlUnicodeStringToAnsiString(ANSI_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc_dst) {
@@ -1314,19 +1498,75 @@ NTSTATUS LdrGetDllHandle(const WCHAR *path, uint32_t *flags, const UNICODE_STRIN
     return STATUS_DLL_NOT_FOUND;
 }
 
+typedef struct _LDR_LOAD_REC {
+    uint64_t base;
+    uint64_t entry_va;
+    uint32_t size_of_image;
+    uint32_t name_len;
+    char     name[40];
+} LDR_LOAD_REC;
+
 NTSTATUS LdrLoadDll(const WCHAR *path, uint32_t *flags, const UNICODE_STRING *name, void **handle) {
     /* Resolve already-mapped module via PEB.Ldr first. */
     NTSTATUS st = LdrGetDllHandle(path, flags, name, handle);
     if (st == STATUS_SUCCESS) return st;
-    if (name && name->Buffer) {
-        char ansi[128];
-        uint32_t n = name->Length / 2;
-        if (n > 127) n = 127;
-        for (uint32_t i = 0; i < n; i++) ansi[i] = (char)name->Buffer[i];
-        ansi[n] = 0;
+    if (!name || !name->Buffer || !handle) return STATUS_INVALID_PARAMETER;
+    char ansi[128];
+    uint32_t n = name->Length / 2;
+    if (n > 127) n = 127;
+    for (uint32_t i = 0; i < n; i++) ansi[i] = (char)name->Buffer[i];
+    ansi[n] = 0;
+
+    uint64_t primary_base = 0;
+    uint64_t count = 0;
+    LDR_LOAD_REC recs[32];
+    for (uint32_t zi = 0; zi < sizeof(recs); zi++) ((uint8_t *)recs)[zi] = 0;
+    st = (NTSTATUS)raw_syscall6(SSDT_LDR_LOAD_DLL, (uint64_t)ansi, (uint64_t)&primary_base,
+                                (uint64_t)recs, 32, (uint64_t)&count, 0);
+    if (st != STATUS_SUCCESS || !primary_base) {
         ntdll_log_missing("LdrLoadDll", ansi, "*");
+        return st != STATUS_SUCCESS ? st : STATUS_DLL_NOT_FOUND;
     }
-    return STATUS_DLL_NOT_FOUND;
+
+    /* Link newly loaded modules into PEB.Ldr in leaf-first order before DllMain. */
+    uint8_t *peb = (uint8_t *)get_peb();
+    PEB_LDR_DATA *ldr = peb ? *(PEB_LDR_DATA **)(peb + 0x18) : NULL;
+    void *heap = peb ? *(void **)(peb + 0x30) : NULL;
+    if (ldr && heap) {
+        for (uint64_t i = 0; i < count && i < 32; i++) {
+            LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)RtlAllocateHeap(heap, 8 /*ZERO*/, sizeof(LDR_DATA_TABLE_ENTRY) + 128);
+            if (!e) continue;
+            WCHAR *wb = (WCHAR *)(e + 1);
+            uint32_t nl = recs[i].name_len;
+            if (nl > 39) nl = 39;
+            for (uint32_t k = 0; k < nl; k++) wb[k] = (WCHAR)(uint8_t)recs[i].name[k];
+            wb[nl] = 0;
+            e->DllBase = recs[i].base;
+            e->EntryPoint = recs[i].entry_va;
+            e->SizeOfImage = recs[i].size_of_image;
+            e->BaseDllName.Length = (uint16_t)(nl * 2);
+            e->BaseDllName.MaximumLength = (uint16_t)((nl + 1) * 2);
+            e->BaseDllName.Buffer = wb;
+            e->FullDllName = e->BaseDllName;
+            /* Append to InLoadOrderModuleList. */
+            LIST_ENTRY *head = &ldr->InLoadOrderModuleList;
+            LIST_ENTRY *prev = head->Blink ? head->Blink : head;
+            e->InLoadOrderLinks.Flink = head;
+            e->InLoadOrderLinks.Blink = prev;
+            prev->Flink = &e->InLoadOrderLinks;
+            head->Blink = &e->InLoadOrderLinks;
+        }
+    }
+    /* Invoke DllMain(DLL_PROCESS_ATTACH) safely in ring-3, leaf-first. */
+    typedef BOOLEAN (*DllMainFn)(void *inst, uint32_t reason, void *reserved);
+    for (uint64_t i = 0; i < count && i < 32; i++) {
+        if (recs[i].entry_va) {
+            DllMainFn dm = (DllMainFn)recs[i].entry_va;
+            dm((void *)recs[i].base, 1 /*DLL_PROCESS_ATTACH*/, NULL);
+        }
+    }
+    *handle = (void *)primary_base;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS LdrUnloadDll(void *handle) {
@@ -1407,6 +1647,178 @@ RUNTIME_FUNCTION *RtlLookupFunctionEntry(uint64_t control_pc, uint64_t *image_ba
         else return &tbl[mid];
     }
     return NULL;
+}
+
+typedef struct _IMAGE_DELAYLOAD_DESCRIPTOR {
+    uint32_t Attributes;
+    uint32_t DllNameRVA;
+    uint32_t ModuleHandleRVA;
+    uint32_t ImportAddressTableRVA;
+    uint32_t ImportNameTableRVA;
+    uint32_t BoundImportAddressTableRVA;
+    uint32_t UnloadInformationTableRVA;
+    uint32_t TimeDateStamp;
+} IMAGE_DELAYLOAD_DESCRIPTOR;
+
+uint32_t RtlGetCurrentDirectory_U(uint32_t buf_len, WCHAR *buf) {
+    /* Return "C:\\" (6 bytes, 3 chars). */
+    if (!buf || buf_len < 8) return 6;
+    buf[0] = 'C'; buf[1] = ':'; buf[2] = '\\'; buf[3] = 0;
+    return 6;
+}
+/* Real full-path normalizer for DOS paths (handles C:\..., \..., relative -> C:\...). */
+uint32_t RtlGetFullPathName_U(const WCHAR *name, uint32_t buf_len, WCHAR *buf, WCHAR **file_part) {
+    if (!name || !name[0]) {
+        if (file_part) *file_part = NULL;
+        return 0;
+    }
+    WCHAR tmp[520];
+    uint32_t n = 0;
+    if (name[0] && name[1] == L':') {
+        tmp[n++] = (name[0] >= L'a' && name[0] <= L'z') ? (WCHAR)(name[0] - 32) : name[0];
+        tmp[n++] = L':';
+        if (name[2] != L'\\' && name[2] != L'/') tmp[n++] = L'\\';
+        for (uint32_t i = 2; name[i] && n < 516; i++) {
+            WCHAR c = name[i] == L'/' ? L'\\' : name[i];
+            if (c == L'\\' && n > 2 && tmp[n - 1] == L'\\') continue;
+            tmp[n++] = c;
+        }
+    } else if (name[0] == L'\\' || name[0] == L'/') {
+        tmp[n++] = L'C'; tmp[n++] = L':';
+        for (uint32_t i = 0; name[i] && n < 516; i++) {
+            WCHAR c = name[i] == L'/' ? L'\\' : name[i];
+            if (c == L'\\' && n > 2 && tmp[n - 1] == L'\\') continue;
+            tmp[n++] = c;
+        }
+    } else {
+        tmp[n++] = L'C'; tmp[n++] = L':'; tmp[n++] = L'\\';
+        for (uint32_t i = 0; name[i] && n < 516; i++) {
+            WCHAR c = name[i] == L'/' ? L'\\' : name[i];
+            if (c == L'\\' && n > 2 && tmp[n - 1] == L'\\') continue;
+            tmp[n++] = c;
+        }
+    }
+    tmp[n] = 0;
+    uint32_t needed_bytes = (n + 1) * 2;
+    if (!buf || buf_len < needed_bytes) {
+        if (file_part) *file_part = NULL;
+        return needed_bytes;
+    }
+    WCHAR *last_slash = NULL;
+    for (uint32_t i = 0; i <= n; i++) {
+        buf[i] = tmp[i];
+        if (tmp[i] == L'\\') last_slash = &buf[i];
+    }
+    if (file_part) {
+        if (last_slash && last_slash[1] != 0) *file_part = last_slash + 1;
+        else *file_part = NULL;
+    }
+    return n * 2;
+}
+static WCHAR ascii_upper_w(WCHAR c) {
+    return (c >= L'a' && c <= L'z') ? (WCHAR)(c - 32) : c;
+}
+static int match_dev_ci(const WCHAR *s, uint32_t len, const char *dev) {
+    uint32_t i = 0;
+    while (dev[i]) {
+        if (i >= len || ascii_upper_w(s[i]) != (WCHAR)dev[i]) return 0;
+        i++;
+    }
+    return i == len;
+}
+uint32_t RtlIsDosDeviceName_U(const WCHAR *name) {
+    if (!name) return 0;
+    const WCHAR *base = name;
+    for (const WCHAR *p = name; *p; p++) {
+        if (*p == L'\\' || *p == L'/' || *p == L':') base = p + 1;
+    }
+    uint32_t len = 0;
+    while (base[len] && base[len] != L'.' && base[len] != L':') len++;
+    while (len > 0 && base[len - 1] == L' ') len--;
+    if (len == 3) {
+        if (match_dev_ci(base, 3, "CON") || match_dev_ci(base, 3, "PRN") ||
+            match_dev_ci(base, 3, "AUX") || match_dev_ci(base, 3, "NUL")) {
+            uint32_t off = (uint32_t)((base - name) * 2);
+            return ((len * 2) << 16) | off;
+        }
+    } else if (len == 4) {
+        WCHAR d = base[3];
+        if (d >= L'1' && d <= L'9') {
+            if (match_dev_ci(base, 3, "COM") || match_dev_ci(base, 3, "LPT")) {
+                uint32_t off = (uint32_t)((base - name) * 2);
+                return ((len * 2) << 16) | off;
+            }
+        }
+    }
+    return 0;
+}
+NTSTATUS NtQueryAttributesFile(void *oa, void *info) {
+    if (!oa || !info) return STATUS_INVALID_PARAMETER;
+    HANDLE h = 0;
+    IO_STATUS_BLOCK iosb;
+    iosb.Status = 0; iosb.Information = 0;
+    NTSTATUS st = NtOpenFile(&h, 0x0080 /* FILE_READ_ATTRIBUTES */, oa, &iosb, 7, 0);
+    if (st != STATUS_SUCCESS) return st;
+    st = NtQueryInformationFile(h, &iosb, info, 40 /* sizeof(FILE_BASIC_INFORMATION) */, 4 /* FileBasicInformation */);
+    NtClose(h);
+    return st;
+}
+BOOLEAN RtlLockHeap(void *heap) { (void)heap; return TRUE; }
+BOOLEAN RtlUnlockHeap(void *heap) { (void)heap; return TRUE; }
+BOOLEAN RtlValidateHeap(void *heap, uint32_t flags, const void *ptr) {
+    (void)heap; (void)flags; (void)ptr; return TRUE;
+}
+NTSTATUS NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK *iosb,
+                               uint32_t ioctl, void *in_buf, uint32_t in_len,
+                               void *out_buf, uint32_t out_len) {
+    (void)h; (void)ev; (void)apc; (void)apc_ctx; (void)ioctl;
+    (void)in_buf; (void)in_len; (void)out_buf; (void)out_len;
+    if (iosb) { iosb->Status = (NTSTATUS)0xC0000010; iosb->Information = 0; }
+    return (NTSTATUS)0xC0000010; /* STATUS_INVALID_DEVICE_REQUEST */
+}
+
+/* Real delay-load resolver used by Wine 10.0 and modern MSVC/MinGW x64 binaries. */
+void *LdrResolveDelayLoadedAPI(void *parent_base, const IMAGE_DELAYLOAD_DESCRIPTOR *desc,
+                               void *failure_dll_hook, void *failure_system_hook,
+                               void **thunk_addr, uint32_t flags) {
+    (void)failure_dll_hook; (void)failure_system_hook; (void)flags;
+    if (!parent_base || !desc || !thunk_addr) return NULL;
+    uint8_t *base = (uint8_t *)parent_base;
+    void **pmod = (void **)(base + desc->ModuleHandleRVA);
+    void *mod = *pmod;
+    if (!mod) {
+        const char *aname = (const char *)(base + desc->DllNameRVA);
+        WCHAR wbuf[128];
+        uint16_t n = 0;
+        while (aname[n] && n < 127) { wbuf[n] = (WCHAR)(uint8_t)aname[n]; n++; }
+        wbuf[n] = 0;
+        UNICODE_STRING us = { (uint16_t)(n * 2), (uint16_t)((n + 1) * 2), 0, wbuf };
+        if (LdrLoadDll(NULL, NULL, &us, &mod) != STATUS_SUCCESS || !mod) {
+            log_str("DELAYLOAD-FAIL: "); log_str(aname); log_str("\n");
+            return NULL;
+        }
+        *pmod = mod;
+    }
+    void **iat = (void **)(base + desc->ImportAddressTableRVA);
+    uint64_t *int_tbl = (uint64_t *)(base + desc->ImportNameTableRVA);
+    uint64_t idx = (uint64_t)(thunk_addr - iat);
+    uint64_t entry = int_tbl[idx];
+    void *fn = NULL;
+    NTSTATUS st;
+    if (entry & (1ULL << 63)) {
+        st = LdrGetProcedureAddress(mod, NULL, (uint32_t)(entry & 0xFFFF), &fn);
+    } else {
+        const char *sym = (const char *)(base + (uint32_t)entry + 2);
+        ANSI_STRING as;
+        RtlInitAnsiString(&as, sym);
+        st = LdrGetProcedureAddress(mod, &as, 0, &fn);
+    }
+    if (st != STATUS_SUCCESS || !fn) {
+        log_str("DELAYLOAD-PROC-FAIL\n");
+        return NULL;
+    }
+    *thunk_addr = fn;
+    return fn;
 }
 
 /* -------------------------------------------------------------------------

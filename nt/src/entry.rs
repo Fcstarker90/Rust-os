@@ -193,6 +193,14 @@ core::arch::global_asm!(
     "call wow64_int2e_dispatch",
     "mov [rbp], rax",
     "mov rsp, rbp",
+    // Restore flat ring-3 DS/ES (0x13 = SELECTOR_USER_DATA_R3) before iretq:
+    // context_switch into a fresh compat thread loads SELECTOR_KERNEL_DATA
+    // (0x20, DPL=0) into DS/ES, and iretq only restores CS/SS — leaving DS
+    // invalid/zeroed on the very next compat-mode memory load (#GP(0)).
+    // Do NOT touch FS here so IA32_FS_BASE (TEB) stays intact.
+    "mov eax, 0x13",
+    "mov ds, ax",
+    "mov es, ax",
     "pop rax",
     "pop rcx",
     "pop rdx",
