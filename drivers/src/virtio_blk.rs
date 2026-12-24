@@ -86,7 +86,10 @@ pub fn build_request_header(ty: u32, sector: u64) -> [u8; 16] {
 }
 
 /// Max sectors per single device request (bounce buffer bound).
-pub const MAX_SECTORS_PER_REQ: u64 = 16;
+/// Maximum sectors per single VirtIO-blk request (64 KiB bounce buffer).
+/// Coalescing contiguous reads cuts Hyper-V WHPX VM-exits by 8x vs 8 KiB
+/// and 128x vs single-sector 512 B reads.
+pub const MAX_SECTORS_PER_REQ: u64 = 128;
 const SECTOR_SIZE: usize = 512;
 const BOUNCE: usize = (MAX_SECTORS_PER_REQ as usize) * SECTOR_SIZE;
 

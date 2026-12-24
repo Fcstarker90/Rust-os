@@ -715,25 +715,68 @@ impl Fat32Volume {
             return Err(err());
         }
         let want = core::cmp::min(buf.len() as u64, e.size as u64);
+        let bps = self.bytes_per_sector as u64;
+        let spc = self.sectors_per_cluster as u64;
+        let cluster_bytes = bps * spc;
         let mut done: u64 = 0;
-        let mut sector_buf = [0u8; 512];
-        walk_chain(self, dev, e.first_cluster, |cluster, dev| {
-            if done >= want {
+        let mut run_start: u32 = 0;
+        let mut run_len: u32 = 0;
+        let mut tail_buf = [0u8; 512];
+        let flush_run = |dev: &mut dyn BlockDevice,
+                         start_c: u32,
+                         count_c: u32,
+                         done: &mut u64,
+                         buf: &mut [u8],
+                         tail_buf: &mut [u8; 512]|
+         -> KernelResult<()> {
+            if count_c == 0 || *done >= want {
                 return Ok(());
             }
-            let lba = self.cluster_lba(cluster)?;
-            for s in 0..self.sectors_per_cluster {
-                if done >= want {
-                    break;
-                }
-                let n = (self.bytes_per_sector as usize).min(sector_buf.len());
-                dev.read_sectors(lba + s as u64, &mut sector_buf[..n])?;
-                let take = core::cmp::min(n as u64, want - done) as usize;
-                buf[done as usize..done as usize + take].copy_from_slice(&sector_buf[..take]);
-                done += take as u64;
+            let lba = self.cluster_lba(start_c)?;
+            let run_bytes = (count_c as u64) * cluster_bytes;
+            let remain = want - *done;
+            let copy_bytes = core::cmp::min(run_bytes, remain) as usize;
+            let full_secs = (copy_bytes as u64) / bps;
+            if full_secs > 0 {
+                let full_bytes = (full_secs * bps) as usize;
+                dev.read_sectors(lba, &mut buf[*done as usize..*done as usize + full_bytes])?;
+                *done += full_bytes as u64;
+            }
+            let tail = copy_bytes - (full_secs * bps) as usize;
+            if tail > 0 && *done < want {
+                let n = (bps as usize).min(tail_buf.len());
+                dev.read_sectors(lba + full_secs, &mut tail_buf[..n])?;
+                buf[*done as usize..*done as usize + tail].copy_from_slice(&tail_buf[..tail]);
+                *done += tail as u64;
             }
             Ok(())
-        })?;
+        };
+        let mut cur = e.first_cluster;
+        let mut steps = 0usize;
+        let mut cached_sec = u64::MAX;
+        let mut fat_buf = [0u8; 512];
+        while cur >= 2 && cur < FAT_EOC {
+            steps += 1;
+            if steps > self.total_clusters() as usize {
+                return Err(err());
+            }
+            let next = fat_entry_cached(self, dev, cur, &mut cached_sec, &mut fat_buf)?;
+            if run_len == 0 {
+                run_start = cur;
+                run_len = 1;
+            } else if cur == run_start + run_len && (run_len as u64) * cluster_bytes < 65_536 {
+                run_len += 1;
+            } else {
+                flush_run(dev, run_start, run_len, &mut done, buf, &mut tail_buf)?;
+                run_start = cur;
+                run_len = 1;
+            }
+            if next >= FAT_EOC || next < 2 {
+                break;
+            }
+            cur = next;
+        }
+        flush_run(dev, run_start, run_len, &mut done, buf, &mut tail_buf)?;
         Ok(done as usize)
     }
 

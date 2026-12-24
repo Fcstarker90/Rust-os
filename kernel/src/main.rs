@@ -5201,10 +5201,13 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
                     return ntabi::NtStatus::TIMEOUT;
                 }
-                // Park in hlt (interrupts enabled inside) so the
-                // PS/2 IRQ drains the next packet; do NOT yield to
-                // a peer — switch_to_ready_peer can resume the
-                // harness thread and end the ring-3 run early.
+                // Async desktop apps (tid >= 512) yield immediately to
+                // thread 1 (the desktop compositor) so cursor motion
+                // stays smooth (< 16 ms). Synchronous boot thread 101
+                // parks in hlt instead of returning to the harness early.
+                if current_sched_id() >= 512 && switch_to_ready_peer() {
+                    continue;
+                }
                 m3::syscall_idle_hlt();
             }
         }
