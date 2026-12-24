@@ -83,7 +83,7 @@ fn main() {
             Color::from_argb(0x66B88CFF),
         );
         let mut text_sys = NtosTextSystem::new();
-        c.draw_text(&mut text_sys, FontFace::InterSemiBold, 14.0, 16.0, 30.0, Color::from_argb(0xFFF4F4F6), "HyperSnip · Captured");
+        c.draw_text(&mut text_sys, FontFace::InterSemiBold, 14.0, 16.0, 30.0, Color::from_argb(0xFFF4F4F6), "Snipping Tool · Captured");
         c.draw_text(
             &mut text_sys,
             FontFace::JetBrainsMono,

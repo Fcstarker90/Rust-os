@@ -427,23 +427,16 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         e3 = dir_entry(name83("TASKMONG", "TXT"), fc, 3)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e3
         dir_slot += 1
-    # Stage M4 user-space PE32+ apps (8.3 names at C: root) when built.
+    # Stage C:\SYSTEM\ apps (clean C:\ root — legacy HYPR*/BUSYWORK removed).
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    m4_bins = [
-        ("HYPRTASK", "EXE", os.path.join(repo_root, "apps", "hypertask", "target", "x86_64-pc-windows-gnu", "release", "hypertask_ntos.exe")),
-        ("HYPRSNIP", "EXE", os.path.join(repo_root, "apps", "hypersnip", "target", "x86_64-pc-windows-gnu", "release", "hypersnip_ntos.exe")),
-        ("BUSYWORK", "EXE", os.path.join(repo_root, "apps", "user_busy_worker", "target", "x86_64-pc-windows-gnu", "release", "user_busy_worker.exe")),
-    ]
-    for stem, ext, host_p in m4_bins:
-        if os.path.isfile(host_p):
-            fc = alloc_file(host_p)
-            ent = dir_entry(name83(stem, ext), fc, os.path.getsize(host_p))
-            img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
-            dir_slot += 1
-    # Stage M5 real upstream apps under C:\SYSTEM\ when built.
+    sys_children = []
     taskmon_bin = os.path.join(repo_root, "apps", "taskmon", "target", "release", "taskmon.exe")
     if os.path.isfile(taskmon_bin):
-        sys_children = [(name83("TASKMON", "EXE"), False, taskmon_bin, [])]
+        sys_children.append((name83("TASKMON", "EXE"), False, taskmon_bin, []))
+    snip_bin = os.path.join(repo_root, "apps", "hypersnip", "target", "x86_64-pc-windows-gnu", "release", "hypersnip_ntos.exe")
+    if os.path.isfile(snip_bin):
+        sys_children.append((name83("SNIP", "EXE"), False, snip_bin, []))
+    if sys_children:
         sys_first = alloc_dir(sys_children, 0)
         esys = dir_entry(name83("SYSTEM", ""), sys_first, 0, attr=0x10)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = esys

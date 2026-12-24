@@ -1386,9 +1386,9 @@ export component MainWindow inherits Window {
             x: 0px;
             y: 40px;
             width: parent.width;
-            height: parent.height - 40px - 36px;
+            height: parent.height - 40px - 56px;
             content-height: term-text.height;
-            content-y: max(-(term-text.height - (parent.height - 40px - 36px)), 0px);
+            content-y: max(-(term-text.height - (parent.height - 40px - 56px)), 0px);
             term-text := Text {
                 x: 12px;
                 y: 0px;
@@ -1404,7 +1404,7 @@ export component MainWindow inherits Window {
         // input strip): accent C:\> + bright input + cursor.
         Rectangle {
             x: 0px;
-            y: parent.height - 36px;
+            y: parent.height - 56px;
             width: parent.width;
             height: 36px;
             Text {

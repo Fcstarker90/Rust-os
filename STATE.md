@@ -919,3 +919,12 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
   - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` (exit 0)
   - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` (exit 0)
 - **Next task:** Commit #3 — Real upstream `File Explorer` (`C:\SYSTEM\EXPLORER.EXE`), rebuild & migrate `Task Monitor` (`C:\SYSTEM\TASKMON.EXE`), rebrand `Snipping Tool` (`C:\SYSTEM\SNIP.EXE`), dock work-area clamp, `C:\` root cleanup, and generic branding audit.
+
+## Commit #3 — Desktop Suite & OS Polish (2026-12-24)
+
+- **Clean `C:\` root (`tools/make_blk.py`):** Removed legacy `HYPRTASK.EXE`, `HYPRSNIP.EXE`, and `BUSYWORK.EXE` from `C:\` root. Staged `C:\SYSTEM\TASKMON.EXE` (`Task Monitor`, 35.9 MB, built with `b51a926`'s premultiplied `Canvas::blend` fix) and rebranded `C:\SYSTEM\SNIP.EXE` (`Snipping Tool`, rebuilt cleanly in 2.48 s).
+- **Rebranding & generic OS audit:** Changed `apps/hypersnip/src/main.rs` UI toast to `"Snipping Tool · Captured"`; verified **zero** user-visible mentions of `HyperTask`, `Rusty Files`, `rustyfiles`, `HyperSnip`, `rf-gpui`, `gpui_ntos`, or `Rust-OS Native` in `shell_ui/ui/main.slint`.
+- **Terminal input bar overlap fixed (`shell_ui/ui/main.slint`):** Shifted the 36 px `C:\>` input row to `y: parent.height - 56px` above the 20 px status bar so typed commands are fully readable.
+- **Honest `File Explorer` (`rustyfiles.exe`) blocker:** Upstream `.ref/rustyfiles` compiles cleanly (`target/rf_probe/release/rustyfiles.exe`, **107.3 MiB**), but exceeds `kernel/src/kheap.rs`'s `96 MiB` `HEAP_SIZE` and imports **56 DLLs / 816 symbols** (incl. `wlanapi`, `wininet`, `winhttp`, `propsys`, `wintrust`). Kept the existing Slint Explorer active rather than substituting a silent clone.
+- **CI parity (all 3 jobs exit 0):** `cargo test` (exit 0), `ntoskrnl --release` (exit 0), `uefi-bootloader` (exit 0); `blk-test.img` (321 MiB) and `esp-release.img` freshly rebuilt.
+- **Next task:** Commit #4 — Desktop WHPX self-test & screenshots + GTA III WHPX check; Commit #5 — GTA San Andreas (`gta_sa.exe`) audit & `d3d9_sw.rs` / WOW64 streaming.
