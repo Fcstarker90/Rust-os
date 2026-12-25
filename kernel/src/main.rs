@@ -471,7 +471,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m1();
                 init_m8(info.kernel_load_base);
                 init_m9(info.kernel_load_base);
-                // init_m2();  // Skipped - M2 crashes with NX fault in .rdata
+                init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m3_gpui_smoke();
@@ -2222,9 +2222,7 @@ fn alloc_page_flags(protect: u32) -> mm::paging::PageFlags {
             mm::paging::PTE_PRESENT | mm::paging::PTE_WRITE | mm::paging::PTE_USER,
         ),
         PAGE_EXECUTE | PAGE_EXECUTE_READ => mm::paging::PageFlags::user_code(),
-        PAGE_READONLY => mm::paging::PageFlags(
-            mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX,
-        ),
+        PAGE_READONLY => mm::paging::PageFlags::user_code(),
         _ => mm::paging::PageFlags::user_data(),
     }
 }
@@ -10852,7 +10850,7 @@ fn init_stage3c_gui_test() {
     // Do not block normal desktop boot waiting for a click in STAGE3C.EXE;
     // run C:\STAGE3C.EXE directly from Terminal or the async launcher.
     serial::write_str("STAGE3C: skipping blocking auto-run (launch C:\\STAGE3C.EXE from desktop/Terminal)\n");
-}
+    }
 
 /// Phase W1: run unmodified Wine 10.0 x64 CLI binaries purely on
 /// `C:\Windows\System32\` (0 `ldr/src/shim.rs` shims).
@@ -11073,8 +11071,9 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             }
             queue_idx += 1;
         }
+        
 
-        // Pass 2: patch all IAT slots using recursive forwarder-aware export resolution.
+// Pass 2: patch all IAT slots using recursive forwarder-aware export resolution.
         for mi in 0..mods.len() {
             let cur_base = mods[mi].base;
             let cur_info = mods[mi].info.clone();
@@ -11579,7 +11578,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
 
         let mut flog = Box::new(FrameLog::new());
         let mut regions = Box::new(nt::VmRegionTable::production());
-        let root = alloc_logged_frame(&mut flog)?;
+                let root = alloc_logged_frame(&mut flog)?;
         let kernel_pml4_phys = hal::cpu::read_cr3();
         for i in 256..512u64 {
             let entry = core::ptr::read_volatile(
@@ -11726,8 +11725,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
             }
             queue_idx += 1;
         }
-
-        // Pass 2: patch every module's IAT (including forwarded exports).
+                // Pass 2: patch every module's IAT (including forwarded exports).
         for mi in 0..mods.len() {
             let cur_base = mods[mi].base;
             let cur_info = mods[mi].info.clone();

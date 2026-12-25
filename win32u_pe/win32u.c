@@ -440,10 +440,11 @@ static uint64_t resolve_winproc(uint64_t proc, int ansi) {
         uint64_t a = g_builtin_a[fnid];
         uint64_t w = g_builtin_w[fnid];
         /* Crosswise fallback: builtin EDIT(11) etc. may only register one side. */
-        if (ansi && a) return a;
-        if (!ansi && w) return w;
-        if (ansi && w) return w;
-        if (!ansi && a) return a;
+        uint64_t result = ansi ? a : w;
+        /* Only return addresses in system DLL range (>= 0x7FF00000) to avoid
+         * calling into application code if NtUserInitializeClientPfnArrays was
+         * called with the wrong pfnW pointer (e.g. pointing to Notepad's memory). */
+        if (result >= 0x7FF00000u) return result;
         return 0;
     }
     return proc;

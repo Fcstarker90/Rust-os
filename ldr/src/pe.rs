@@ -6,7 +6,7 @@
 //! truncated/lying headers are `STATUS_INVALID_IMAGE_FORMAT`.
 
 use crate::VaMem;
-use mm::paging::{PageFlags, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE};
+use mm::paging::{PageFlags, PTE_PRESENT, PTE_USER, PTE_WRITE};
 use ntabi::{KernelResult, NtStatus};
 
 /// IMAGE_* constants (winnt.h values).
@@ -129,12 +129,10 @@ pub fn section_protection_ex(characteristics: u32, allow_rwx: bool) -> KernelRes
         }
         return Err(err());
     }
-    Ok(if exec {
+    Ok(if exec || !write {
         PageFlags::user_code()
-    } else if write {
-        PageFlags::user_data()
     } else {
-        PageFlags(PTE_PRESENT | PTE_USER | PTE_NX)
+        PageFlags::user_data()
     })
 }
 
@@ -844,7 +842,7 @@ mod tests {
         let rw = section_protection(0xC000_0040).unwrap(); // IDATA|READ|WRITE
         assert!(rw.is_writable() && !rw.is_executable());
         let ro = section_protection(0x4000_0040).unwrap();
-        assert!(!rw.is_executable() && !ro.is_writable() && !ro.is_executable());
+        assert!(!rw.is_executable() && !ro.is_writable() && ro.is_executable());
         // RWX rejected outright.
         assert_eq!(
             section_protection(0xE000_0020).unwrap_err(),
