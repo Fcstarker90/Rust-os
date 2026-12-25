@@ -677,32 +677,49 @@ static GDI_OBJ *find_obj(HANDLE h) {
     return o->used ? o : NULL;
 }
 
+/* Wine GDI_HANDLE_ENTRY layout (include/ntgdi.h:35-61), 32 bytes:
+ * offset 0: UINT64 Object
+ * offset 8: ULONG Owner (union with USHORT ProcessId + bitfields)
+ * offset 12: USHORT Unique (union with UCHAR ExtType:7 + StockFlag:1 + UCHAR Generation)
+ * offset 14: UCHAR Type
+ * offset 15: UCHAR Flags
+ * offset 16-23: padding
+ * offset 24: UINT64 UserPointer
+ *
+ * Wine's handle_entry() checks Handles[LOWORD(handle)].Type != 0 and
+ * compares HIWORD(handle) with Handles[...].Unique. get_any_obj_ptr()
+ * reads entry->ExtType << 16 to get the NTGDI_OBJ_* type.
+ */
 typedef struct _GDI_HANDLE_ENTRY_MIN {
-    uint64_t Object;
-    uint32_t Owner;
-    uint16_t Unique;
-    uint8_t  Type;
-    uint8_t  Flags;
-    uint64_t UserPointer;
+    uint64_t Object;           // offset 0, size 8
+    uint32_t OwnerValue;       // offset 8, size 4 (Owner union Value)
+    uint16_t ExtUnique;        // offset 12, size 2 (ExtType:7 bits, StockFlag:1 bit, Generation:8 bits)
+    uint8_t  Type;             // offset 14, size 1
+    uint8_t  Flags;            // offset 15, size 1
+    uint8_t  pad[6];           // offset 16-21, padding
+    uint64_t UserPointer;      // offset 24, size 8
 } GDI_HANDLE_ENTRY_MIN;
-_Static_assert(sizeof(GDI_HANDLE_ENTRY_MIN) == 24, "GDI_HANDLE_ENTRY size");
+_Static_assert(sizeof(GDI_HANDLE_ENTRY_MIN) == 32, "GDI_HANDLE_ENTRY size");
 
 static GDI_HANDLE_ENTRY_MIN g_gdi_table[0x10000];
 
+/* Return the ExtType value (type >> 16) for Wine's GDI handle entry. */
 static inline uint8_t gdi_type_to_nt(uint32_t t) {
-    if (t == GDI_TYPE_BRUSH)  return 0x10; /* NTGDI_OBJ_BRUSH */
-    if (t == GDI_TYPE_PEN)    return 0x30; /* NTGDI_OBJ_PEN */
-    if (t == GDI_TYPE_FONT)   return 0x0A; /* NTGDI_OBJ_FONT */
-    if (t == GDI_TYPE_BITMAP) return 0x09; /* NTGDI_OBJ_BITMAP */
-    return 0x04; /* NTGDI_OBJ_REGION / fallback */
+    if (t == GDI_TYPE_BRUSH)  return 0x10;  /* NTGDI_OBJ_BRUSH >> 16 */
+    if (t == GDI_TYPE_PEN)    return 0x30;  /* NTGDI_OBJ_PEN >> 16 */
+    if (t == GDI_TYPE_FONT)   return 0x0A;  /* NTGDI_OBJ_FONT >> 16 */
+    if (t == GDI_TYPE_BITMAP) return 0x09;  /* NTGDI_OBJ_BITMAP >> 16 */
+    return 0x04;  /* NTGDI_OBJ_REGION >> 16 */
 }
 
-static inline void register_gdi_table_entry(uint64_t h, uint8_t nt_type, void *obj_ptr) {
+static inline void register_gdi_table_entry(uint64_t h, uint32_t nt_type, void *obj_ptr) {
     uint16_t idx = (uint16_t)(h & 0xFFFFu);
     g_gdi_table[idx].Object = (uint64_t)(uintptr_t)obj_ptr;
-    g_gdi_table[idx].Owner = 1;
-    g_gdi_table[idx].Unique = (uint16_t)((nt_type & 0x7Fu) | 0x0100u);
-    g_gdi_table[idx].Type = nt_type;
+    g_gdi_table[idx].OwnerValue = 1;
+    /* nt_type is an NTGDI_OBJ_* value (e.g. 0x050000 for SURF).
+     * ExtType = bits 16-22 of nt_type, Unique low byte = 1. */
+    g_gdi_table[idx].ExtUnique = (uint16_t)(((nt_type >> 16) & 0x7Fu) | 0x0100u);
+    g_gdi_table[idx].Type = (uint8_t)(nt_type >> 16);  /* non-zero so handle_entry considers entry valid */
     g_gdi_table[idx].Flags = 0;
     g_gdi_table[idx].UserPointer = 0;
 }
@@ -831,8 +848,14 @@ BOOL DllMain(void *inst, DWORD reason, void *reserved) {
         if (peb) {
             *(uint64_t *)(uintptr_t)(peb + 0xF8) = (uint64_t)(uintptr_t)g_gdi_table;
         }
-        register_gdi_table_entry(0xDC01u, 0x01 /* NTGDI_OBJ_DC */, &g_dcs[0]);
-        register_gdi_table_entry(0xB001u, 0x10 /* NTGDI_OBJ_BRUSH */, &g_objs[1]);
+        /* Register handles at Wine's GDI handle index (LOWORD(handle)).
+         * handle_entry(0xDC01) looks up g_gdi_table[0xDC01], so register
+         * 0xDC01 there as NTGDI_OBJ_SURF so gdi32's GDI_GetObjPtr type-check
+         * passes when NtGdiGetDCObject returns this handle. Without this,
+         * GDI_GetObjPtr returns NULL and gdi32 dereferences it at offset 0x70
+         * (cr2=0x70). */
+        register_gdi_table_entry(0xDC01u, 0x00050000u /* NTGDI_OBJ_SURF */, &g_dcs[0]);
+        register_gdi_table_entry(0xB001u, 0x00100000u /* NTGDI_OBJ_BRUSH */, &g_objs[1]);
     }
     return TRUE;
 }
@@ -2015,6 +2038,54 @@ int32_t NtGdiGetDeviceCaps(HDC hdc, int32_t idx) {
     if (idx == 88) return 96;   /* LOGPIXELSX */
     if (idx == 90) return 96;   /* LOGPIXELSY */
     return 0;
+}
+
+int NtGdiExtGetObjectW(HANDLE h, int c, void *pv) {
+    /* Wine's NtGdiExtGetObjectW returns the extent (dimensions) of a GDI
+     * object. For our simple implementation, return a minimal non-zero
+     * extent so gdi32 doesn't treat the result as a NULL handle and
+     * dereference it (cr2=0x70). */
+    (void)h; (void)c; (void)pv;
+    return 1;
+}
+
+int NtUserQueryInputContext(HANDLE h) {
+    /* Wine's NtUserQueryInputContext returns an HIMC (input context handle).
+     * Return a valid non-NULL handle so gdi32 doesn't dereference NULL. */
+    (void)h;
+    return 1;
+}
+
+int NtUserGetProcessDpiAwarenessContext(HANDLE h) {
+    /* Wine's NtUserGetProcessDpiAwarenessContext returns a DPI awareness context
+     * handle. Return a valid non-NULL handle. */
+    (void)h;
+    return 1;
+}
+
+/* Wine win32u: returns the underlying GDI object of a DC. gdi32 calls
+ * this during init (e.g. GetObjectType) and dereferences the result via
+ * GDI_GetObjPtr which type-checks against the requested NTGDI_OBJ_* value.
+ * Must return a handle registered with the matching type, or gdi32
+ * NULL-derefs (cr2=0x70). */
+HANDLE NtGdiGetDCObject(HDC hdc, uint32_t type) {
+    DC_STATE *dc = find_dc(hdc);
+    if (!dc || !dc->used) return 0;
+    switch (type) {
+    case 0x00050000u: /* NTGDI_OBJ_SURF: return the DC handle itself, which is
+                       * registered at g_gdi_table[LOWORD(0xDC01)] as SURF. */
+        return dc->bitmap ? dc->bitmap : (HANDLE)hdc;
+    case 0x00090000u: /* NTGDI_OBJ_BITMAP */
+        return dc->bitmap;
+    case 0x00100000u: /* NTGDI_OBJ_BRUSH */
+        return 0xB001u; /* system brush, registered in DllMain */
+    case 0x00300000u: /* NTGDI_OBJ_PEN */
+        return dc->pen ? dc->pen : 0;
+    case 0x000a0000u: /* NTGDI_OBJ_FONT */
+        return dc->font ? dc->font : 0;
+    default:
+        return 0;
+    }
 }
 
 HBRUSH NtGdiCreateSolidBrush(uint32_t color) {

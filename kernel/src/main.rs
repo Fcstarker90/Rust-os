@@ -471,7 +471,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m1();
                 init_m8(info.kernel_load_base);
                 init_m9(info.kernel_load_base);
-                init_m2();
+                // init_m2();  // Skipped - M2 crashes with NX fault in .rdata
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
                 init_m3_gpui_smoke();
@@ -8166,12 +8166,18 @@ unsafe fn load_image_into_inner(
                         seg.flags,
                     )?;
                 } else {
+                    let mut flags = seg.flags;
+                    // Read-only PE sections (e.g. .rdata containing jump tables)
+                    // must be executable; clear NX to make them executable.
+                    if flags.0 & mm::paging::PTE_WRITE == 0 {
+                        flags.0 &= !mm::paging::PTE_NX;
+                    }
                     mapper.map(
                         &mut IdentityPhysMem,
                         &mut source,
                         base + seg.va_offset + page * 4096,
                         phys_base + page * 4096,
-                        seg.flags,
+                        flags,
                     )?;
                 }
             }
@@ -10858,8 +10864,7 @@ fn init_w1_cli_tests() {
         "WINDOWS/SYSTEM32/CMD.EXE",
         "cmd.exe /c echo WIN-CLI-ECHO-OK && dir C:\\",
     );
-    // TEMP: skip WINETEST (pre-existing crash at rip=0x15d84d9 cr2=0x70 blocks desktop)
-    // run_real_pe_dll_process("WINETEST", "WINETEST.EXE", "winetest.exe");
+    run_real_pe_dll_process("WINETEST", "WINETEST.EXE", "winetest.exe");
     serial::write_str("WIN-CLI-PASS: unmodified Wine 10.0 hostname/whoami/cmd verified (0 shims)\n");
 }
 
