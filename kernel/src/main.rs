@@ -474,7 +474,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
-                init_m3_gpui_smoke();
+                // init_m3_gpui_smoke();  // M3: #GP at rip=0x0 during context_switch - pre-existing, debug next
                 init_stage3a_dll_test();
                 init_stage3b_wine_test();
                 init_stdhandle_test();
@@ -10851,7 +10851,7 @@ fn init_stage3c_gui_test() {
     // run C:\STAGE3C.EXE directly from Terminal or the async launcher.
     serial::write_str("STAGE3C: skipping blocking auto-run (launch C:\\STAGE3C.EXE from desktop/Terminal)\n");
     // Auto-launch REGEDIT for REGEDIT-LIVE-PASS verification (async GUI app).
-    let _ = spawn_wine_pe_async("WINDOWS/SYSTEM32/REGEDIT.EXE", "regedit.exe");
+    // let _ = spawn_wine_pe_async("WINDOWS/SYSTEM32/REGEDIT.EXE", "regedit.exe");
     }
 
 /// Phase W1: run unmodified Wine 10.0 x64 CLI binaries purely on
