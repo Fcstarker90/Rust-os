@@ -26,6 +26,8 @@ mod m3;
 use bootinfo::{validate_boot_info, BootInfo};
 use core::panic::PanicInfo;
 use hal::serial;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 /// Kernel-wide heap singleton (48 MiB at `kheap::HEAP_VA_BASE`, backed by
 /// real frames from `FrameAllocator`; see `mm::kheap` / `kheap.rs`).
@@ -5685,6 +5687,134 @@ impl nt::ssdt::SysServices for KernelSysServices {
             comp.slots[slot].queue.push(ev);
             ntabi::NtStatus::SUCCESS
         }
+    }
+
+    /// SSDT 111: `NtGdiExtTextOutW` — render TrueType text via ntfont
+    /// into the focused compositor surface.
+    fn gdi_ext_text_out_w(
+        &mut self,
+        x: i32,
+        y: i32,
+        _flags: u32,
+        text: &str,
+    ) -> ntabi::NtStatus {
+        // Get the focused surface for rendering
+        let comp = unsafe { &mut *core::ptr::addr_of_mut!(m3::SURFACE_COMP) };
+        let Some(slot) = comp.focused else {
+            return ntabi::NtStatus::NOT_IMPLEMENTED;
+        };
+        let s = &comp.slots[slot];
+        if !s.active {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        }
+        let base = unsafe { phys_to_va(s.phys_base) as *mut u8 };
+        let mut sink = SurfaceBlendSink {
+            base,
+            stride: s.stride as usize,
+            width: s.width,
+            height: s.height,
+        };
+        let face = ntfont::FontFace::new(ntfont::Weight::Regular, 16);
+        let fg = 0x0000_0000u32; // black text
+        let _advance = ntfont::draw_text_aa(&mut sink, x, y, text, fg, face);
+        // Present the dirty rect
+        m3::composite_and_present_dirty(phys_to_va, s.x, s.y, s.width, s.height);
+        ntabi::NtStatus::SUCCESS
+    }
+
+    /// SSDT 112: `NtGdiGetTextMetricsW` — fill TEXTMETRICW in user memory.
+    fn gdi_get_text_metrics_w(
+        &mut self,
+        tm_out_ptr: u64,
+        size: u32,
+    ) -> ntabi::NtStatus {
+        if tm_out_ptr == 0 || size < 60 {
+            return ntabi::NtStatus::INVALID_PARAMETER;
+        }
+        let face = ntfont::FontFace::new(ntfont::Weight::Regular, 16);
+        let height = ntfont::line_height_aa(face) as i32;
+        // TEXTMETRICW (64 bytes):
+        let mut tm: [u8; 64] = [0; 64];
+        tm[0]  = height as u8; tm[1]  = (height >> 8) as u8;
+        tm[2]  = (height >> 16) as u8; tm[3]  = (height >> 24) as u8; // tmHeight
+        tm[4]  = (height / 2) as u8; tm[5]  = 0; tm[6]  = 0; tm[7]  = 0; // tmAscent
+        tm[8]  = 4; tm[9]  = 0; tm[10] = 0; tm[11] = 0; // tmDescent
+        tm[34] = 400u16 as u8; tm[35] = (400u16 >> 8) as u8; tm[36] = 0; tm[37] = 0; // tmWeight
+        tm[46] = 0x20; tm[47] = 0; // tmFirstChar (WCHAR)
+        tm[48] = 0x7E; tm[49] = 0; // tmLastChar (WCHAR)
+        tm[50] = 0x20; tm[51] = 0; // tmDefaultChar (WCHAR)
+        tm[52] = 0x20; tm[53] = 0; // tmBreakChar (WCHAR)
+        let n = size.min(64) as usize;
+        match nt::probe::copy_to_user(self.user_mem(), tm_out_ptr, &tm[..n]) {
+            Ok(()) => ntabi::NtStatus::SUCCESS,
+            Err(s) => s,
+        }
+    }
+
+    /// SSDT 113: `NtGdiGetTextExtentExW` — compute SIZE + DX via ntfont.
+    fn gdi_get_text_extent_ex_w(
+        &mut self,
+        text: &str,
+        max_ext: i32,
+        fit_ptr: u64,
+        dx_ptr: u64,
+        sz_ptr: u64,
+    ) -> ntabi::NtStatus {
+        let face = ntfont::FontFace::new(ntfont::Weight::Regular, 16);
+        let total_w = ntfont::text_width_aa(text, face);
+        let line_h = ntfont::line_height_aa(face) as i32;
+        let ch_count = text.chars().count() as i32;
+
+        // Compute fit: how many chars fit within max_ext
+        let mut fit = ch_count;
+        if max_ext > 0 && total_w > max_ext && ch_count > 0 {
+            fit = ((max_ext as i64) * (ch_count as i64) / (total_w as i64)) as i32;
+            if fit < 0 { fit = 0; }
+            if fit > ch_count { fit = ch_count; }
+        }
+
+        // Build DX array (per-character cumulative advances)
+        let mut dx_buf: [i32; 4096] = [0; 4096];
+        let mut cx: i32 = 0;
+        for (i, ch) in text.char_indices() {
+            if i >= 4096 { break; }
+            let glyph_str: String = ch.to_string();
+            let w = ntfont::text_width_aa(&glyph_str, face);
+            cx += w;
+            dx_buf[i] = cx;
+        }
+
+        // Write SIZE (8 bytes: cx i32 LE + cy i32 LE) to user memory
+        if sz_ptr != 0 {
+            let size_bytes: [u8; 8] = [
+                total_w as u8, (total_w >> 8) as u8, (total_w >> 16) as u8, (total_w >> 24) as u8,
+                line_h as u8, (line_h >> 8) as u8, (line_h >> 16) as u8, (line_h >> 24) as u8,
+            ];
+            if let Err(s) = nt::probe::copy_to_user(self.user_mem(), sz_ptr, &size_bytes) {
+                return s;
+            }
+        }
+
+        // Write fit (4 bytes i32 LE) to user memory
+        if fit_ptr != 0 {
+            if let Err(s) = nt::probe::copy_to_user(self.user_mem(), fit_ptr, &fit.to_le_bytes()) {
+                return s;
+            }
+        }
+
+        // Write DX array (4 bytes per char, i32 LE) to user memory
+        if dx_ptr != 0 && ch_count > 0 {
+            let dx_count = ch_count.min(4096);
+            let dx_bytes: Vec<u8> = dx_buf[..dx_count as usize]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            if let Err(s) = nt::probe::copy_to_user(self.user_mem(), dx_ptr, &dx_bytes) {
+                return s;
+            }
+        }
+
+        ntabi::NtStatus::SUCCESS
     }
 
     fn protect_virtual_memory(
@@ -16396,6 +16526,52 @@ impl ntfont::BlendSink for AaSink<'_, '_> {
     /// clipping fast path (zero per-pixel `in_bounds` calls).
     fn bounds(&self) -> (i32, i32) {
         (self.w as i32, self.h as i32)
+    }
+}
+
+/// Blend sink that writes AA glyph pixels directly to a surface buffer
+/// (BGRX 32bpp at `base`). Used by `gdi_ext_text_out_w` (SSDT 111) to
+/// render TrueType text into a Win32 surface.
+struct SurfaceBlendSink {
+    base: *mut u8,
+    stride: usize,
+    width: u32,
+    height: u32,
+}
+
+impl ntfont::BlendSink for SurfaceBlendSink {
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: u32, alpha: u32) {
+        if x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
+            return;
+        }
+        if alpha == 0 {
+            return;
+        }
+        let off = y as usize * self.stride + x as usize * 4;
+        unsafe {
+            let mem = core::slice::from_raw_parts_mut(self.base, self.height as usize * self.stride);
+            if off + 4 > mem.len() {
+                return;
+            }
+            if alpha >= 255 {
+                mem[off..off + 4].copy_from_slice(&fg.to_le_bytes());
+                return;
+            }
+            let dst = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
+            let a = alpha;
+            let inv = 255 - a;
+            let r = (((fg >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 127) / 255;
+            let g = (((fg >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 127) / 255;
+            let b = ((fg & 0xFF) * a + (dst & 0xFF) * inv + 127) / 255;
+            let out = (r << 16) | (g << 8) | b;
+            mem[off..off + 4].copy_from_slice(&out.to_le_bytes());
+        }
+    }
+    fn in_bounds(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height
+    }
+    fn bounds(&self) -> (i32, i32) {
+        (self.width as i32, self.height as i32)
     }
 }
 

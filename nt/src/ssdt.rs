@@ -9,6 +9,8 @@
 
 use crate::probe::UserMemory;
 use crate::probe::{copy_from_user, copy_to_user, probe_range, read_user_value};
+use alloc::string::String;
+use alloc::vec::Vec;
 use ntabi::{KernelResult, NtStatus};
 
 /// Maximum SSDT slots.
@@ -646,6 +648,43 @@ pub trait SysServices {
     }
     /// Inject an input event into a surface's queue (SSDT 72).
     fn gdi_inject_input_event(&mut self, _handle: u64, _event_bytes: &[u8; 32]) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Anti-aliased text output via ntfont (SSDT 111). The handler
+    /// decodes UTF-16 from user memory once and passes the `&str`;
+    /// rendering into the HWND's compositor surface happens in the
+    /// kernel implementation over `win32k` + `ntfont`.
+    fn gdi_ext_text_out_w(
+        &mut self,
+        x: i32,
+        y: i32,
+        _flags: u32,
+        text: &str,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Text metrics via ntfont (SSDT 112): fills a `TEXTMETRICW`
+    /// structure in user memory at `tm_out_ptr`. Returns
+    /// `INVALID_PARAMETER` on bad args, `NOT_IMPLEMENTED` when no
+    /// framebuffer is bound.
+    fn gdi_get_text_metrics_w(
+        &mut self,
+        _tm_out_ptr: u64,
+        _size: u32,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Text extent via ntfont (SSDT 113): computes `SIZE` and
+    /// per-character `DX` widths. Handler decodes UTF-16 text once;
+    /// kernel writes `SIZE`, `DX[]`, and `fit` to user memory.
+    fn gdi_get_text_extent_ex_w(
+        &mut self,
+        _text: &str,
+        _max_ext: i32,
+        _fit_ptr: u64,
+        _dx_ptr: u64,
+        _sz_ptr: u64,
+    ) -> NtStatus {
         NtStatus::NOT_IMPLEMENTED
     }
     /// Phase W1: update page-table protection for `[base, base+size)` (SSDT 81).
@@ -2802,24 +2841,93 @@ fn handle_set_information_thread(_request: &SysRequest, _services: &mut dyn SysS
     NtStatus::NOT_IMPLEMENTED
 }
 
-/// Commit #3: TrueType text rendering via ntfont (stub).
+/// Commit #3: TrueType text rendering via ntfont (SSDT 111).
 ///
 /// The nt crate cannot directly access kernel framebuffer statics
-/// (circular dependency), so these handlers are thin stubs that
-/// validate arguments and return NOT_IMPLEMENTED. Real rendering
-/// is done from win32k/shell_ui which have access to FB_INFO_STATIC.
-fn handle_gdi_ext_text_out_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// (circular dependency), so this handler decodes UTF-16 from user
+/// memory once and delegates rendering to `services.gdi_ext_text_out_w`,
+/// implemented in `kernel/src/main.rs` over `win32k` + `ntfont`.
+fn handle_gdi_ext_text_out_w(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let _hdc = request.arg(0) as i32; // ignored (DC state resolved in win32u stub)
+    let x = request.arg(1) as i32;
+    let y = request.arg(2) as i32;
+    let flags = request.arg(3);
+    let _clip_ptr = request.arg(4); // not passed via raw_syscall6 (6-arg limit)
+    let text_ptr = request.arg(5);
+    let len = request.arg(6) as usize;
+    let _adv_ptr = request.arg(7); // not passed via raw_syscall6
+
+    if text_ptr == 0 || len == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let max_len = 4096; // safety cap
+    let n = len.min(max_len);
+    let mut utf16: Vec<u16> = Vec::with_capacity(n);
+    unsafe { utf16.set_len(n); }
+    for u in utf16.iter_mut() { *u = 0; }
+    let byte_slice: &mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(
+            utf16.as_mut_ptr() as *mut u8,
+            n * core::mem::size_of::<u16>(),
+        )
+    };
+    if let Err(s) = copy_from_user(services.user_mem(), text_ptr, byte_slice) {
+        return s;
+    }
+    // Decode UTF-16 → String, replacing invalid surrogates with U+FFFD.
+    let text: String = core::char::decode_utf16(utf16.into_iter())
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+
+    services.gdi_ext_text_out_w(x, y, flags as u32, &text)
 }
 
 /// `NtGdiGetTextMetricsW` (SSDT 112): returns text metrics.
-fn handle_gdi_get_text_metrics_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+fn handle_gdi_get_text_metrics_w(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let tm_out_ptr = request.arg(1);
+    let size = request.arg(2) as u32;
+
+    services.gdi_get_text_metrics_w(tm_out_ptr, size)
 }
 
 /// `NtGdiGetTextExtentExW` (SSDT 113): returns text extent.
-fn handle_gdi_get_text_ex_ex_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+fn handle_gdi_get_text_ex_ex_w(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let _hdc = request.arg(0);
+    let str_ptr = request.arg(1);
+    let count = request.arg(2) as i32;
+    let max_ext = request.arg(3) as i32;
+    let fit_ptr = request.arg(4);
+    let dx_ptr = request.arg(5);
+    let sz_ptr = request.arg(6);
+    let _flags = request.arg(7);
+
+    if count < 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let n = count as usize;
+    let max_len = 4096;
+    if n > max_len {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut utf16: Vec<u16> = Vec::with_capacity(n);
+    unsafe { utf16.set_len(n); }
+    for u in utf16.iter_mut() { *u = 0; }
+    if n > 0 {
+        let byte_slice: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(
+                utf16.as_mut_ptr() as *mut u8,
+                n * core::mem::size_of::<u16>(),
+            )
+        };
+        if let Err(s) = copy_from_user(services.user_mem(), str_ptr, byte_slice) {
+            return s;
+        }
+    }
+    let text: String = core::char::decode_utf16(utf16.into_iter())
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+
+    services.gdi_get_text_extent_ex_w(&text, max_ext, fit_ptr, dx_ptr, sz_ptr)
 }
 
 #[cfg(test)]

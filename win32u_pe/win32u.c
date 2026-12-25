@@ -79,6 +79,10 @@ void RtlSetLastWin32Error(uint32_t err);
 #define SSDT_GDI_CAPTURE_SCREEN   71
 #define SSDT_GDI_INJECT_INPUT     72
 #define SSDT_DEBUG_TRACE_STUB     73
+/* Commit #3: TrueType text rendering via ntfont (SSDT 111..=113) */
+#define SSDT_GDI_EXT_TEXT_OUT_W   111
+#define SSDT_GDI_GET_TEXT_METRICS_W 112
+#define SSDT_GDI_GET_TEXT_EXTENT_EX_W 113
 
 extern void ntdll_log_missing(const char *imp, const char *dll, const char *sym);
 
@@ -2409,59 +2413,26 @@ uint32_t NtGdiSetPixel(HDC hdc, int32_t x, int32_t y, uint32_t color) {
 BOOL NtGdiGetTextMetricsW(HDC hdc, void *tm_out, uint32_t size) {
     (void)hdc;
     if (!tm_out || size < 60) return FALSE;
-    uint8_t *b = (uint8_t *)tm_out;
-    for (uint32_t i = 0; i < size; i++) b[i] = 0;
-    *(int32_t *)(b + 0)  = 16; /* tmHeight */
-    *(int32_t *)(b + 4)  = 12; /* tmAscent */
-    *(int32_t *)(b + 8)  = 4;  /* tmDescent */
-    *(int32_t *)(b + 20) = 8;  /* tmAveCharWidth */
-    *(int32_t *)(b + 24) = 8;  /* tmMaxCharWidth */
-    *(int32_t *)(b + 28) = 400;/* tmWeight */
-    return TRUE;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_GDI_GET_TEXT_METRICS_W,
+        0, (uint64_t)(uintptr_t)tm_out, (uint64_t)size, 0, 0, 0);
+    return st == STATUS_SUCCESS;
 }
 
 BOOL NtGdiGetTextExtentExW(HDC hdc, const WCHAR *str, int32_t count, int32_t max_ext,
                            int32_t *fit, int32_t *dx, SIZE *sz, uint32_t flags) {
-    (void)hdc; (void)str; (void)flags;
-    if (!sz) return FALSE;
-    if (count < 0) count = 0;
-    if (fit) {
-        int32_t f = max_ext > 0 ? (max_ext / 8) : count;
-        if (f > count) f = count;
-        *fit = f;
-    }
-    if (dx) {
-        for (int32_t i = 0; i < count; i++) dx[i] = (i + 1) * 8;
-    }
-    sz->cx = count * 8;
-    sz->cy = 16;
-    return TRUE;
+    (void)hdc; (void)flags;
+    if (!str || count < 0) return FALSE;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_GDI_GET_TEXT_EXTENT_EX_W,
+        (uint64_t)(uintptr_t)str, (uint64_t)count, (uint64_t)max_ext,
+        (uint64_t)(uintptr_t)fit, (uint64_t)(uintptr_t)dx, (uint64_t)(uintptr_t)sz);
+    return st == STATUS_SUCCESS;
 }
 
 BOOL NtGdiExtTextOutW(HDC hdc, int32_t x, int32_t y, uint32_t flags, RECT *clip, WCHAR *str, uint32_t len, int32_t *adv) {
-    (void)flags; (void)clip; (void)adv;
-    if (!str || len == 0 || !g_surf_alive) return FALSE;
-    DC_STATE *dc = find_dc(hdc);
-    uint32_t fg = dc->text_color;
-    uint32_t bg = dc->bk_color;
-    w32_log3("TextO", len, fg, bg);
-    int opaque = (dc->bk_mode == 2);
-    for (uint32_t i = 0; i < len; i++) {
-        uint8_t ch = (uint8_t)(str[i] & 0x7F);
-        int32_t gx = x + (int32_t)i * 8;
-        for (int r = 0; r < 7; r++) {
-            uint8_t bits = glyph_row(ch, r);
-            for (int c = 0; c < 5; c++) {
-                int on = (bits & (1u << (4 - c))) != 0;
-                if (on || opaque) {
-                    draw_pixel_clipped(hdc, gx + c, y + r * 2, on ? fg : bg);
-                    draw_pixel_clipped(hdc, gx + c, y + r * 2 + 1, on ? fg : bg);
-                }
-            }
-        }
-    }
-    if (!dc->is_mem && g_surf_alive) {
-        raw_syscall6(SSDT_GDI_PRESENT_SURFACE, g_surf.handle, 0, 0, g_surf.width, g_surf.height, 0);
-    }
-    return TRUE;
+    (void)hdc; (void)clip; (void)adv;
+    if (!str || len == 0) return FALSE;
+    NTSTATUS st = (NTSTATUS)raw_syscall6(SSDT_GDI_EXT_TEXT_OUT_W,
+        (uint64_t)x, (uint64_t)y, (uint64_t)flags,
+        0, (uint64_t)(uintptr_t)str, (uint64_t)len);
+    return st == STATUS_SUCCESS;
 }
