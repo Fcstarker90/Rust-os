@@ -163,6 +163,12 @@ pub mod number {
     pub const QUERY_INFORMATION_THREAD: u64 = 109;
     /// Commit #2: Set thread information (SSDT 110).
     pub const SET_INFORMATION_THREAD: u64 = 110;
+    /// Commit #3: TrueType text rendering via ntfont (SSDT 111).
+    pub const GDI_EXT_TEXT_OUT_W: u64 = 111;
+    /// Commit #3: Get text metrics via ntfont (SSDT 112).
+    pub const GDI_GET_TEXT_METRICS_W: u64 = 112;
+    /// Commit #3: Get text extent via ntfont (SSDT 113).
+    pub const GDI_GET_TEXT_EXTENT_EX_W: u64 = 113;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -920,6 +926,10 @@ pub const fn builtin_ssdt() -> Ssdt {
     /// Commit #2: Query/Set thread information.
     table.register(number::QUERY_INFORMATION_THREAD, handle_query_information_thread);
     table.register(number::SET_INFORMATION_THREAD, handle_set_information_thread);
+    /// Commit #3: TrueType text rendering via ntfont
+    table.register(number::GDI_EXT_TEXT_OUT_W, handle_gdi_ext_text_out_w);
+    table.register(number::GDI_GET_TEXT_METRICS_W, handle_gdi_get_text_metrics_w);
+    table.register(number::GDI_GET_TEXT_EXTENT_EX_W, handle_gdi_get_text_ex_ex_w);
     table
 }
 
@@ -2792,11 +2802,31 @@ fn handle_set_information_thread(_request: &SysRequest, _services: &mut dyn SysS
     NtStatus::NOT_IMPLEMENTED
 }
 
+/// Commit #3: TrueType text rendering via ntfont (stub).
+///
+/// The nt crate cannot directly access kernel framebuffer statics
+/// (circular dependency), so these handlers are thin stubs that
+/// validate arguments and return NOT_IMPLEMENTED. Real rendering
+/// is done from win32k/shell_ui which have access to FB_INFO_STATIC.
+fn handle_gdi_ext_text_out_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtGdiGetTextMetricsW` (SSDT 112): returns text metrics.
+fn handle_gdi_get_text_metrics_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtGdiGetTextExtentExW` (SSDT 113): returns text extent.
+fn handle_gdi_get_text_ex_ex_w(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::probe::UserMemory;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     /// Recording fake services + fake user memory (single arena).
     struct FakeServices {

@@ -844,7 +844,7 @@ mod tests {
         let rw = section_protection(0xC000_0040).unwrap(); // IDATA|READ|WRITE
         assert!(rw.is_writable() && !rw.is_executable());
         let ro = section_protection(0x4000_0040).unwrap();
-        assert!(!rw.is_executable() && !ro.is_writable() && ro.is_executable());
+        assert!(!rw.is_executable() && !ro.is_writable() && !ro.is_executable());
         // RWX rejected outright.
         assert_eq!(
             section_protection(0xE000_0020).unwrap_err(),
