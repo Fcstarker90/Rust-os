@@ -208,7 +208,7 @@ typedef struct _PAINTSTRUCT {
 static uint8_t glyph_row(uint8_t ch, int r) {
     if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32);
     if (ch == ' ') return 0;
-    static const uint8_t alpha[26][7] = {
+    static const uint8_t alpha[26][7] __attribute__((aligned(4096))) = {
         {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, /* A */
         {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, /* B */
         {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, /* C */
@@ -594,7 +594,7 @@ typedef struct _DC_STATE {
     uint32_t text_color; /* ARGB */
     int32_t  bk_mode;    /* 1=TRANSPARENT, 2=OPAQUE */
 } DC_STATE;
-static DC_STATE g_dcs[MAX_DCS];
+static __attribute__((aligned(4096))) DC_STATE g_dcs[MAX_DCS];
 static HANDLE g_sys_brushes[32];
 static HANDLE g_sys_pens[32];
 
