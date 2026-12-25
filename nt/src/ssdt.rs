@@ -171,6 +171,8 @@ pub mod number {
     pub const GDI_GET_TEXT_METRICS_W: u64 = 112;
     /// Commit #3: Get text extent via ntfont (SSDT 113).
     pub const GDI_GET_TEXT_EXTENT_EX_W: u64 = 113;
+    /// Commit #4: Flush registry key to persistent hive (SSDT 114).
+    pub const FLUSH_KEY: u64 = 114;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -687,6 +689,14 @@ pub trait SysServices {
     ) -> NtStatus {
         NtStatus::NOT_IMPLEMENTED
     }
+    /// Commit #4: Flush registry key to persistent hive (SSDT 114).
+    /// Serializes the in-memory registry tree for `handle` to FAT32
+    /// at `\Windows\System32\config\SOFTWARE.HIVE`. Returns
+    /// `INVALID_PARAMETER` on bad args, `NOT_IMPLEMENTED` until hive
+    /// write-back is fully implemented.
+    fn flush_key(&mut self, _handle: u64) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
     /// Phase W1: update page-table protection for `[base, base+size)` (SSDT 81).
     /// Returns previous Win32 `PAGE_*` protection.
     fn protect_virtual_memory(
@@ -969,6 +979,8 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::GDI_EXT_TEXT_OUT_W, handle_gdi_ext_text_out_w);
     table.register(number::GDI_GET_TEXT_METRICS_W, handle_gdi_get_text_metrics_w);
     table.register(number::GDI_GET_TEXT_EXTENT_EX_W, handle_gdi_get_text_ex_ex_w);
+    /// Commit #4: Flush registry key to persistent hive (SSDT 114).
+    table.register(number::FLUSH_KEY, handle_flush_key);
     table
 }
 
@@ -2928,6 +2940,17 @@ fn handle_gdi_get_text_ex_ex_w(request: &SysRequest, services: &mut dyn SysServi
         .collect();
 
     services.gdi_get_text_extent_ex_w(&text, max_ext, fit_ptr, dx_ptr, sz_ptr)
+}
+
+/// Commit #4: `NtFlushKey` (SSDT 114): flushes a registry key to the
+/// persistent hive on FAT32. Currently a stub that validates the handle
+/// and returns NOT_IMPLEMENTED until hive write-back is implemented.
+fn handle_flush_key(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let handle = request.arg(0);
+    if handle == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    services.flush_key(handle)
 }
 
 #[cfg(test)]
