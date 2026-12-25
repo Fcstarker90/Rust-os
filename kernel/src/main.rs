@@ -12304,11 +12304,19 @@ unsafe fn load_pe_streaming_fat32(
 /// Stage 3D: Launch any PE32+ `.exe` asynchronously on the live desktop
 /// using the streaming recursive PE32+ loader + real `C:\Windows\System32\`
 /// Wine 10.0 DLL stack (zero `ldr/src/shim.rs` shims).
-fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(u64, u32)> {
+///
+/// `fat_path` is the volume-relative path used to load the image
+/// (e.g. `"WINDOWS/SYSTEM32/NOTEPAD.EXE"`). `cmd_line` is the full
+/// command line exposed to the process (e.g. `"NOTEPAD.EXE C:\HELLO.TXT"`);
+/// the executable name is derived from it for the module table.
+fn spawn_wine_pe_async(fat_path: &str, cmd_line: &str) -> ntabi::KernelResult<(u64, u32)> {
     use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::vec::Vec;
     use ldr::VaMem as _;
+
+    // Derive the module/exe name from the command line (first token).
+    let exe_name = cmd_line.split_whitespace().next().unwrap_or(cmd_line);
 
     // Validate MZ header via streaming 2-byte read (no whole-file kheap Vec).
     let (exe_len, is_mz) = with_file_volume(&mut |vol, dev| {
@@ -12422,7 +12430,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         let mut noop_res = |_dll: &str, _imp: ldr::ImportRef| -> ntabi::KernelResult<u64> { Ok(0) };
 
         let exe_img = load_pe_streaming_fat32(root, fat_path, &mut flog, &mut regions)?;
-        let exe_norm = ldr::loader::map_dll_name(proc_norm);
+        let exe_norm = ldr::loader::map_dll_name(exe_name);
         let mut exe_full = String::from("C:\\");
         exe_full.push_str(fat_path);
         mods.push(LoadedMod {
@@ -12486,7 +12494,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         // Preload comctl32.dll for REGEDIT's delay-load imports. REGEDIT delay-loads
         // comctl32.dll at runtime via LdrLoadDll; if it is not in PEB.Ldr, LdrLoadDll
         // returns NULL and REGEDIT crashes through a NULL function pointer (rip=0x0).
-        if proc_norm == "regedit.exe" {
+        if cmd_line.eq_ignore_ascii_case("regedit.exe") {
             for dll_name in ["comctl32.dll", "user32.dll", "gdi32.dll", "ole32.dll", "oleaut32.dll", "comdlg32.dll", "shell32.dll", "shlwapi.dll", "uxtheme.dll", "imm32.dll", "rpcrt4.dll", "winspool.drv"] {
                 if let Some(dbytes) = find_dll_83(dll_name) {
                     let already = mods.iter().any(|m| m.norm_name.eq_ignore_ascii_case(dll_name));
@@ -12624,8 +12632,8 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
             blen
         };
         let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
-        let img_len = put_w(0x40, proc_norm, &mut va_mem);
-        let cmd_len = put_w(0x100, proc_norm, &mut va_mem);
+        let img_len = put_w(0x40, exe_name, &mut va_mem);
+        let cmd_len = put_w(0x100, cmd_line, &mut va_mem);
         let _ = va_mem.write(params_va + 0x38, &cwd_len.to_le_bytes());
         let _ = va_mem.write(params_va + 0x3A, &(cwd_len + 2).to_le_bytes());
         let _ = va_mem.write(params_va + 0x40, &(str_va + 0x00).to_le_bytes());
@@ -12642,7 +12650,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         map_new_rw_page(root, teb_va + 0x1000, &mut flog);
         let parent_pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
         let (pslot, pid) = m3::register_process(
-            proc_norm,
+            exe_name,
             parent_pid,
             root,
             peb_va,
@@ -12755,7 +12763,7 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
         let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
         let _ = sched.add_thread(ke::ThreadId(tid), 16, true);
         serial::write_str("STAGE3D: spawned async ");
-        serial::write_str(proc_norm);
+        serial::write_str(cmd_line);
         serial::write_str(" pid=");
         serial::write_u64_dec(pid as u64);
         serial::write_str(" tid=");
@@ -13560,6 +13568,69 @@ struct HiveBuffer([u8; 16 * 1024]);
 
 static mut HIVE_BUF: HiveBuffer = HiveBuffer([0; 16 * 1024]);
 static mut REGISTRY_TREE: cm::RegistryTree = cm::RegistryTree::empty();
+
+
+    // SAFETY: single-CPU boot context; REGISTRY_TREE static.
+    unsafe {
+        let mut buf = [0u8; 16 * 1024];
+        let exists = with_file_volume(&mut |vol, dev| vol.stat(dev, "RUSTOS.HIVE")).is_ok();
+        if !exists {
+            return;
+        }
+        let n = match with_file_volume(&mut |vol, dev| {
+            vol.read_file(dev, "RUSTOS.HIVE", &mut buf)
+        }) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
+            return;
+        }
+        let mut tree = cm::RegistryTree::empty();
+        if cm::hive::parse_hive(&buf[..n], &mut tree).is_err() {
+            serial::write_str("CM: failed to parse persisted hive\n");
+            return;
+        }
+        // Overlay: copy all nodes/values from persisted tree into REGISTRY_TREE.
+        // Simple v1: overlay direct children of root.
+        for i in 1..tree.node_count {
+            let node = match tree.node(i) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let name = node.name.as_str();
+            if name.is_empty() {
+                continue; // skip root (already exists)
+            }
+            let name_buf = match cm::tree::NameBuf::from_str(name) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            // Check if the key exists as a direct child of root.
+            if let Some(child_idx) = REGISTRY_TREE.child_named(0, &name_buf) {
+                // Key exists; overlay its values.
+                if let Ok(target_node) = REGISTRY_TREE.node_mut(child_idx) {
+                    for v in node.values[..node.value_count].iter() {
+                        let vname = v.name.as_str();
+                        if vname.is_empty() {
+                            continue;
+                        }
+                        if let Ok(vname_buf) = cm::tree::NameBuf::from_str(vname) {
+                            let _ = target_node.set_value(
+                                vname_buf,
+                                v.ty,
+                                &v.data[..v.data_len],
+                            );
+                        }
+                    }
+                }
+            }
+            // Keys not present in the default tree are created on demand
+            // by applications; skip in v1.
+        }
+        serial::write_str("CM: persisted hive overlaid from C:\\RUSTOS.HIVE\n");
+    }
+}
 
 /// M9 kernel init: build + parse a synthetic regf hive, then drive
 /// NtOpenKey → NtQueryValueKey → NtSetValueKey → NtQueryValueKey →
@@ -19256,6 +19327,12 @@ static mut CURSOR_SAVE_VALID: bool = false;
 static mut PENDING_CMD: Option<[u8; 128]> = None;
 static mut PENDING_CMD_LEN: usize = 0;
 
+// Serial (COM1) command accumulator for the deterministic app launcher.
+// Bytes are read non-blockingly via hal::serial::try_read_byte; a command
+// is committed on '\n'. Format: "RUN <fat_path> [args]\n".
+static mut SERIAL_CMD_BUF: [u8; 128] = [0; 128];
+static mut SERIAL_CMD_LEN: usize = 0;
+
 // Terminal output captured for the Slint terminal window.
 static mut TERM_OUT: [u8; 4096] = [0; 4096];
 static mut TERM_OUT_LEN: usize = 0;
@@ -23313,6 +23390,55 @@ fn init_desktop_slint() -> ! {
             serial::write_str("\n");
             pending_cycles = 0;
             pending_dirty_px = 0;
+        }
+
+        // --- Serial (COM1) command handler: "RUN <path> [args]\n" ---
+        // Non-blocking read; accumulate bytes until '\n', then spawn the
+        // PE via spawn_wine_pe_async (zero shims, real Wine 10.0 DLLs).
+        {
+            let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
+            while let Some(b) = hal::serial::try_read_byte() {
+                if b == b'\n' || b == b'\r' {
+                    if unsafe { SERIAL_CMD_LEN } > 0 {
+                        let len = unsafe { SERIAL_CMD_LEN };
+                        let cmd = unsafe {
+                            core::str::from_utf8(&SERIAL_CMD_BUF[..len])
+                                .unwrap_or("")
+                                .trim()
+                                .to_string()
+                        };
+                        unsafe { SERIAL_CMD_LEN = 0 };
+                        if !cmd.is_empty() {
+                            serial::write_str("SERIAL: RUN ");
+                            serial::write_str(&cmd);
+                            serial::write_str("\n");
+                            let parts: Vec<&str> = cmd.splitn(2, char::is_whitespace).collect();
+                            let path = parts[0];
+                            let path_bytes = path.as_bytes();
+                            match spawn_wine_pe_async(
+                                core::str::from_utf8(path_bytes).unwrap_or(""),
+                                &cmd,
+                            ) {
+                                Ok((_h, pid)) => {
+                                    serial::write_str("SERIAL: started pid=");
+                                    serial::write_u64_dec(pid as u64);
+                                    serial::write_str("\n");
+                                }
+                                Err(st) => {
+                                    serial::write_str("SERIAL: launch failed: ");
+                                    serial::write_u64_hex(st.to_u32() as u64);
+                                    serial::write_str("\n");
+                                }
+                            }
+                        }
+                    }
+                } else if unsafe { SERIAL_CMD_LEN < SERIAL_CMD_BUF.len() - 1 } {
+                    unsafe {
+                        SERIAL_CMD_BUF[SERIAL_CMD_LEN] = b;
+                        SERIAL_CMD_LEN += 1;
+                    }
+                }
+            }
         }
 
         // Process one command delivered by the Slint shell during the last

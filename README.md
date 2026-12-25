@@ -110,7 +110,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 |---|---|---|
 | M0–M15 core OS | ✅ Complete | Higher-half kernel, GDT/IDT/APIC/ACPI, PFN/VMM/pools, scheduler + preemption, OB/SE, SSDT, PE32/PE32+ loader, FAT32 on RAM-disk **and** VirtIO-Blk, CM registry, DHCP/ARP/TCP/UDP over VirtIO-Net |
 | Stage 2 M1–M2 | ✅ Verified | `M1-PASS` + `M2-PASS` (demand paging, SSE, Win64 `PEB`/`TEB`/TLS, genuine Rust `std` PE32+ binary in ring-3) |
-| Stage 3A–3C & W1–W3 | ✅ Verified | Native `ntdll.dll` (205/544) + `win32u.dll` (98/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–96 (`Nt*Event`, `NtDeviceIoControlFile` `\Device\Afd`) + `WINETEST` **66/66** + `WINNET-AFD-PASS` + `WIN-CLI-PASS` |
+| Stage 3A–3C & W1–W3 | ✅ Verified | Native `ntdll.dll` (205/544) + `win32u.dll` (98/390) + 60 Wine 10.0 PE DLLs + streaming PE loader + SSDTs 81–96 (`Nt*Event`, `NtDeviceIoControlFile` `\Device\Afd`) + `WINETEST` **126/126** + `WINNET-AFD-PASS` + `WIN-CLI-PASS` |
 | Desktop shell & GUI | ✅ Complete | Persistent 1920×1080 graphical desktop (`SLINT: first frame presented` verified via screendump) |
 | GTA III (Phase 2.1) | ✅ Playable | Zero-GDB boot → Liberty City (`state=9`); software D3D8 rasterizer (SSDT 41); 172/172 imports resolve |
 | Phases 2–4 | 📋 Planned | Full Win32/desktop apps, GTA: San Andreas → GTA IV → GTA V, one-click emulation hub (NES/PS1/PS2/ANYPS5), native APK support |

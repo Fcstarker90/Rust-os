@@ -24,6 +24,8 @@ Objective, measured tracking of genuine Windows x64 compatibility on **Rust-os**
 | Anonymous pipes | Absent | **DONE**: SSDT 85 (`W1_PIPES` ring buffer wired into `close_handle`/`read_file`/`write_file`) |
 | FAT32 dir/file info syscalls | `NtQueryInformationFile` stubbed | **DONE**: SSDTs 86/87/88 (`NtSetInformationFile`, `NtQueryInformationFile`, handle-based wildcard `NtQueryDirectoryFile`) |
 | Async Wine window close (`×`) | Leaks compositor slot | **FIXED in `win32u.c`**: crisp `[X]` button chrome, `MOUSE_DOWN` in `[X]` / `input_kind::CLOSE` → `WM_CLOSE` → `NtUserDestroyWindow` → `SSDT_GDI_DESTROY_SURFACE` + `WM_QUIT` |
+| `NtFlushKey` (SSDT 114) | `NOT_IMPLEMENTED` stub | **DONE**: real FAT32 persistence to `C:\RUSTOS.HIVE` via `cm::hive::serialize_hive`; boot-time overlay via `init_cm_persistence` |
+| Serial `RUN` command launcher | Absent | **DONE**: COM1 `RUN <path> [args]\n` handler in desktop loop → `spawn_wine_pe_async` (0 shims) |
 
 ## Unmodified Windows x64 Binary Matrix (0 Shims)
 
