@@ -10850,6 +10850,8 @@ fn init_stage3c_gui_test() {
     // Do not block normal desktop boot waiting for a click in STAGE3C.EXE;
     // run C:\STAGE3C.EXE directly from Terminal or the async launcher.
     serial::write_str("STAGE3C: skipping blocking auto-run (launch C:\\STAGE3C.EXE from desktop/Terminal)\n");
+    // Auto-launch REGEDIT for REGEDIT-LIVE-PASS verification (async GUI app).
+    let _ = spawn_wine_pe_async("WINDOWS/SYSTEM32/REGEDIT.EXE", "regedit.exe");
     }
 
 /// Phase W1: run unmodified Wine 10.0 x64 CLI binaries purely on
@@ -11725,6 +11727,50 @@ fn spawn_wine_pe_async(fat_path: &str, proc_norm: &str) -> ntabi::KernelResult<(
             }
             queue_idx += 1;
         }
+        // Preload comctl32.dll for REGEDIT's delay-load imports. REGEDIT delay-loads
+        // comctl32.dll at runtime via LdrLoadDll; if it is not in PEB.Ldr, LdrLoadDll
+        // returns NULL and REGEDIT crashes through a NULL function pointer (rip=0x0).
+        if proc_norm == "regedit.exe" {
+            for dll_name in ["comctl32.dll", "user32.dll", "gdi32.dll", "ole32.dll", "oleaut32.dll", "comdlg32.dll", "shell32.dll", "shlwapi.dll", "uxtheme.dll", "imm32.dll", "rpcrt4.dll", "winspool.drv"] {
+                if let Some(dbytes) = find_dll_83(dll_name) {
+                    let already = mods.iter().any(|m| m.norm_name.eq_ignore_ascii_case(dll_name));
+                    if already { continue; }
+                    match load_image_into_with_regions(root, &dbytes, &mut noop_res, &mut flog, &mut regions, false) {
+                        Ok(dimg) => {
+                            let target_norm = ldr::loader::map_dll_name(dll_name);
+                            let mut full = alloc::string::String::from("C:\\Windows\\System32\\");
+                            full.push_str(&target_norm);
+                            serial::write_str("STAGE3D: preloaded ");
+                            serial::write_str(&target_norm);
+                            serial::write_str(" base=");
+                            serial::write_u64_hex(dimg.base);
+                            serial::write_str("\n");
+                            mods.push(LoadedMod {
+                                norm_name: target_norm,
+                                full_name: full,
+                                base: dimg.base,
+                                entry_va: dimg.entry_va,
+                                info: dimg.info,
+                                is_dll: true,
+                                deps: Vec::new(),
+                            });
+                        }
+                        Err(s) => {
+                            serial::write_str("STAGE3D: preload ");
+                            serial::write_str(dll_name);
+                            serial::write_str(" failed status=");
+                            serial::write_u64_hex(s.to_u32() as u64);
+                            serial::write_str("\n");
+                        }
+                    }
+                } else {
+                    serial::write_str("STAGE3D: preload ");
+                    serial::write_str(dll_name);
+                    serial::write_str(" not found on disk\n");
+                }
+            }
+        }
+
                 // Pass 2: patch every module's IAT (including forwarded exports).
         for mi in 0..mods.len() {
             let cur_base = mods[mi].base;

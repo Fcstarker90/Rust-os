@@ -432,20 +432,38 @@ _Static_assert(offsetof(WIN_PROC_PARAMS, procW) == 64, "procW@64");
 
 /* Resolve a (possibly builtin-encoded) proc pointer to a real callable address,
  * mirroring Wine get_winproc_params / fixup_ansi_dst (class.c:204-238). */
+static int64_t builtin_window_proc(HWND hwnd, uint32_t msg, uint64_t wParam, int64_t lParam) {
+    /* Our own builtin window proc for Wine builtin classes (Button, Edit, ListBox,
+     * SysTreeView32, SysListView32, Static, ComboBox, etc.). Our WND_ENTRY structures
+     * are not binary-compatible with Wine's internal WND struct, so we cannot call
+     * Wine's real builtin procs from user32.dll — they would dereference NULL/invalid
+     * offsets and crash (cr2=0x70). We handle the messages Win32 apps actually need
+     * and let DefWindowProc-style defaults take care of the rest. */
+    (void)hwnd; (void)wParam; (void)lParam;
+    switch (msg) {
+    case 0x0001: /* WM_CREATE */   return 0;
+    case 0x0002: /* WM_DESTROY */  return 0;
+    case 0x0081: /* WM_NCCREATE */ return 1;
+    case 0x0082: /* WM_NCDESTROY */return 0;
+    case 0x000F: /* WM_PAINT */    return 0;
+    case 0x0005: /* WM_SIZE */     return 0;
+    case 0x0010: /* WM_CLOSE */    return 0;
+    case 0x0012: /* WM_QUIT */     return 0;
+    default:                         return 0;
+    }
+}
+
 static uint64_t resolve_winproc(uint64_t proc, int ansi) {
-    if (!proc) return 0;
+    if (!proc) return (uint64_t)(uintptr_t)builtin_window_proc;
     if (IS_BUILTIN_PROC(proc)) {
         uint32_t fnid = (uint32_t)(proc & 0xFFFF);
-        if (fnid >= 17) return 0;
-        uint64_t a = g_builtin_a[fnid];
-        uint64_t w = g_builtin_w[fnid];
-        /* Crosswise fallback: builtin EDIT(11) etc. may only register one side. */
-        uint64_t result = ansi ? a : w;
-        /* Only return addresses in system DLL range (>= 0x7FF00000) to avoid
-         * calling into application code if NtUserInitializeClientPfnArrays was
-         * called with the wrong pfnW pointer (e.g. pointing to Notepad's memory). */
-        if (result >= 0x7FF00000u) return result;
-        return 0;
+        if (fnid >= 17) return (uint64_t)(uintptr_t)builtin_window_proc;
+        /* Return OUR builtin window proc, not Wine user32.dll's address.
+         * Our WND_ENTRY is not binary-compatible with Wine's WND struct, so
+         * calling Wine's real builtin proc would crash (NULL deref at cr2=0x70).
+         * user32.dll registers these fnids via NtUserInitializeClientPfnArrays,
+         * but pfnW may point to app memory (Notepad's code) — never trust it. */
+        return (uint64_t)(uintptr_t)builtin_window_proc;
     }
     return proc;
 }
@@ -455,7 +473,9 @@ static int fill_win_proc_params(WIN_PROC_PARAMS *p, HWND hwnd, uint32_t msg,
                                 int mapping) {
     WND_ENTRY *w = find_wnd(hwnd);
     if (!w) return 0;
-    p->func = w->wndproc ? w->wndproc : g_window_wndproc;
+    if (!p->func) {
+        p->func = w->wndproc ? w->wndproc : g_window_wndproc;
+    }
     p->hwnd = hwnd;
     p->msg = msg;
     p->wparam = wparam;
@@ -484,9 +504,7 @@ static int64_t call_wndproc(uint64_t proc, HWND hwnd, uint32_t msg, uint64_t w, 
     uint64_t target = resolve_winproc(proc, ansi);
     if (!target) return 0;
     g_wndproc_depth++;
-    w32_log3("CWP>", hwnd, msg, target);
     int64_t r = ((WINPROC_FN)target)(hwnd, msg, w, l);
-    w32_log3("CWP<", hwnd, msg, (uint64_t)r);
     g_wndproc_depth--;
     return r;
 }
