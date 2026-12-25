@@ -566,6 +566,7 @@ API (ob-backed AFD objects are future work, S15e).
 | 111 | `NtGdiExtTextOutW` | `(Hwnd, X, Y, Flags, ClipRect*, Text*, Len, Advance*) -> NtStatus` — Commit #3 stub: TrueType text rendering via ntfont; returns `NOT_IMPLEMENTED` (framebuffer access in win32k/shell_ui, not nt crate) | `nt/` (stub), `ntdll/` |
 | 112 | `NtGdiGetTextMetricsW` | `(Hdc, TextMetrics*) -> NtStatus` — Commit #3 stub: text metrics query | `nt/` (stub), `ntdll/` |
 | 113 | `NtGdiGetTextExtentExW` | `(Hdc, String*, Len, MaxExtent, Fit*, Count*, Size*) -> NtStatus` — Commit #3 stub: text extent query | `nt/` (stub), `ntdll/` |
+| 114 | `NtFlushKey` | `(Handle) -> NtStatus` — Commit #4 stub: flush registry key to persistent hive on FAT32; returns `NOT_IMPLEMENTED` until hive write-back is implemented | `nt/` (stub), `ntdll/` |
 
 ### Phase W2: `win32u.dll` Multi-HWND + GDI Expansion (`win32u_pe/win32u.c`, 2026-12-24)
 

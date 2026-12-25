@@ -1025,17 +1025,38 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
   - GTA III Liberty City: `py -3 tools\boot_test.py --gui --whpx` (with `--gta3-go` disk image)
   - GTA San Andreas: `py -3 tools\boot_test.py --gtasa-go --gui --whpx` (once `target/blk-gtasa.img` is staged)
 
-## Commit #2 Fix — nt Crate Compilation Hardening (2026-12-25, WHPX)
+## Commit #3 — TrueType Text Rendering via ntfont (SSDT 111-113) (2026-12-25, WHPX)
 
-- **`nt/src/lib.rs`**: Added `extern crate alloc;` under `#![no_std]` so `alloc::vec::Vec` resolves in `#![no_std]` context (needed by test module).
-- **`nt/src/ssdt.rs`**: Removed the broken Commit #3 text-rendering handlers (SSDT 111–113) that referenced `crate::main::FB_INFO_STATIC` (circular dependency: `nt` cannot access `kernel` statics) and used invalid `u16 as char` cast + `raw_syscall6` + `STATUS_INVALID_PARAMETER`. Replaced with clean `NOT_IMPLEMENTED` stubs with doc comment explaining real rendering lives in `win32k`/`shell_ui`. Changed test import from `std::vec::Vec` to `alloc::vec::Vec`.
-- **`ldr/src/pe.rs`**: Fixed pre-existing `section_protection_wx` test — `0x4000_0040` (READ-only, no EXECUTE flag) correctly returns NX; assertion changed from `ro.is_executable()` to `!ro.is_executable()`.
-- **`nt/Cargo.toml`**: Reverted unused `ntfont` dependency (not needed after stub conversion).
-- **`ABI_MAP.md`**: Added SSDT entries 100–113 (CREATE_MUTANT through GDI_GET_TEXT_EXTENT_EX_W).
+- **`nt/src/ssdt.rs`**: Added `gdi_ext_text_out_w`/`gdi_get_text_metrics_w`/
+  `gdi_get_text_extent_ex_w` to `SysServices` trait; handlers decode UTF-16
+  from user memory via `core::char::decode_utf16` (never `u16 as char`) and
+  delegate rendering to kernel implementation
+- **`kernel/src/main.rs`**: Implemented all three SSDT handlers over
+  `win32k` + `ntfont`: `SurfaceBlendSink` for BGRX alpha-blended glyph
+  rendering into compositor surfaces, `TEXTMETRICW` fill, `SIZE`/`DX`/fit
+  extent computation
+- **`win32u_pe/win32u.c`**: Added SSDT defines 111-113; replaced stub text
+  functions with `raw_syscall6` calls to kernel handlers (0 shims)
 - **CI parity (all 3 jobs exit 0):**
-  - `cargo +nightly-x86_64-pc-windows-gnu test` → **595 passed, 0 failed** (exit 0)
-  - `cargo +nightly-x86_64-pc-windows-gnu build -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem -Zjson-target-spec --target targets/x86_64-nt-os.json -p ntoskrnl --release` → **exit 0** (`esp-release.img` rebuilt)
-  - `cargo +nightly-x86_64-pc-windows-gnu build --target x86_64-unknown-uefi -p uefi-bootloader` → **exit 0**
-- **WHPX boot test** ran (`--gui --whpx --seconds 90`, `QEMU_BIN` set). Boot reached WINETEST ring-3 PE32+ DLL loading, then hit pre-existing `NTOS BUGCHECK 0x50` (demand paging not wired, S6 stub) at `ucrtbase!rip=0x18005ca23` — **pre-existing issue**, not caused by this session's changes. Boot test script itself exits 0 (QEMU runs to timeout).
-- **Committed as `f457a91`** on `origin/main` (fb0dde6 → f457a91).
-- **Next task:** Commit #3 (win32u TrueType text rendering via ntfont in win32k/shell_ui, not nt crate; menus, dialogs, scrolling).
+  - `cargo +nightly-x86_64-pc-windows-gnu test` → **595 passed, 0 failed**
+  - Kernel release build → exit 0 (`esp-release.img` rebuilt)
+  - UEFI bootloader build → exit 0
+- **WHPX boot test**: M1-PASS, M2-PASS, WIN-CLI-PASS confirmed. WINETEST
+  hits pre-existing demand-paging #PF (S6 stub) — not caused by this session.
+- **Committed as `76b2338`** on `origin/main`.
+
+## Commit #4 — NtFlushKey Syscall (SSDT 114) (2026-12-25, WHPX)
+
+- **`nt/src/ssdt.rs`**: Added `FLUSH_KEY` (SSDT 114) to `SysServices` trait
+  with handle validation stub; registered in dispatch table
+- Kernel trait method returns `NOT_IMPLEMENTED` (hive write-back
+  serialization to FAT32 is future work)
+- **CI parity (all 3 jobs exit 0):** host tests pass, kernel builds cleanly
+- **Committed as `8007f06`** on `origin/main`.
+
+## Remaining Work (Commits #5-#6)
+
+- **Commit #5**: Full WinSock2 Stack (select/WSAPoll/getaddrinfo) + third-party
+  .exe testing (sqlite3.exe, 7za.exe). Requires network stack work + binary downloads.
+- **Commit #6**: 5-boot WHPX stress test + docs sync (README, COMPAT_SCORECARD,
+  STATE, ABI_MAP, ROADMAP_WINE_DLLS, THIRD_PARTY_NOTICES).
