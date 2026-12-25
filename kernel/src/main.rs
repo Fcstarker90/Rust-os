@@ -476,7 +476,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
-                // // init_m3_gpui_smoke();  // M3: #GP at rip=0x0 during context_switch - debug next  // M3: #GP at rip=0x0 during context_switch - pre-existing, debug next
+                init_m3_gpui_smoke();
                 init_stage3a_dll_test();
                 init_stage3b_wine_test();
                 init_stdhandle_test();
@@ -912,6 +912,29 @@ static mut COMPAT_EVENTS: [(bool, bool, bool); 16] = [(false, false, false); 16]
 /// NT Event objects (`NtCreateEvent`..`NtQueryEvent`, handles 0x2600..0x2A00).
 /// Tuple: (manual_reset, signaled, used).
 static mut NT_EVENTS: [(bool, bool, bool); 64] = [(false, false, false); 64];
+/// NT Mutex objects (`NtCreateMutant`.., handles 0x2B00..0x2C00, 16 slots).
+/// Fields: (owner_tid (0 = unowned), recursion_count, used, abandoned).
+#[derive(Clone, Copy)]
+struct NtMutex {
+    owner_tid: u32,
+    recursion: u32,
+    used: bool,
+    abandoned: bool,
+}
+static mut NT_MUTEXES: [NtMutex; 16] = [NtMutex {
+    owner_tid: 0,
+    recursion: 0,
+    used: false,
+    abandoned: false,
+}; 16];
+/// Mutex/semaphore object names (truncated ANSI, for Open*ByName).
+static mut NT_MUTEX_NAMES: [[u8; 48]; 16] = [[0; 48]; 16];
+static mut NT_MUTEX_NAME_LENS: [usize; 16] = [0; 16];
+/// NT Semaphore objects (`NtCreateSemaphore`.., handles 0x2D00..0x2E00, 16 slots).
+/// Fields: (current_count, maximum_count, used).
+static mut NT_SEMAPHORES: [(i32, i32, bool); 16] = [(0, 0, false); 16];
+static mut NT_SEMAPHORE_NAMES: [[u8; 48]; 16] = [[0; 48]; 16];
+static mut NT_SEMAPHORE_NAME_LENS: [usize; 16] = [0; 16];
 /// Phase W3: `\Device\Afd\Endpoint` handle table (`0x7000 + slot * 16`).
 #[derive(Clone, Copy)]
 struct AfdEndpoint {
@@ -2361,6 +2384,27 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         return ntabi::NtStatus::SUCCESS;
                     }
                 }
+                if let Some(idx) = mutex_index(handle) {
+                    let mutexes = &mut *core::ptr::addr_of_mut!(NT_MUTEXES);
+                    if mutexes[idx].used {
+                        mutexes[idx] = NtMutex {
+                            owner_tid: 0,
+                            recursion: 0,
+                            used: false,
+                            abandoned: false,
+                        };
+                        (*core::ptr::addr_of_mut!(NT_MUTEX_NAME_LENS))[idx] = 0;
+                        return ntabi::NtStatus::SUCCESS;
+                    }
+                }
+                if let Some(idx) = semaphore_index(handle) {
+                    let sems = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORES);
+                    if sems[idx].2 {
+                        sems[idx] = (0, 0, false);
+                        (*core::ptr::addr_of_mut!(NT_SEMAPHORE_NAME_LENS))[idx] = 0;
+                        return ntabi::NtStatus::SUCCESS;
+                    }
+                }
                 if (0x7000..0x7100).contains(&handle) && handle % 16 == 0 {
                     let idx = ((handle - 0x7000) / 16) as usize;
                     let eps = &mut *core::ptr::addr_of_mut!(AFD_ENDPOINTS);
@@ -3784,7 +3828,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
         }
     }
 
-    fn terminate_thread(&mut self, handle: u64, _exit_code: u32) -> ntabi::NtStatus {
+    fn terminate_thread(&mut self, handle: u64, exit_code: u32) -> ntabi::NtStatus {
         // SAFETY: statics; syscall context. Marks the thread exited
         // and publishes the next runnable peer (or the harness) as
         // the resume target; nt::entry switches there instead of
@@ -3808,6 +3852,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             }
             let tid = 512 + idx as u32;
             (*core::ptr::addr_of_mut!(M2_EXITED))[idx] = true;
+            (*core::ptr::addr_of_mut!(M2_THREAD_EXIT_CODES))[idx] = exit_code;
             (*core::ptr::addr_of_mut!(M2_FUTEX_PARKED))[futex_slot(tid)] = false;
             let sched = &mut *core::ptr::addr_of_mut!(SCHEDULER);
             let _ = sched.terminate(ke::ThreadId(tid));
@@ -3892,7 +3937,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         return 0x102; // WAIT_TIMEOUT
                     }
                     if !switch_to_ready_peer() {
-                        m3::syscall_idle_hlt();
+                        unsafe { m3::syscall_idle_hlt() };
                     }
                 }
             }
@@ -3904,6 +3949,82 @@ impl nt::ssdt::SysServices for KernelSysServices {
             } else {
                 0x102
             };
+        }
+        if let Some(idx) = mutex_index(handle) {
+            // Mutex (SSDT 100..103 handles 0x2B00..): recursive ownership.
+            let deadline_us = if timeout_ms == u32::MAX {
+                u64::MAX
+            } else {
+                m3::qpc_microseconds().saturating_add((timeout_ms as u64).saturating_mul(1000))
+            };
+            let tid = {
+                let t = current_sched_id();
+                if t == 0 { 101 } else { t }
+            };
+            if !unsafe { (*core::ptr::addr_of!(NT_MUTEXES))[idx].used } {
+                return 0xFFFF_FFFF;
+            }
+            loop {
+                let wait_ret = unsafe {
+                    let mutexes = &mut *core::ptr::addr_of_mut!(NT_MUTEXES);
+                    let m = &mut mutexes[idx];
+                    if m.owner_tid == 0 {
+                        m.owner_tid = tid;
+                        m.recursion = 1;
+                        0
+                    } else if m.owner_tid == tid {
+                        m.recursion = m.recursion.saturating_add(1);
+                        0
+                    } else if m.abandoned {
+                        m.abandoned = false;
+                        m.owner_tid = tid;
+                        m.recursion = 1;
+                        0x80 // WAIT_ABANDONED
+                    } else {
+                        u32::MAX // not yet
+                    }
+                };
+                if wait_ret != u32::MAX {
+                    return wait_ret;
+                }
+                if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
+                    return 0x102; // WAIT_TIMEOUT
+                }
+                if !switch_to_ready_peer() {
+                    unsafe { m3::syscall_idle_hlt() };
+                }
+            }
+        }
+        if let Some(idx) = semaphore_index(handle) {
+            let deadline_us = if timeout_ms == u32::MAX {
+                u64::MAX
+            } else {
+                m3::qpc_microseconds().saturating_add((timeout_ms as u64).saturating_mul(1000))
+            };
+            loop {
+                let acquired = unsafe {
+                    let sems = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORES);
+                    let s = &mut sems[idx];
+                    if !s.2 {
+                        return 0xFFFF_FFFF;
+                    }
+                    if s.0 > 0 {
+                        s.0 -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if acquired {
+                    return 0;
+                }
+                if timeout_ms == 0 || m3::qpc_microseconds() >= deadline_us {
+                    return 0x102;
+                }
+                if !switch_to_ready_peer() {
+                    unsafe { m3::syscall_idle_hlt() };
+                }
+            }
         }
         0xFFFF_FFFF // WAIT_FAILED
     }
@@ -4575,7 +4696,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             // SAFETY: syscall context; hlt with IF=1 wakes on timer IRQ.
             unsafe {
                 while m3::qpc_microseconds() < target_us {
-                    m3::syscall_idle_hlt();
+                    unsafe { m3::syscall_idle_hlt() };
                 }
             }
             return ntabi::NtStatus::SUCCESS;
@@ -4603,7 +4724,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let _ = sched.wake(ke::ThreadId(cur));
                     (*core::ptr::addr_of_mut!(M3_SLEEP_PARKED))[slot] = false;
                     core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-                    m3::syscall_idle_hlt();
+                    unsafe { m3::syscall_idle_hlt() };
                 }
                 // Resumed (tick-hook wake or peer switch-back): loop
                 // re-checks the deadline before parking again.
@@ -4638,6 +4759,16 @@ impl nt::ssdt::SysServices for KernelSysServices {
                         let eslot = ((h - 0x2600) / 16) as usize;
                         let ev = &(*core::ptr::addr_of!(NT_EVENTS))[eslot];
                         ev.2 && ev.1
+                    } else if let Some(mslot) = mutex_index(h) {
+                        let m = &(*core::ptr::addr_of!(NT_MUTEXES))[mslot];
+                        let tid = {
+                            let t = current_sched_id();
+                            if t == 0 { 101 } else { t }
+                        };
+                        m.used && (m.owner_tid == 0 || m.owner_tid == tid)
+                    } else if let Some(sslot) = semaphore_index(h) {
+                        let s = &(*core::ptr::addr_of!(NT_SEMAPHORES))[sslot];
+                        s.2 && s.0 > 0
                     } else if h == 0x5001 {
                         (*core::ptr::addr_of!(M1_EVENT)).is_signaled()
                     } else {
@@ -4645,19 +4776,25 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     };
                     if is_sig {
                         if !wait_all {
+                            // Acquire the satisfied object (mutex ownership,
+                            // semaphore decrement, auto-reset event clear).
+                            acquire_wait_handle(h);
                             return idx as u32; // WAIT_OBJECT_0 + idx
                         }
                         signaled_count += 1;
                     }
                 }
                 if wait_all && signaled_count == handles.len() {
+                    for &h in handles {
+                        acquire_wait_handle(h);
+                    }
                     return 0; // WAIT_OBJECT_0
                 }
                 if m3::qpc_microseconds() >= deadline_us {
                     return 0x102; // WAIT_TIMEOUT
                 }
                 if !switch_to_ready_peer() {
-                    m3::syscall_idle_hlt();
+                    unsafe { m3::syscall_idle_hlt() };
                 }
             }
         }
@@ -5036,7 +5173,14 @@ impl nt::ssdt::SysServices for KernelSysServices {
             let pid = m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u32;
             match m3::find_process_by_pid(pid) {
                 Some(s) => unsafe { (*core::ptr::addr_of!(m3::PROCESS_TABLE))[s] },
-                None => return ntabi::NtStatus::INVALID_HANDLE,
+                None => {
+                    // Boot-sync processes (run_real_pe_dll_process) have no
+                    // PROCESS_TABLE entry; synthesize one so current-process
+                    // queries (VmCounters, Times, Basic) still succeed.
+                    let mut e = m3::ProcEntry::empty();
+                    e.pid = if pid == 0 { 108 } else { pid };
+                    e
+                }
             }
         } else if handle == 0x7F00 || handle == 0x7F04 {
             let mut e = m3::ProcEntry::empty();
@@ -5120,6 +5264,29 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     Err(s) => s,
                 }
             }
+            3 => {
+                // ProcessVmCounters (VM_COUNTERS_EX, 96 B): SIZE_T fields;
+                // WorkingSetSize @ 32. Wine GlobalMemoryStatusEx reads it
+                // to approximate available virtual memory.
+                let need = 96u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let ws = entry
+                    .working_set_pages
+                    .min(u64::MAX / 4096)
+                    .saturating_mul(4096);
+                let mut pack = [0u8; 96];
+                pack[32..40].copy_from_slice(&ws.to_le_bytes()); // WorkingSetSize
+                pack[88..96].copy_from_slice(&ws.to_le_bytes()); // PrivateUsage (approx)
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
             _ => ntabi::NtStatus::NOT_IMPLEMENTED,
         }
     }
@@ -5152,16 +5319,18 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 }
             }
             2 => {
-                // SystemPerformanceInformation (344 B)
-                let need = 344u32;
+                // SystemPerformanceInformation: Wine's struct is 312 B
+                // (winternl.h); accept >= 312 and copy min(buf_len, 344).
+                let need = 312u32;
                 if ret_len_ptr != 0 {
-                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, 344u32);
                 }
                 if buf_len < need {
                     return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
                 }
                 let pack = m3::format_system_perf_info(free_frames, total_frames);
-                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                let n = (buf_len as usize).min(pack.len());
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack[..n]) {
                     Ok(()) => ntabi::NtStatus::SUCCESS,
                     Err(s) => s,
                 }
@@ -5251,6 +5420,28 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, buf_len);
                 }
                 match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &scratch) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            1 => {
+                // SystemCpuInformation (12 B, Wine winternl.h):
+                // USHORT Architecture, Level, Revision, MaximumProcessors;
+                // ULONG ProcessorFeatureBits.
+                let need = 12u32;
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, need);
+                }
+                if buf_len < need {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let mut pack = [0u8; 12];
+                pack[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+                pack[2..4].copy_from_slice(&6u16.to_le_bytes()); // level
+                pack[4..6].copy_from_slice(&0u16.to_le_bytes()); // revision
+                pack[6..8].copy_from_slice(&1u16.to_le_bytes()); // MaximumProcessors
+                pack[8..12].copy_from_slice(&0x1801u32.to_le_bytes()); // TSC|CMOV|PSE-ish bits
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
                     Ok(()) => ntabi::NtStatus::SUCCESS,
                     Err(s) => s,
                 }
@@ -5635,7 +5826,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 if current_sched_id() >= 512 && switch_to_ready_peer() {
                     continue;
                 }
-                m3::syscall_idle_hlt();
+                unsafe { m3::syscall_idle_hlt() };
             }
         }
     }
@@ -5973,6 +6164,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
             } else {
                 mm::paging::PageFlags::user_readonly()
             };
+
             let mapper = mm::Mapper::new(root);
             if sec.is_file {
                 let phys_base = (&mut *core::ptr::addr_of_mut!(FRAME_ALLOCATOR)).alloc_frames(pages)?;
@@ -6583,6 +6775,286 @@ impl nt::ssdt::SysServices for KernelSysServices {
         match nt::probe::copy_to_user(self.user_mem(), out_ptr, &buf) {
             Ok(()) => ntabi::NtStatus::SUCCESS,
             Err(s) => s,
+        }
+    }
+
+    // --- Mutex / semaphore / duplicate / thread-info (SSDT 100..110) ---
+
+    fn create_mutant(
+        &mut self,
+        name: Option<&str>,
+        initial_owner: bool,
+    ) -> ntabi::KernelResult<u64> {
+        unsafe {
+            let mutexes = &mut *core::ptr::addr_of_mut!(NT_MUTEXES);
+            let names = &mut *core::ptr::addr_of_mut!(NT_MUTEX_NAMES);
+            let lens = &mut *core::ptr::addr_of_mut!(NT_MUTEX_NAME_LENS);
+            for i in 0..16 {
+                if !mutexes[i].used {
+                    let tid = { let t = current_sched_id(); if t == 0 { 101 } else { t } };
+                    mutexes[i] = NtMutex {
+                        owner_tid: if initial_owner { tid } else { 0 },
+                        recursion: if initial_owner { 1 } else { 0 },
+                        used: true,
+                        abandoned: false,
+                    };
+                    store_obj_name(names[i].as_mut(), &mut lens[i], name);
+                    return Ok(0x2B00 + (i as u64) * 16);
+                }
+            }
+            Err(ntabi::NtStatus::INSUFFICIENT_RESOURCES)
+        }
+    }
+
+    fn open_mutant(&mut self, name: &str) -> ntabi::KernelResult<u64> {
+        unsafe {
+            let mutexes = &*core::ptr::addr_of!(NT_MUTEXES);
+            let names = &*core::ptr::addr_of!(NT_MUTEX_NAMES);
+            let lens = &*core::ptr::addr_of!(NT_MUTEX_NAME_LENS);
+            for i in 0..16 {
+                if mutexes[i].used && obj_name_matches(&names[i], lens[i], name) {
+                    return Ok(0x2B00 + (i as u64) * 16);
+                }
+            }
+            Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+        }
+    }
+
+    fn release_mutant(&mut self, handle: u64) -> ntabi::KernelResult<i32> {
+        unsafe {
+            let idx = mutex_index(handle).ok_or(ntabi::NtStatus::INVALID_HANDLE)?;
+            let mutexes = &mut *core::ptr::addr_of_mut!(NT_MUTEXES);
+            let m = &mut mutexes[idx];
+            if !m.used {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            let tid = { let t = current_sched_id(); if t == 0 { 101 } else { t } };
+            if m.owner_tid != tid {
+                return Err(ntabi::NtStatus::INVALID_PARAMETER);
+            }
+            let prev = m.recursion as i32;
+            if m.recursion > 0 {
+                m.recursion -= 1;
+            }
+            if m.recursion == 0 {
+                m.owner_tid = 0;
+            }
+            Ok(prev)
+        }
+    }
+
+    fn query_mutant(
+        &mut self,
+        handle: u64,
+        buf_ptr: u64,
+        buf_len: u32,
+        ret_len_ptr: u64,
+    ) -> ntabi::NtStatus {
+        unsafe {
+            let Some(idx) = mutex_index(handle) else {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            };
+            let m = (*core::ptr::addr_of!(NT_MUTEXES))[idx];
+            if !m.used {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            // MUTANT_BASIC_INFO (12 B): CurrentCount i32, Owned BOOLEAN, Abandoned BOOLEAN.
+            let mut pack = [0u8; 12];
+            pack[0..4].copy_from_slice(&(m.recursion as i32).to_le_bytes());
+            pack[4] = (m.owner_tid != 0) as u8;
+            pack[5] = m.abandoned as u8;
+            if ret_len_ptr != 0 {
+                let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, 12u32);
+            }
+            if buf_len < 12 {
+                return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                Ok(()) => ntabi::NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+    }
+
+    fn create_semaphore(
+        &mut self,
+        name: Option<&str>,
+        initial: i32,
+        maximum: i32,
+    ) -> ntabi::KernelResult<u64> {
+        if maximum <= 0 || initial < 0 || initial > maximum {
+            return Err(ntabi::NtStatus::INVALID_PARAMETER);
+        }
+        unsafe {
+            let sems = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORES);
+            let names = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORE_NAMES);
+            let lens = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORE_NAME_LENS);
+            for i in 0..16 {
+                if !sems[i].2 {
+                    sems[i] = (initial, maximum, true);
+                    store_obj_name(names[i].as_mut(), &mut lens[i], name);
+                    return Ok(0x2D00 + (i as u64) * 16);
+                }
+            }
+            Err(ntabi::NtStatus::INSUFFICIENT_RESOURCES)
+        }
+    }
+
+    fn open_semaphore(&mut self, name: &str) -> ntabi::KernelResult<u64> {
+        unsafe {
+            let sems = &*core::ptr::addr_of!(NT_SEMAPHORES);
+            let names = &*core::ptr::addr_of!(NT_SEMAPHORE_NAMES);
+            let lens = &*core::ptr::addr_of!(NT_SEMAPHORE_NAME_LENS);
+            for i in 0..16 {
+                if sems[i].2 && obj_name_matches(&names[i], lens[i], name) {
+                    return Ok(0x2D00 + (i as u64) * 16);
+                }
+            }
+            Err(ntabi::NtStatus::OBJECT_NAME_NOT_FOUND)
+        }
+    }
+
+    fn release_semaphore_sync(&mut self, handle: u64, release_count: i32) -> ntabi::KernelResult<i32> {
+        unsafe {
+            let idx = semaphore_index(handle).ok_or(ntabi::NtStatus::INVALID_HANDLE)?;
+            let sems = &mut *core::ptr::addr_of_mut!(NT_SEMAPHORES);
+            let s = &mut sems[idx];
+            if !s.2 {
+                return Err(ntabi::NtStatus::INVALID_HANDLE);
+            }
+            if release_count <= 0 {
+                return Err(ntabi::NtStatus::INVALID_PARAMETER);
+            }
+            let prev = s.0;
+            if s.0.saturating_add(release_count) > s.1 {
+                return Err(ntabi::NtStatus(0xC000_00C0)); // STATUS_SEMAPHORE_LIMIT_EXCEEDED
+            }
+            s.0 += release_count;
+            Ok(prev)
+        }
+    }
+
+    fn query_semaphore(
+        &mut self,
+        handle: u64,
+        buf_ptr: u64,
+        buf_len: u32,
+        ret_len_ptr: u64,
+    ) -> ntabi::NtStatus {
+        unsafe {
+            let Some(idx) = semaphore_index(handle) else {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            };
+            let s = (*core::ptr::addr_of!(NT_SEMAPHORES))[idx];
+            if !s.2 {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            // SEMAPHORE_BASIC_INFO (8 B): CurrentCount i32, MaximumCount i32.
+            let mut pack = [0u8; 8];
+            pack[0..4].copy_from_slice(&s.0.to_le_bytes());
+            pack[4..8].copy_from_slice(&s.1.to_le_bytes());
+            if ret_len_ptr != 0 {
+                let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, 8u32);
+            }
+            if buf_len < 8 {
+                return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                Ok(()) => ntabi::NtStatus::SUCCESS,
+                Err(s) => s,
+            }
+        }
+    }
+
+    fn duplicate_object(
+        &mut self,
+        source_handle: u64,
+        _desired_access: u32,
+        _options: u32,
+    ) -> ntabi::KernelResult<u64> {
+        // Same-process identity duplication for handles this kernel
+        // owns (threads, events, mutexes, semaphores, sections, pipes).
+        let known = (0x6000..0x6180).contains(&source_handle) && source_handle % 16 == 0
+            || (0x2600..0x2E00).contains(&source_handle) && source_handle % 16 == 0
+            || (0x5000..0x5200).contains(&source_handle) && source_handle % 16 == 0
+            || (0x6000..0x6100).contains(&source_handle);
+        if known || source_handle == u64::MAX {
+            Ok(source_handle)
+        } else {
+            Err(ntabi::NtStatus::INVALID_HANDLE)
+        }
+    }
+
+    fn query_information_thread(
+        &mut self,
+        handle: u64,
+        info_class: u32,
+        buf_ptr: u64,
+        buf_len: u32,
+        ret_len_ptr: u64,
+    ) -> ntabi::NtStatus {
+        // Resolve M2 thread slot (handles 0x6000 + idx*16).
+        if !(0x6000..0x6180).contains(&handle) || handle % 16 != 0 {
+            return ntabi::NtStatus::INVALID_HANDLE;
+        }
+        let idx = ((handle - 0x6000) / 16) as usize;
+        let (exited, exit_code) = unsafe {
+            if idx >= 24 {
+                return ntabi::NtStatus::INVALID_HANDLE;
+            }
+            let exited = (*core::ptr::addr_of!(M2_EXITED))[idx];
+            let code = (*core::ptr::addr_of!(M2_THREAD_EXIT_CODES))[idx];
+            (exited, code)
+        };
+        match info_class {
+            16 => {
+                // ThreadExitCodeInformation: ULONG exit code.
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, 4u32);
+                }
+                if buf_ptr == 0 || buf_len < 4 {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let code = if exited { exit_code } else { 259 /* STILL_ACTIVE */ };
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &code.to_le_bytes()) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            0 => {
+                // ThreadBasicInformation (48 B): ExitStatus@0, Teb@8,
+                // ClientId.UniqueProcess@16, .UniqueThread@24,
+                // AffinityMask@32, Priority@40, BasePriority@44.
+                if ret_len_ptr != 0 {
+                    let _ = nt::probe::write_user_value(self.user_mem(), ret_len_ptr, 48u32);
+                }
+                if buf_ptr == 0 || buf_len < 48 {
+                    return ntabi::NtStatus::INFO_LENGTH_MISMATCH;
+                }
+                let mut pack = [0u8; 48];
+                let st: i32 = if exited { exit_code as i32 } else { 259 };
+                pack[0..4].copy_from_slice(&st.to_le_bytes());
+                pack[16..24].copy_from_slice(
+                    &(m3::ACTIVE_PID.load(core::sync::atomic::Ordering::Relaxed) as u64).to_le_bytes(),
+                );
+                pack[24..32].copy_from_slice(&((512 + idx) as u64).to_le_bytes());
+                pack[32..40].copy_from_slice(&1u64.to_le_bytes());
+                pack[40..44].copy_from_slice(&8i32.to_le_bytes());
+                pack[44..48].copy_from_slice(&8i32.to_le_bytes());
+                match nt::probe::copy_to_user(self.user_mem(), buf_ptr, &pack) {
+                    Ok(()) => ntabi::NtStatus::SUCCESS,
+                    Err(s) => s,
+                }
+            }
+            _ => ntabi::NtStatus::NOT_IMPLEMENTED,
+        }
+    }
+
+    fn set_information_thread(&mut self, handle: u64, _info_class: u32) -> ntabi::NtStatus {
+        if (0x6000..0x6180).contains(&handle) && handle % 16 == 0 {
+            ntabi::NtStatus::SUCCESS
+        } else {
+            ntabi::NtStatus::INVALID_HANDLE
         }
     }
 
@@ -7580,6 +8052,86 @@ static mut M2_THREAD_STARTS: [UserStartInfo; M2_MAX_THREADS] = [const {
 }; M2_MAX_THREADS];
 static mut M2_SUSPEND_COUNT: [u32; M2_MAX_THREADS] = [0; M2_MAX_THREADS];
 static mut M2_EXITED: [bool; M2_MAX_THREADS] = [false; M2_MAX_THREADS];
+/// Per-thread exit codes (NtQueryInformationThread class 16 backing).
+static mut M2_THREAD_EXIT_CODES: [u32; M2_MAX_THREADS] = [0; M2_MAX_THREADS];
+
+fn mutex_index(handle: u64) -> Option<usize> {
+    if (0x2B00..0x2C00).contains(&handle) && handle % 16 == 0 {
+        let idx = ((handle - 0x2B00) / 16) as usize;
+        if idx < 16 { Some(idx) } else { None }
+    } else {
+        None
+    }
+}
+
+/// Acquire a synchronisation object after a successful wait:
+/// mutex ownership/recursion, semaphore decrement, or auto-reset
+/// event clear. Thread/process handles need no acquisition.
+fn acquire_wait_handle(handle: u64) {
+    unsafe {
+        if let Some(idx) = mutex_index(handle) {
+            let m = &mut (*core::ptr::addr_of_mut!(NT_MUTEXES))[idx];
+            if m.used {
+                let tid = {
+                    let t = current_sched_id();
+                    if t == 0 { 101 } else { t }
+                };
+                if m.owner_tid == 0 {
+                    m.owner_tid = tid;
+                    m.recursion = 1;
+                } else if m.owner_tid == tid {
+                    m.recursion = m.recursion.saturating_add(1);
+                }
+            }
+        } else if let Some(idx) = semaphore_index(handle) {
+            let s = &mut (*core::ptr::addr_of_mut!(NT_SEMAPHORES))[idx];
+            if s.2 && s.0 > 0 {
+                s.0 -= 1;
+            }
+        } else if (0x2600..0x2A00).contains(&handle) && handle % 16 == 0 {
+            let idx = ((handle - 0x2600) / 16) as usize;
+            let ev = &mut (*core::ptr::addr_of_mut!(NT_EVENTS))[idx];
+            if ev.2 && !ev.0 {
+                ev.1 = false; // auto-reset clears on wake
+            }
+        }
+    }
+}
+
+fn semaphore_index(handle: u64) -> Option<usize> {
+    if (0x2D00..0x2E00).contains(&handle) && handle % 16 == 0 {
+        let idx = ((handle - 0x2D00) / 16) as usize;
+        if idx < 16 { Some(idx) } else { None }
+    } else {
+        None
+    }
+}
+
+fn store_obj_name(dst: &mut [u8], len: &mut usize, name: Option<&str>) {
+    *len = 0;
+    if let Some(n) = name {
+        let b = n.as_bytes();
+        let take = b.len().min(dst.len());
+        dst[..take].copy_from_slice(&b[..take]);
+        *len = take;
+    }
+}
+
+fn strip_base_prefix(s: &[u8]) -> &[u8] {
+    const PFX: &[u8] = b"\\basenamedobjects\\";
+    if s.len() > PFX.len() && s[..PFX.len()].eq_ignore_ascii_case(PFX) {
+        &s[PFX.len()..]
+    } else {
+        s
+    }
+}
+
+fn obj_name_matches(stored: &[u8], stored_len: usize, name: &str) -> bool {
+    // Object names are case-insensitive; compare ASCII-insensitively
+    // and tolerate a leading "\BaseNamedObjects\" prefix on either side.
+    strip_base_prefix(&stored[..stored_len])
+        .eq_ignore_ascii_case(strip_base_prefix(name.as_bytes()))
+}
 /// Futex parking state: slot 0 = main (101), slots 1..=24 = M2
 /// threads 512..535 (indexed by futex_slot/futex_id).
 static mut M2_FUTEX_PARKED: [bool; 32] = [false; 32];
@@ -7939,15 +8491,87 @@ extern "C" fn demand_pager_hook(address: u64, _error_code: u64) -> bool {
             return false;
         }
         let regions = active_vm_regions_mut();
-        let Some((base, size, protect, committed)) = regions.find_containing(page) else {
+        let found = regions.find_containing(page);
+        let mapper = mm::Mapper::new(root);
+        // Verbose diagnostics for present faults and uncommitted/no-region
+        // faults (normal committed non-present demand faults stay silent).
+        let verbose = _error_code & 1 != 0 || found.map_or(true, |(_, _, _, c)| !c);
+        if verbose {
+            serial::write_str("DPF: cr2=");
+            serial::write_u64_hex(address);
+            serial::write_str(" ec=");
+            serial::write_u64_hex(_error_code);
+            serial::write_str(" P=");
+            serial::write_u64_dec(((_error_code & 1) != 0) as u64);
+            serial::write_str(" W=");
+            serial::write_u64_dec(((_error_code & 2) != 0) as u64);
+            serial::write_str(" U=");
+            serial::write_u64_dec(((_error_code & 4) != 0) as u64);
+            serial::write_str(" RSVD=");
+            serial::write_u64_dec(((_error_code & 8) != 0) as u64);
+            serial::write_str(" I=");
+            serial::write_u64_dec(((_error_code & 16) != 0) as u64);
+            serial::write_str(" cr3=");
+            serial::write_u64_hex(root);
+            serial::write_str("\nDPF: walk");
+            for e in mapper.walk(&mut IdentityPhysMem, page) {
+                serial::write_str(" ");
+                serial::write_u64_hex(e);
+            }
+            match mapper.translate(&mut IdentityPhysMem, page) {
+                Some((phys, fl)) => {
+                    serial::write_str(" leaf phys=");
+                    serial::write_u64_hex(phys);
+                    serial::write_str(" flags=");
+                    serial::write_u64_hex(fl.0);
+                }
+                None => serial::write_str(" leaf none"),
+            }
+            match found {
+                Some((b, s, p, c)) => {
+                    serial::write_str(" region base=");
+                    serial::write_u64_hex(b);
+                    serial::write_str(" size=");
+                    serial::write_u64_hex(s);
+                    serial::write_str(" prot=");
+                    serial::write_u64_hex(p as u64);
+                    serial::write_str(" committed=");
+                    serial::write_u64_dec(if c { 1 } else { 0 });
+                }
+                None => serial::write_str(" region NONE"),
+            }
+            serial::write_str("\n");
+        }
+        let Some((base, size, protect, committed)) = found else {
             return false;
         };
         if !committed || page < base || page + 4096 > base + size {
             return false;
         }
-        // Already mapped (spurious)? Nothing to do.
-        let mapper = mm::Mapper::new(root);
-        if mapper.translate(&mut IdentityPhysMem, page).is_some() {
+        // Already mapped: only a spurious non-present fault is handled
+        // here; a present protection fault must NOT return true (the
+        // retry would fault identically forever).
+        if let Some((_phys, leaf)) = mapper.translate(&mut IdentityPhysMem, page) {
+            if _error_code & 1 != 0 {
+                if _error_code & 2 != 0 && !leaf.is_writable() {
+                    // Write to a present read-only page in a committed
+                    // writable region: flip to writable+NX (W^X).
+                    const PROT_RW: u32 = 0x04 | 0x40 | 0x08;
+                    if protect & PROT_RW != 0 {
+                        let flags = mm::paging::PageFlags(
+                            mm::paging::PTE_PRESENT
+                                | mm::paging::PTE_WRITE
+                                | mm::paging::PTE_USER
+                                | mm::paging::PTE_NX,
+                        );
+                        if mapper.protect(&mut IdentityPhysMem, page, flags).is_ok() {
+                            invlpg_va(page);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
             return true;
         }
         let phys = match alloc_zeroed_frame() {

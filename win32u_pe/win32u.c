@@ -361,6 +361,8 @@ static HWND g_clip_owner = 0;
 static int g_clip_open = 0;
 static uint32_t g_clip_fmt = 0;
 static HANDLE g_clip_data = 0;
+static uint32_t g_clip_len = 0;
+static uint8_t g_clip_buf[8192];
 
 /* Timers (up to 16) */
 typedef struct _TIMER_ENTRY {
@@ -1588,16 +1590,75 @@ BOOL NtUserOpenClipboard(HWND hwnd, void *empty) {
     return TRUE;
 }
 BOOL NtUserCloseClipboard(void) { g_clip_open = 0; return TRUE; }
-BOOL NtUserEmptyClipboard(void) { g_clip_fmt = 0; g_clip_data = 0; return TRUE; }
-HANDLE NtUserSetClipboardData(uint32_t fmt, HANDLE h) {
-    if (!g_clip_open) return 0;
+BOOL NtUserEmptyClipboard(void) { g_clip_fmt = 0; g_clip_data = 0; g_clip_len = 0; return TRUE; }
+/* Wine win32u signatures (include/ntuser.h):
+ *   NTSTATUS NtUserSetClipboardData(UINT, HANDLE, struct set_clipboard_params*)
+ *     params = { void *data; size_t size; BOOL cache_only; UINT seqno; }
+ *   HANDLE NtUserGetClipboardData(UINT, struct get_clipboard_params*)
+ *     params = { void *data; size_t size; size_t data_size; UINT seqno; BOOL data_only; }
+ * Set copies params->data[0..params->size] into our static store and
+ * returns STATUS_SUCCESS (0). Get copies the stored bytes into the
+ * caller's params->data buffer (capacity params->size) and returns
+ * params->data as the HGLOBAL. CF_UNICODETEXT<->CF_TEXT conversion is
+ * done here when the requested/stored formats differ. */
+typedef struct _SET_CLIP_PARAMS { void *data; uint64_t size; int32_t cache_only; uint32_t seqno; } SET_CLIP_PARAMS;
+typedef struct _GET_CLIP_PARAMS { void *data; uint64_t size; uint64_t data_size; uint32_t seqno; int32_t data_only; } GET_CLIP_PARAMS;
+static uint32_t g_clip_seq = 0;
+int32_t NtUserSetClipboardData(uint32_t fmt, HANDLE h, SET_CLIP_PARAMS *params) {
+    (void)h;
+    if (!g_clip_open) return (int32_t)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    if (!params || !params->data) return (int32_t)0xC000000D;
+    uint32_t cap = (uint32_t)sizeof(g_clip_buf);
+    uint32_t n = (uint32_t)params->size;
+    if (n > cap) n = cap;
+    const uint8_t *src = (const uint8_t *)params->data;
+    for (uint32_t i = 0; i < n; i++) g_clip_buf[i] = src[i];
+    g_clip_len = n;
     g_clip_fmt = fmt;
-    g_clip_data = h;
-    return h;
+    g_clip_data = (HANDLE)g_clip_buf;
+    g_clip_seq++;
+    params->seqno = g_clip_seq;
+    return 0; /* STATUS_SUCCESS */
 }
-HANDLE NtUserGetClipboardData(uint32_t fmt, void *out) {
-    (void)out;
-    return (fmt == g_clip_fmt) ? g_clip_data : 0;
+HANDLE NtUserGetClipboardData(uint32_t fmt, GET_CLIP_PARAMS *params) {
+    if (!params || !params->data || !g_clip_data) return 0;
+    uint8_t *dst = (uint8_t *)params->data;
+    uint32_t cap = (uint32_t)params->size;
+    if (fmt == g_clip_fmt) {
+        uint32_t n = g_clip_len;
+        if (n > cap) { params->data_size = (uint64_t)~0ULL; return 0; }
+        for (uint32_t i = 0; i < n; i++) dst[i] = g_clip_buf[i];
+        params->size = n;
+        params->data_size = n;
+        params->seqno = g_clip_seq;
+        return (HANDLE)(uintptr_t)params->data;
+    }
+    if (fmt == 1 /* CF_TEXT */ && g_clip_fmt == 13 /* CF_UNICODETEXT */) {
+        uint32_t o = 0;
+        for (uint32_t i = 0; i + 1 < g_clip_len && o + 1 < cap; i += 2) {
+            uint16_t wc = (uint16_t)(g_clip_buf[i] | ((uint16_t)g_clip_buf[i + 1] << 8));
+            if (!wc) break;
+            dst[o++] = (uint8_t)(wc & 0x7F);
+        }
+        if (o < cap) dst[o++] = 0;
+        params->size = o;
+        params->data_size = o;
+        params->seqno = g_clip_seq;
+        return (HANDLE)(uintptr_t)params->data;
+    }
+    if (fmt == 13 && g_clip_fmt == 1) {
+        uint32_t o = 0;
+        for (uint32_t i = 0; i < g_clip_len && g_clip_buf[i] && o + 1 < cap; i++) {
+            dst[o++] = g_clip_buf[i];
+            dst[o++] = 0;
+        }
+        if (o + 1 < cap) { dst[o++] = 0; dst[o++] = 0; }
+        params->size = o;
+        params->data_size = o;
+        params->seqno = g_clip_seq;
+        return (HANDLE)(uintptr_t)params->data;
+    }
+    return 0;
 }
 BOOL NtUserIsClipboardFormatAvailable(uint32_t fmt) {
     return (fmt == g_clip_fmt && g_clip_data != 0) ? TRUE : FALSE;

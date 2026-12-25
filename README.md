@@ -86,7 +86,7 @@ Numbers are synced directly with [`COMPAT_SCORECARD.md`](COMPAT_SCORECARD.md) an
 | `hostname.exe` | ✅ **PASS** | Delay-loads `user32.dll` + deps via SSDT 89 (`overflow=0`) |
 | `whoami.exe` | ✅ **PASS** | `secur32.dll` + 7 DLLs (`overflow=0`) |
 | `cmd.exe` | ✅ **PASS (partial `dir`)** | Prints `WIN-CLI-ECHO-OK`, parses `dir C:\` cleanly (`overflow=0`) |
-| `WINETEST.EXE` | ✅ **66 pass / 0 fail / 0 skip** | All 9 suites green under WHPX (`rtlbitmap`, `rtlstr`, `heap`, `virtual`, `file`, `path`, `sync`, `reg`, `user32`, `overflow=0`) |
+| `WINETEST.EXE` | ✅ **126 pass / 0 fail / 0 skip** | All 15 suites green under WHPX (`rtlbitmap`, `rtlstr`, `heap`, `virtual`, `file`, `path`, `sync`, `sync_ext`, `thread_tls`, `reg`, `pipe_proc`, `section_mmap`, `time_sysinfo`, `user32`, `user32_ext`, `overflow=0`); 3/3 consecutive WHPX boots green (`BUGCHECK: 0`, `PANIC: 0`, `overflow=0`) |
 | `WINNET.EXE` | ✅ **AFD-PASS** (partial TCP) | Wine 10.0 `ws2_32.dll` → SSDT 96 `\Device\Afd`: `WSAStartup`/`socket(UDP,TCP)`/`bind` all pass (`overflow=0`) |
 | `notepad.exe` | 🚧 **WINDOW LIVE** | Real `1026×769` compositor surface live on desktop (`WM_PAINT`/`EDIT` dispatch next) |
 | `regedit.exe` | 🚧 **WINDOW LIVE (partial)** | Loads `comctl32`+`gdi32`+`user32`+`uxtheme`, opens live `480×320` window (reaches `SetupStatusBar`) |

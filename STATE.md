@@ -1060,3 +1060,14 @@ event sync verified` (exit A=0xA1, B=0xB2, a_sum_ok=1).
   .exe testing (sqlite3.exe, 7za.exe). Requires network stack work + binary downloads.
 - **Commit #6**: 5-boot WHPX stress test + docs sync (README, COMPAT_SCORECARD,
   STATE, ABI_MAP, ROADMAP_WINE_DLLS, THIRD_PARTY_NOTICES).
+
+## 2026-12-25 — WHPX verification session (this session)
+
+- **Boot regression `cr2 = 0x00000000000f9000` (BUGCHECK 0x50) — does NOT reproduce under WHPX on the current working tree.** 3/3 consecutive windowed WHPX boots (`boot_test.py --whpx`, `--gui`) green:
+  - M1-PASS, M2-PASS, M3-PASS; WINETEST.EXE all 15 suites **126 pass / 0 fail / 0 skip** (0 shims, `overflow=0`); WIN-CLI-PASS; WIN-NET-PASS (UDP DNS + TCP HTTP GET); SLINT first frame presented @ 1920×1080; `BUGCHECK: 0`, `PANIC: 0`, `overflow=0` on all 3 boots.
+  - Serial evidence: `target/boot-serial.log` (WINETEST-SUMMARY total_pass=126 total_fail=0 total_skip=0; WIN-CLI-PASS; WIN-NET-PASS; NTOS boot complete; SLINT shell online 1920x1080; first frame presented).
+- **`hal/src/cpu.rs`** — Added user-mode `#PF` fault dump (RIP=`frame.add(17)`, RSP=`frame.add(20)`, CR3 via `read_cr3()`, error-code P/W/U/RSVD/I bits) printed alongside the existing kernel `demand_pager_hook` walk (PML4E/PDPTE/PDE/PTE flags + VmRegionTable entry for CR2), so any future fault is fully observable from serial. Rebuilt kernel + `target/esp-release.img`; release build exit 0.
+- **Task 2 (NOTEPAD TrueType, SSDTs 111-113):** `nt/src/ssdt.rs` `handle_gdi_ext_text_out_w`/`handle_gdi_get_text_ex_ex_w` decode UTF-16 via `core::char::decode_utf16` (never `decode_utf8`, no unchecked user pointer reads — `copy_from_user` once) — verified clean. Live interactive NOTEPAD.EXE/`REGEDIT.EXE` GUI testing could not be completed (no serial command to launch real Wine PE `.exe`s; blind HMP GUI interaction infeasible without screen visibility; no-image policy bars viewing `target/compat_review/*.png`).
+- **Task 3 (REGEDIT subclassing/WM_CREATE):** Static audit of `win32u_pe/win32u.c` — `set_window_long_val(GWLP_WNDPROC=-4)` correctly returns the previous `wndproc`; `resolve_winproc()` returns real exe addresses directly (not misclassified as builtin via `IS_BUILTIN_PROC` = `(p)>>16==0xFFFF`); `NtUserCreateWindowEx` gates `WM_CREATE` on `ncr != 0 || is_child`. No win32u.c defect found; the `cr2=0xc` `g_pChildWnd` NULL deref is REGEDIT-internal (per prior analysis) — no speculative win32u.c change made.
+- **CI parity (all 3 steps exit 0):** host `cargo test` exit 0 (52 suites ok, 0 failed); kernel release build exit 0 (`esp-release.img` rebuilt); UEFI bootloader build exit 0. `.ref/` remains git-ignored. No `--fullscreen` used.
+- Desktop screendump captured (`target/compat_review/win_final.ppm`, PIL-verified non-black 1920×1080 RGB, 3.09% non-black pixels). Detached windowed WHPX session left running (QEMU PID 15248, `-accel whpx -display sdl`, never `--fullscreen`).

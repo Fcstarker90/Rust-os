@@ -697,6 +697,91 @@ pub trait SysServices {
     fn flush_key(&mut self, _handle: u64) -> NtStatus {
         NtStatus::NOT_IMPLEMENTED
     }
+    /// Commit #2/#3-fix: create a named/unnamed mutex (SSDT 100).
+    /// `name` is the decoded object name (None = unnamed);
+    /// `initial_owner` acquires it for the caller immediately.
+    fn create_mutant(
+        &mut self,
+        _name: Option<&str>,
+        _initial_owner: bool,
+    ) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Open a mutex by name (SSDT 101).
+    fn open_mutant(&mut self, _name: &str) -> KernelResult<u64> {
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+    }
+    /// Release one recursion level (SSDT 102); returns previous count.
+    fn release_mutant(&mut self, _handle: u64) -> KernelResult<i32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Query mutant basic info into user buffer (SSDT 103).
+    fn query_mutant(
+        &mut self,
+        _handle: u64,
+        _buf_ptr: u64,
+        _buf_len: u32,
+        _ret_len_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Create a named/unnamed semaphore (SSDT 104).
+    fn create_semaphore(
+        &mut self,
+        _name: Option<&str>,
+        _initial: i32,
+        _maximum: i32,
+    ) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Open a semaphore by name (SSDT 105).
+    fn open_semaphore(&mut self, _name: &str) -> KernelResult<u64> {
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+    }
+    /// Release semaphore count (SSDT 106); returns previous count.
+    fn release_semaphore_sync(&mut self, _handle: u64, _release_count: i32) -> KernelResult<i32> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Query semaphore basic info into user buffer (SSDT 107).
+    fn query_semaphore(
+        &mut self,
+        _handle: u64,
+        _buf_ptr: u64,
+        _buf_len: u32,
+        _ret_len_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Duplicate a handle within the process (SSDT 108, identity).
+    fn duplicate_object(
+        &mut self,
+        _source_handle: u64,
+        _desired_access: u32,
+        _options: u32,
+    ) -> KernelResult<u64> {
+        Err(NtStatus::NOT_IMPLEMENTED)
+    }
+    /// Query thread information (SSDT 109): kernel writes directly
+    /// to the user buffer (classes 0 basic, 16 exit code).
+    fn query_information_thread(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+        _buf_ptr: u64,
+        _buf_len: u32,
+        _ret_len_ptr: u64,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
+    /// Set thread information (SSDT 110): accessibility-class sets
+    /// that Wine probes are accepted as no-ops.
+    fn set_information_thread(
+        &mut self,
+        _handle: u64,
+        _info_class: u32,
+    ) -> NtStatus {
+        NtStatus::NOT_IMPLEMENTED
+    }
     /// Phase W1: update page-table protection for `[base, base+size)` (SSDT 81).
     /// Returns previous Win32 `PAGE_*` protection.
     fn protect_virtual_memory(
@@ -2797,60 +2882,189 @@ fn handle_device_io_control_file(request: &SysRequest, services: &mut dyn SysSer
 
 /// Commit #2: Mutex primitives.
 
-/// `NtCreateMutant` (SSDT 100): creates a named kernel mutex with recursive
-/// owner tracking. Returns handle in arg0, status in rax.
-fn handle_create_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// Read an optional object name from OBJECT_ATTRIBUTES* (arg `oa_ptr`):
+/// copies the UNICODE_STRING once and decodes UTF-16 to String.
+/// Returns None for a null OA / null name (unnamed object).
+fn read_oa_name(services: &mut dyn SysServices, oa_ptr: u64) -> Option<String> {
+    let oa = read_object_attributes(services, oa_ptr)?;
+    let (units, count) = copy_name_units(services, oa.object_name).ok()?;
+    Some(
+        core::char::decode_utf16(units[..count].iter().copied())
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect(),
+    )
 }
 
-/// `NtOpenMutant` (SSDT 101): opens an existing named mutex.
-fn handle_open_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::OBJECT_NAME_NOT_FOUND
+/// `NtCreateMutant` (SSDT 100): (Handle*, DesiredAccess, ObjectAttributes*, InitialOwner).
+fn handle_create_mutant(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_ptr = request.arg(0);
+    if out_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let name = read_oa_name(services, request.arg(2));
+    let initial_owner = request.arg(3) != 0;
+    match services.create_mutant(name.as_deref(), initial_owner) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_ptr, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
 }
 
-/// `NtReleaseMutant` (SSDT 102): releases one recursion level of a mutex.
-fn handle_release_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtOpenMutant` (SSDT 101): (Handle*, DesiredAccess, ObjectAttributes*).
+fn handle_open_mutant(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_ptr = request.arg(0);
+    if out_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let Some(name) = read_oa_name(services, request.arg(2)) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    match services.open_mutant(&name) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_ptr, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
 }
 
-/// `NtQueryMutant` (SSDT 103): queries mutant state (header count, etc.).
-fn handle_query_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtReleaseMutant` (SSDT 102): (Handle, PreviousCount* optional).
+fn handle_release_mutant(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.release_mutant(request.arg(0)) {
+        Ok(prev) => {
+            let prev_ptr = request.arg(1);
+            if prev_ptr != 0 {
+                if let Err(s) = crate::probe::write_user_value(
+                    services.user_mem(),
+                    prev_ptr,
+                    prev as u32,
+                ) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
 }
 
-/// `NtCreateSemaphore` (SSDT 104): creates a named counting semaphore.
-fn handle_create_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtQueryMutant` (SSDT 103): (Handle, Class, Buffer*, Length, ReturnLength*).
+fn handle_query_mutant(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.query_mutant(
+        request.arg(0),
+        request.arg(2),
+        request.arg(3) as u32,
+        request.arg(4),
+    )
 }
 
-/// `NtOpenSemaphore` (SSDT 105): opens an existing named semaphore.
-fn handle_open_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::OBJECT_NAME_NOT_FOUND
+/// `NtCreateSemaphore` (SSDT 104): (Handle*, DesiredAccess, ObjectAttributes*, Initial, Maximum).
+fn handle_create_semaphore(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_ptr = request.arg(0);
+    if out_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let name = read_oa_name(services, request.arg(2));
+    let initial = request.arg(3) as i32;
+    let maximum = request.arg(4) as i32;
+    match services.create_semaphore(name.as_deref(), initial, maximum) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_ptr, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
 }
 
-/// `NtReleaseSemaphore` (SSDT 106): releases a semaphore by count.
-fn handle_release_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtOpenSemaphore` (SSDT 105): (Handle*, DesiredAccess, ObjectAttributes*).
+fn handle_open_semaphore(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let out_ptr = request.arg(0);
+    if out_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let Some(name) = read_oa_name(services, request.arg(2)) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    match services.open_semaphore(&name) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), out_ptr, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
 }
 
-/// `NtQuerySemaphore` (SSDT 107): queries semaphore state (current count).
-fn handle_query_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtReleaseSemaphore` (SSDT 106): (Handle, ReleaseCount, PreviousCount*).
+fn handle_release_semaphore(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    match services.release_semaphore_sync(request.arg(0), request.arg(1) as i32) {
+        Ok(prev) => {
+            let prev_ptr = request.arg(2);
+            if prev_ptr != 0 {
+                if let Err(s) = crate::probe::write_user_value(
+                    services.user_mem(),
+                    prev_ptr,
+                    prev as u32,
+                ) {
+                    return s;
+                }
+            }
+            NtStatus::SUCCESS
+        }
+        Err(s) => s,
+    }
 }
 
-/// `NtDuplicateObject` (SSDT 108): duplicates a handle into another process.
-fn handle_duplicate_object(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtQuerySemaphore` (SSDT 107): (Handle, Class, Buffer*, Length, ReturnLength*).
+fn handle_query_semaphore(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    services.query_semaphore(
+        request.arg(0),
+        request.arg(2),
+        request.arg(3) as u32,
+        request.arg(4),
+    )
 }
 
-/// `NtQueryInformationThread` (SSDT 109): queries thread information class.
-fn handle_query_information_thread(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtDuplicateObject` (SSDT 108): (SrcProc, SrcHandle, TgtProc, Target*, Access, Inherit, Options).
+fn handle_duplicate_object(request: &SysRequest, services: &mut dyn SysServices) -> NtStatus {
+    let target_ptr = request.arg(3);
+    if target_ptr == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    match services.duplicate_object(
+        request.arg(1),
+        request.arg(4) as u32,
+        request.arg(6) as u32,
+    ) {
+        Ok(h) => match crate::probe::write_user_value(services.user_mem(), target_ptr, h) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(s) => s,
+        },
+        Err(s) => s,
+    }
 }
 
-/// `NtSetInformationThread` (SSDT 110): sets thread information class.
-fn handle_set_information_thread(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
-    NtStatus::NOT_IMPLEMENTED
+/// `NtQueryInformationThread` (SSDT 109): (Handle, Class, Buffer*, Length, ReturnLength*).
+fn handle_query_information_thread(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.query_information_thread(
+        request.arg(0),
+        request.arg(1) as u32,
+        request.arg(2),
+        request.arg(3) as u32,
+        request.arg(4),
+    )
+}
+
+/// `NtSetInformationThread` (SSDT 110): (Handle, Class, Buffer*, Length).
+fn handle_set_information_thread(
+    request: &SysRequest,
+    services: &mut dyn SysServices,
+) -> NtStatus {
+    services.set_information_thread(request.arg(0), request.arg(1) as u32)
 }
 
 /// Commit #3: TrueType text rendering via ntfont (SSDT 111).

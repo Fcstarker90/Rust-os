@@ -759,6 +759,20 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
         serial::write_u64_dec(if error_code & 16 != 0 { 1 } else { 0 });
         serial::write_str("\n");
         if error_code & 4 != 0 {
+            // User-mode fault: report the faulting RIP/RSP and the active
+            // CR3 so the faulting instruction and page-table context are
+            // observable from serial without a debugger. The demand-pager
+            // hook (kernel) prints the PML4E/PDPTE/PDE/PTE walk and the
+            // VmRegionTable entry for CR2.
+            let rip = unsafe { *frame.add(17) };
+            let rsp = unsafe { *frame.add(20) };
+            serial::write_str("HAL #PF user rip=");
+            serial::write_u64_hex(rip);
+            serial::write_str(" rsp=");
+            serial::write_u64_hex(rsp);
+            serial::write_str(" cr3=");
+            serial::write_u64_hex(read_cr3());
+            serial::write_str("\n");
             // User-mode fault: dump the user stack top (return-address
             // chain identifies the faulting call site in compat guests).
             // Frame layout: qword 20 = user RSP (iretq frame member).
@@ -822,10 +836,13 @@ extern "C" fn nt_exception_dispatch_rust(frame: *const u64, vector: u64) -> bool
             }
             serial::write_str("\n");
         }
-        if error_code & 4 != 0 && error_code & 1 == 0 {
-            // M1/S6 demand paging: user non-present fault. Give the
+        if error_code & 4 != 0 {
+            // M1/S6 demand paging: any user-mode fault. Give the
             // installed pager first crack; handled -> iretq and
-            // retry the faulting instruction.
+            // retry the faulting instruction. The pager handles both
+            // non-present faults (map zeroed page) and protection
+            // violations (e.g. write to read-only committed page:
+            // make it writable via flip protection).
             let pager = unsafe { DEMAND_PAGER_HOOK };
             if let Some(p) = pager {
                 if p(cr2, error_code) {

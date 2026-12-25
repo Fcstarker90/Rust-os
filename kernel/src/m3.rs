@@ -420,13 +420,14 @@ pub fn format_system_perf_info(free_frames: u64, total_frames: u64) -> [u8; 344]
     // IdleProcessTime @ 0 (100-ns units; 1 tick = 10 ms = 100_000 * 100ns).
     let idle_100ns = IDLE_TICKS.load(Ordering::Relaxed).saturating_mul(100_000);
     buf[0..8].copy_from_slice(&idle_100ns.to_le_bytes());
-    // AvailablePages @ 80 (u32), CommittedPages @ 84 (u32), CommitLimit @ 88 (u32).
+    // AvailablePages @ 44, TotalCommittedPages @ 48, TotalCommitLimit @ 52
+    // (Wine winternl.h SYSTEM_PERFORMANCE_INFORMATION layout).
     let avail = free_frames.min(u32::MAX as u64) as u32;
     let committed = total_frames.saturating_sub(free_frames).min(u32::MAX as u64) as u32;
     let limit = total_frames.min(u32::MAX as u64) as u32;
-    buf[80..84].copy_from_slice(&avail.to_le_bytes());
-    buf[84..88].copy_from_slice(&committed.to_le_bytes());
-    buf[88..92].copy_from_slice(&limit.to_le_bytes());
+    buf[44..48].copy_from_slice(&avail.to_le_bytes());
+    buf[48..52].copy_from_slice(&committed.to_le_bytes());
+    buf[52..56].copy_from_slice(&limit.to_le_bytes());
     buf
 }
 

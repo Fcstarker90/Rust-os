@@ -92,6 +92,17 @@ typedef uint8_t            BOOLEAN;
 #define SSDT_QUERY_DIR_FILE     63
 #define SSDT_QUERY_FILE_ATTR    64
 #define SSDT_DEBUG_TRACE_STUB   73
+#define SSDT_CREATE_MUTANT      100
+#define SSDT_OPEN_MUTANT        101
+#define SSDT_RELEASE_MUTANT     102
+#define SSDT_QUERY_MUTANT       103
+#define SSDT_CREATE_SEMAPHORE   104
+#define SSDT_OPEN_SEMAPHORE     105
+#define SSDT_RELEASE_SEMAPHORE  106
+#define SSDT_QUERY_SEMAPHORE    107
+#define SSDT_DUPLICATE_OBJECT   108
+#define SSDT_QUERY_INFO_THREAD  109
+#define SSDT_SET_INFO_THREAD    110
 
 typedef struct _UNICODE_STRING {
     uint16_t Length;
@@ -532,14 +543,142 @@ NTSTATUS NtUnmapViewOfSection(HANDLE proc, void *base) {
 NTSTATUS ZwUnmapViewOfSection(HANDLE proc, void *base) {
     return NtUnmapViewOfSection(proc, base);
 }
+/* Commit #2/#3-fix: mutex/semaphore/duplicate/thread-info (SSDT 100..110). */
+NTSTATUS NtCreateMutant(HANDLE *out, uint32_t access, void *oa, uint32_t initial_owner) {
+    return (NTSTATUS)raw_syscall6(SSDT_CREATE_MUTANT, (uint64_t)out, access, (uint64_t)oa, initial_owner, 0, 0);
+}
+NTSTATUS ZwCreateMutant(HANDLE *out, uint32_t access, void *oa, uint32_t initial_owner) {
+    return NtCreateMutant(out, access, oa, initial_owner);
+}
+NTSTATUS NtOpenMutant(HANDLE *out, uint32_t access, void *oa) {
+    return (NTSTATUS)raw_syscall6(SSDT_OPEN_MUTANT, (uint64_t)out, access, (uint64_t)oa, 0, 0, 0);
+}
+NTSTATUS ZwOpenMutant(HANDLE *out, uint32_t access, void *oa) {
+    return NtOpenMutant(out, access, oa);
+}
+NTSTATUS NtReleaseMutant(HANDLE h, uint32_t *prev_count) {
+    return (NTSTATUS)raw_syscall6(SSDT_RELEASE_MUTANT, (uint64_t)h, (uint64_t)prev_count, 0, 0, 0, 0);
+}
+NTSTATUS ZwReleaseMutant(HANDLE h, uint32_t *prev_count) {
+    return NtReleaseMutant(h, prev_count);
+}
+NTSTATUS NtQueryMutant(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return (NTSTATUS)raw_syscall8(SSDT_QUERY_MUTANT, (uint64_t)h, cls, (uint64_t)buf, len, (uint64_t)retlen, 0, 0, 0);
+}
+NTSTATUS ZwQueryMutant(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return NtQueryMutant(h, cls, buf, len, retlen);
+}
+NTSTATUS NtCreateSemaphore(HANDLE *out, uint32_t access, void *oa, int32_t initial, int32_t maximum) {
+    volatile uint64_t mx = (uint64_t)(uint32_t)maximum;
+    volatile uint64_t init = (uint64_t)(uint32_t)initial;
+    return (NTSTATUS)raw_syscall8(SSDT_CREATE_SEMAPHORE, (uint64_t)out, access, (uint64_t)oa, init, mx, 0, 0, 0);
+}
+NTSTATUS ZwCreateSemaphore(HANDLE *out, uint32_t access, void *oa, int32_t initial, int32_t maximum) {
+    return NtCreateSemaphore(out, access, oa, initial, maximum);
+}
+NTSTATUS NtOpenSemaphore(HANDLE *out, uint32_t access, void *oa) {
+    return (NTSTATUS)raw_syscall6(SSDT_OPEN_SEMAPHORE, (uint64_t)out, access, (uint64_t)oa, 0, 0, 0);
+}
+NTSTATUS ZwOpenSemaphore(HANDLE *out, uint32_t access, void *oa) {
+    return NtOpenSemaphore(out, access, oa);
+}
+NTSTATUS NtReleaseSemaphore(HANDLE h, int32_t release_count, int32_t *prev_count) {
+    return (NTSTATUS)raw_syscall6(SSDT_RELEASE_SEMAPHORE, (uint64_t)h, (uint64_t)release_count, (uint64_t)prev_count, 0, 0, 0);
+}
+NTSTATUS ZwReleaseSemaphore(HANDLE h, int32_t release_count, int32_t *prev_count) {
+    return NtReleaseSemaphore(h, release_count, prev_count);
+}
+NTSTATUS NtQuerySemaphore(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return (NTSTATUS)raw_syscall8(SSDT_QUERY_SEMAPHORE, (uint64_t)h, cls, (uint64_t)buf, len, (uint64_t)retlen, 0, 0, 0);
+}
+NTSTATUS ZwQuerySemaphore(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return NtQuerySemaphore(h, cls, buf, len, retlen);
+}
+NTSTATUS NtDuplicateObject(HANDLE src_proc, HANDLE src, HANDLE tgt_proc, HANDLE *target,
+                           uint32_t access, uint32_t inherit, uint32_t options) {
+    return (NTSTATUS)raw_syscall8(SSDT_DUPLICATE_OBJECT, (uint64_t)src_proc, (uint64_t)src,
+                                  (uint64_t)tgt_proc, (uint64_t)target, access, inherit, options, 0);
+}
+NTSTATUS ZwDuplicateObject(HANDLE src_proc, HANDLE src, HANDLE tgt_proc, HANDLE *target,
+                           uint32_t access, uint32_t inherit, uint32_t options) {
+    return NtDuplicateObject(src_proc, src, tgt_proc, target, access, inherit, options);
+}
+NTSTATUS NtQueryInformationThread(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return (NTSTATUS)raw_syscall8(SSDT_QUERY_INFO_THREAD, (uint64_t)h, cls, (uint64_t)buf, len, (uint64_t)retlen, 0, 0, 0);
+}
+NTSTATUS ZwQueryInformationThread(HANDLE h, uint32_t cls, void *buf, uint32_t len, uint32_t *retlen) {
+    return NtQueryInformationThread(h, cls, buf, len, retlen);
+}
+NTSTATUS NtSetInformationThread(HANDLE h, uint32_t cls, void *buf, uint32_t len) {
+    return (NTSTATUS)raw_syscall6(SSDT_SET_INFO_THREAD, (uint64_t)h, cls, (uint64_t)buf, len, 0, 0);
+}
+NTSTATUS ZwSetInformationThread(HANDLE h, uint32_t cls, void *buf, uint32_t len) {
+    return NtSetInformationThread(h, cls, buf, len);
+}
+/* Named-pipe write-end registry: NtCreateNamedPipeFile creates the pair
+ * via SSDT_CREATE_PIPE; Wine kernelbase CreatePipe then opens the write
+ * end by name via NtOpenFile. Stash (name -> write handle) here. */
+typedef struct _PIPE_NAME_ENTRY { char name[96]; HANDLE write_h; int used; } PIPE_NAME_ENTRY;
+static PIPE_NAME_ENTRY g_pipe_names[8];
+static uint32_t pipe_oa_name_to_ansi(void *oa, char *out, uint32_t cap) {
+    if (!oa || cap < 2) return 0;
+    UNICODE_STRING *us = *(UNICODE_STRING **)((char *)oa + 16);
+    if (!us || !us->Buffer) return 0;
+    uint32_t chars = us->Length / 2;
+    if (chars >= cap) chars = cap - 1;
+    for (uint32_t i = 0; i < chars; i++) out[i] = (char)(us->Buffer[i] & 0x7F);
+    out[chars] = 0;
+    return chars;
+}
+static void pipe_stash_write(const char *name, HANDLE wh) {
+    if (!name || !name[0]) return;
+    for (uint32_t i = 0; i < 8; i++) {
+        if (g_pipe_names[i].used) {
+            uint32_t j = 0;
+            while (name[j] && g_pipe_names[i].name[j] == name[j]) j++;
+            if (name[j] == 0 && g_pipe_names[i].name[j] == 0) { g_pipe_names[i].write_h = wh; return; }
+        }
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!g_pipe_names[i].used) {
+            uint32_t j = 0;
+            while (name[j] && j < 95) { g_pipe_names[i].name[j] = name[j]; j++; }
+            g_pipe_names[i].name[j] = 0;
+            g_pipe_names[i].write_h = wh;
+            g_pipe_names[i].used = 1;
+            return;
+        }
+    }
+}
+static HANDLE pipe_lookup_write(const char *name) {
+    if (!name || !name[0]) return 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!g_pipe_names[i].used) continue;
+        uint32_t j = 0;
+        while (name[j] && g_pipe_names[i].name[j] == name[j]) j++;
+        if (name[j] == 0 && g_pipe_names[i].name[j] == 0) return g_pipe_names[i].write_h;
+    }
+    return 0;
+}
+NTSTATUS NtCreatePipe(HANDLE *read_pipe, HANDLE *write_pipe, void *oa, uint32_t size) {
+    (void)oa;
+    return (NTSTATUS)raw_syscall4(SSDT_CREATE_PIPE, (uint64_t)read_pipe, (uint64_t)write_pipe, size ? size : 4096, 0);
+}
+NTSTATUS ZwCreatePipe(HANDLE *read_pipe, HANDLE *write_pipe, void *oa, uint32_t size) {
+    return NtCreatePipe(read_pipe, write_pipe, oa, size);
+}
 NTSTATUS NtCreateNamedPipeFile(HANDLE *pipe_handle, uint32_t access, void *oa, IO_STATUS_BLOCK *iosb,
                                uint32_t share, uint32_t disp, uint32_t opts, uint32_t type,
                                uint32_t read_mode, uint32_t comp_mode, uint32_t max_inst,
                                uint32_t in_quota, uint32_t out_quota, int64_t *timeout) {
-    (void)access; (void)oa; (void)share; (void)disp; (void)opts; (void)type;
+    (void)access; (void)share; (void)disp; (void)opts; (void)type;
     (void)read_mode; (void)comp_mode; (void)max_inst; (void)out_quota; (void)timeout;
     HANDLE wh = 0;
     NTSTATUS st = (NTSTATUS)raw_syscall4(SSDT_CREATE_PIPE, (uint64_t)pipe_handle, (uint64_t)&wh, in_quota ? in_quota : 16384, 0);
+    if (st == STATUS_SUCCESS && wh) {
+        char nm[96];
+        if (pipe_oa_name_to_ansi(oa, nm, sizeof(nm))) pipe_stash_write(nm, wh);
+    }
     if (iosb) { iosb->Status = st; iosb->Information = 2; }
     return st;
 }
@@ -768,6 +907,19 @@ NTSTATUS NtOpenFile(
     uint32_t share_access,
     uint32_t open_options)
 {
+    /* Named-pipe write-end open (Wine kernelbase CreatePipe second half):
+     * return the write handle stashed by NtCreateNamedPipeFile. */
+    {
+        char nm[96];
+        if (pipe_oa_name_to_ansi(oa, nm, sizeof(nm))) {
+            HANDLE wh = pipe_lookup_write(nm);
+            if (wh) {
+                *file_handle = wh;
+                if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 1; }
+                return STATUS_SUCCESS;
+            }
+        }
+    }
     return NtCreateFile(file_handle, desired_access, oa, iosb, NULL, 0, share_access, 1 /* FILE_OPEN */, open_options, NULL, 0);
 }
 

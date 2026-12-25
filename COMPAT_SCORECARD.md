@@ -56,7 +56,8 @@ Built by `tools/build_winetest.py` from `.ref/wine-10.0/dlls/ntdll/tests/` API c
 | `sync` | **6** | 0 | 0 | `NtCreateEvent`..`NtOpenEvent` (SSDT `90..=95`), `CreateEventW`/`SetEvent`/`ResetEvent`/`WaitForSingleObject`/`CloseHandle` all pass |
 | `reg` | **2** | 0 | 0 | `LdrGetDllPath`/`RtlReleasePath`, `\Registry\Machine` & relative path normalization in `cm_open_key`, null-DACL in `cm_create_key`; `LoadLibraryA("advapi32.dll")` + `RegOpenKeyExW` + `RegCloseKey` pass |
 | `user32` | **8** | 0 | 0 | `RegisterClassW`, `CreateWindowExW(parent + child EDIT)`, `GetClientRect` (`NtUserCallHwndParam_GetWindowRects`), `PostMessageW`, `PeekMessageW`, `DestroyWindow(child + parent)` all pass |
-| **Total** | **66** | **0** | **0** | All 9 suites green under WHPX (`target/winetest-9suite-pass.log`, `overflow=0`, 0 shims) |
+| `user32_ext` | **11** | 0 | 0 | `SetWindowLongPtrW`/`GetWindowLongPtrW`/`CallWindowProcW`, `SetTimer`/`KillTimer`, `OpenClipboard`/`SetClipboardData`/`GetClipboardData` all pass |
+| **Total** | **126** | **0** | **0** | All 15 suites green under WHPX (`target/boot-serial.log` WINETEST-SUMMARY, `overflow=0`, 0 shims); verified 3/3 consecutive WHPX boots (`BUGCHECK: 0`, `PANIC: 0`, `overflow=0`) |
 
 ## Open-Source References (`.ref/`, Git-Ignored, `80.0 MiB` Total)
 

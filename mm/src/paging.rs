@@ -251,6 +251,37 @@ impl Mapper {
         Ok(())
     }
 
+    /// Raw 4-level walk for diagnostics: returns `[PML4E, PDPTE, PDE, PTE]`
+    /// entries exactly as stored (0 for a level that is not present or
+    /// beyond a huge leaf). Used by the kernel #PF path to print the
+    /// faulting page's table state.
+    pub fn walk<M: PhysMem>(&self, mem: &mut M, va: u64) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        if !is_canonical(va) {
+            return out;
+        }
+        let pml4e = mem.read_entry(self.root_phys + pml4_index(va) as u64 * 8);
+        out[0] = pml4e;
+        if pml4e & PTE_PRESENT == 0 {
+            return out;
+        }
+        let pdpt = pml4e & PTE_PHYS_MASK;
+        let pdpte = mem.read_entry(pdpt + pdpt_index(va) as u64 * 8);
+        out[1] = pdpte;
+        if pdpte & PTE_PRESENT == 0 || pdpte & PTE_HUGE != 0 {
+            return out;
+        }
+        let pd = pdpte & PTE_PHYS_MASK;
+        let pde = mem.read_entry(pd + pd_index(va) as u64 * 8);
+        out[2] = pde;
+        if pde & PTE_PRESENT == 0 || pde & PTE_HUGE != 0 {
+            return out;
+        }
+        let pt = pde & PTE_PHYS_MASK;
+        out[3] = mem.read_entry(pt + pt_index(va) as u64 * 8);
+        out
+    }
+
     /// Translate `va` through existing tables (handles 1 GiB / 2 MiB
     /// huge leaves if present). Returns (physical, leaf flags).
     pub fn translate<M: PhysMem>(&self, mem: &mut M, va: u64) -> Option<(u64, PageFlags)> {
@@ -514,5 +545,27 @@ mod tests {
             .unwrap();
         let (_p, flags) = mapper.translate(&mut mem, code_va).unwrap();
         assert!(flags.is_executable() && !flags.is_writable());
+    }
+
+    #[test]
+    fn walk_reports_levels_and_absent() {
+        let (mut mem, mapper, mut frames) = setup();
+        let mut alloc = || frames.next();
+        let uva = 0x0000_0000_0100_0000u64;
+        // Absent VA: all zero.
+        assert_eq!(mapper.walk(&mut mem, uva), [0; 4]);
+        mapper
+            .map(&mut mem, &mut alloc, uva, 0x80_0000, PageFlags::user_data())
+            .unwrap();
+        let w = mapper.walk(&mut mem, uva);
+        assert_ne!(w[0] & PTE_PRESENT, 0);
+        assert_ne!(w[1] & PTE_PRESENT, 0);
+        assert_ne!(w[2] & PTE_PRESENT, 0);
+        assert_eq!(w[3] & PTE_PHYS_MASK, 0x80_0000);
+        assert_eq!(PageFlags::from_entry(w[3]), PageFlags::user_data());
+        // Neighboring unmapped page in same PT: leaf 0, intermediates present.
+        let w2 = mapper.walk(&mut mem, uva + 0x1000);
+        assert_ne!(w2[0] & PTE_PRESENT, 0);
+        assert_eq!(w2[3], 0);
     }
 }
