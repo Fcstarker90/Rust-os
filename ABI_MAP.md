@@ -552,6 +552,20 @@ API (ob-backed AFD objects are future work, S15e).
 | 94 | `QUERY_EVENT` | `NtQueryEvent(handle, info_buf*, info_len, ret_len*)` → writes 8-byte `EVENT_BASIC_INFORMATION` |
 | 95 | `OPEN_EVENT` | `NtOpenEvent` → returns `STATUS_OBJECT_NAME_NOT_FOUND` (global named events pending) |
 | 96 | `DEVICE_IO_CONTROL_FILE` | `NtDeviceIoControlFile(handle, ioctl, in_buf*, in_len, out_buf*, out_len, out_info*)` → dispatches `\Device\Afd\Endpoint` (`0x7000..0x7100`) IOCTLs (`CREATE`/`BIND`/`LISTEN`/`CONNECT`/`SENDMSG`/`RECVMSG`/`GETSOCKNAME`/`GET_INFO`/`POLL`/`SHUTDOWN`) onto `net::afd` |
+| 100 | `NtCreateMutant` | `(ObjectAttributes*, DesiredAccess, InitialOwner, Name*) -> NtStatus` — M6: named/unnamed kernel mutex; owner count tracked on handle | `nt/`, `ntdll/` (+`ZwCreateMutant`) |
+| 101 | `NtOpenMutant` | `(ObjectAttributes*, DesiredAccess, Name*) -> NtStatus` — M6: open existing mutant by name | `nt/`, `ntdll/` |
+| 102 | `NtReleaseMutant` | `(Handle, PreviousCount*) -> NtStatus` — M6: release mutant ownership | `nt/`, `ntdll/` |
+| 103 | `NtQueryMutant` | `(Handle, MutantInformationClass, Buffer, Length, ReturnLength*) -> NtStatus` — M6: query mutant state | `nt/`, `ntdll/` |
+| 104 | `NtCreateSemaphore` | `(ObjectAttributes*, DesiredAccess, InitialCount, MaximumCount, Name*) -> NtStatus` — M6: named/unnamed semaphore | `nt/`, `ntdll/` |
+| 105 | `NtOpenSemaphore` | `(ObjectAttributes*, DesiredAccess, Name*) -> NtStatus` — M6: open existing semaphore | `nt/`, `ntdll/` |
+| 106 | `NtReleaseSemaphore` | `(Handle, ReleaseCount, PreviousCount*) -> NtStatus` — M6: release semaphore count | `nt/`, `ntdll/` |
+| 107 | `NtQuerySemaphore` | `(Handle, SemaphoreInformationClass, Buffer, Length, ReturnLength*) -> NtStatus` — M6: query semaphore state | `nt/`, `ntdll/` |
+| 108 | `NtDuplicateObject` | `(SourceProcessHandle, SourceHandle, TargetProcessHandle, TargetHandle*, DesiredAccess, HandleAttributes, Options) -> NtStatus` — M6: duplicate handle across processes | `nt/`, `ntdll/` |
+| 109 | `NtQueryInformationThread` | `(Handle, ThreadInformationClass, Buffer, Length, ReturnLength*) -> NtStatus` — M6: thread info class query | `nt/`, `ntdll/` |
+| 110 | `NtSetInformationThread` | `(Handle, ThreadInformationClass, Buffer, Length) -> NtStatus` — M6: thread info class set | `nt/`, `ntdll/` |
+| 111 | `NtGdiExtTextOutW` | `(Hwnd, X, Y, Flags, ClipRect*, Text*, Len, Advance*) -> NtStatus` — Commit #3 stub: TrueType text rendering via ntfont; returns `NOT_IMPLEMENTED` (framebuffer access in win32k/shell_ui, not nt crate) | `nt/` (stub), `ntdll/` |
+| 112 | `NtGdiGetTextMetricsW` | `(Hdc, TextMetrics*) -> NtStatus` — Commit #3 stub: text metrics query | `nt/` (stub), `ntdll/` |
+| 113 | `NtGdiGetTextExtentExW` | `(Hdc, String*, Len, MaxExtent, Fit*, Count*, Size*) -> NtStatus` — Commit #3 stub: text extent query | `nt/` (stub), `ntdll/` |
 
 ### Phase W2: `win32u.dll` Multi-HWND + GDI Expansion (`win32u_pe/win32u.c`, 2026-12-24)
 
