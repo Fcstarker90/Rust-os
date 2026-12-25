@@ -474,7 +474,7 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
-                // init_m3_gpui_smoke();  // M3: #GP at rip=0x0 during context_switch - pre-existing, debug next
+                // // init_m3_gpui_smoke();  // M3: #GP at rip=0x0 during context_switch - debug next  // M3: #GP at rip=0x0 during context_switch - pre-existing, debug next
                 init_stage3a_dll_test();
                 init_stage3b_wine_test();
                 init_stdhandle_test();
@@ -2222,7 +2222,9 @@ fn alloc_page_flags(protect: u32) -> mm::paging::PageFlags {
             mm::paging::PTE_PRESENT | mm::paging::PTE_WRITE | mm::paging::PTE_USER,
         ),
         PAGE_EXECUTE | PAGE_EXECUTE_READ => mm::paging::PageFlags::user_code(),
-        PAGE_READONLY => mm::paging::PageFlags::user_code(),
+        PAGE_READONLY => mm::paging::PageFlags(
+            mm::paging::PTE_PRESENT | mm::paging::PTE_USER | mm::paging::PTE_NX,
+        ),
         _ => mm::paging::PageFlags::user_data(),
     }
 }

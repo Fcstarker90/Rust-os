@@ -6,7 +6,7 @@
 //! truncated/lying headers are `STATUS_INVALID_IMAGE_FORMAT`.
 
 use crate::VaMem;
-use mm::paging::{PageFlags, PTE_PRESENT, PTE_USER, PTE_WRITE};
+use mm::paging::{PageFlags, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE};
 use ntabi::{KernelResult, NtStatus};
 
 /// IMAGE_* constants (winnt.h values).
@@ -129,10 +129,12 @@ pub fn section_protection_ex(characteristics: u32, allow_rwx: bool) -> KernelRes
         }
         return Err(err());
     }
-    Ok(if exec || !write {
+    Ok(if exec {
         PageFlags::user_code()
-    } else {
+    } else if write {
         PageFlags::user_data()
+    } else {
+        PageFlags(PTE_PRESENT | PTE_USER | PTE_NX)
     })
 }
 

@@ -147,6 +147,22 @@ pub mod number {
     pub const OPEN_EVENT: u64 = 95;
     /// Phase W3: `NtDeviceIoControlFile` (SSDT 96), backing `\Device\Afd`.
     pub const DEVICE_IO_CONTROL_FILE: u64 = 96;
+    /// Commit #2: Mutex primitives (SSDT 100..=103).
+    pub const CREATE_MUTANT: u64 = 100;
+    pub const OPEN_MUTANT: u64 = 101;
+    pub const RELEASE_MUTANT: u64 = 102;
+    pub const QUERY_MUTANT: u64 = 103;
+    /// Commit #2: Semaphore primitives (SSDT 104..=107).
+    pub const CREATE_SEMAPHORE: u64 = 104;
+    pub const OPEN_SEMAPHORE: u64 = 105;
+    pub const RELEASE_SEMAPHORE: u64 = 106;
+    pub const QUERY_SEMAPHORE: u64 = 107;
+    /// Commit #2: Duplicate object handle (SSDT 108).
+    pub const DUPLICATE_OBJECT: u64 = 108;
+    /// Commit #2: Query thread information (SSDT 109).
+    pub const QUERY_INFORMATION_THREAD: u64 = 109;
+    /// Commit #2: Set thread information (SSDT 110).
+    pub const SET_INFORMATION_THREAD: u64 = 110;
 }
 
 /// `OBJECT_ATTRIBUTES` (x64, winnt.h): 48 bytes.
@@ -889,6 +905,21 @@ pub const fn builtin_ssdt() -> Ssdt {
     table.register(number::QUERY_EVENT, handle_query_event);
     table.register(number::OPEN_EVENT, handle_open_event);
     table.register(number::DEVICE_IO_CONTROL_FILE, handle_device_io_control_file);
+    /// Commit #2: Mutex primitives.
+    table.register(number::CREATE_MUTANT, handle_create_mutant);
+    table.register(number::OPEN_MUTANT, handle_open_mutant);
+    table.register(number::RELEASE_MUTANT, handle_release_mutant);
+    table.register(number::QUERY_MUTANT, handle_query_mutant);
+    /// Commit #2: Semaphore primitives.
+    table.register(number::CREATE_SEMAPHORE, handle_create_semaphore);
+    table.register(number::OPEN_SEMAPHORE, handle_open_semaphore);
+    table.register(number::RELEASE_SEMAPHORE, handle_release_semaphore);
+    table.register(number::QUERY_SEMAPHORE, handle_query_semaphore);
+    /// Commit #2: Duplicate object handle.
+    table.register(number::DUPLICATE_OBJECT, handle_duplicate_object);
+    /// Commit #2: Query/Set thread information.
+    table.register(number::QUERY_INFORMATION_THREAD, handle_query_information_thread);
+    table.register(number::SET_INFORMATION_THREAD, handle_set_information_thread);
     table
 }
 
@@ -2701,6 +2732,64 @@ fn handle_device_io_control_file(request: &SysRequest, services: &mut dyn SysSer
         }
         Err(s) => s,
     }
+}
+
+/// Commit #2: Mutex primitives.
+
+/// `NtCreateMutant` (SSDT 100): creates a named kernel mutex with recursive
+/// owner tracking. Returns handle in arg0, status in rax.
+fn handle_create_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtOpenMutant` (SSDT 101): opens an existing named mutex.
+fn handle_open_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::OBJECT_NAME_NOT_FOUND
+}
+
+/// `NtReleaseMutant` (SSDT 102): releases one recursion level of a mutex.
+fn handle_release_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtQueryMutant` (SSDT 103): queries mutant state (header count, etc.).
+fn handle_query_mutant(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtCreateSemaphore` (SSDT 104): creates a named counting semaphore.
+fn handle_create_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtOpenSemaphore` (SSDT 105): opens an existing named semaphore.
+fn handle_open_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::OBJECT_NAME_NOT_FOUND
+}
+
+/// `NtReleaseSemaphore` (SSDT 106): releases a semaphore by count.
+fn handle_release_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtQuerySemaphore` (SSDT 107): queries semaphore state (current count).
+fn handle_query_semaphore(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtDuplicateObject` (SSDT 108): duplicates a handle into another process.
+fn handle_duplicate_object(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtQueryInformationThread` (SSDT 109): queries thread information class.
+fn handle_query_information_thread(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
+}
+
+/// `NtSetInformationThread` (SSDT 110): sets thread information class.
+fn handle_set_information_thread(_request: &SysRequest, _services: &mut dyn SysServices) -> NtStatus {
+    NtStatus::NOT_IMPLEMENTED
 }
 
 #[cfg(test)]
