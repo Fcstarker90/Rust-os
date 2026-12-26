@@ -7,6 +7,7 @@
 /rustyfiles-main/
 # Game data (copyrighted assets, staged into blk images at build time).
 /Grand-Theft-Auto-III/
+/GTA san andreas/
 
 __pycache__/
 /GTA-San-Andreas/

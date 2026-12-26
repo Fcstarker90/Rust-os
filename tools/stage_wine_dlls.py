@@ -79,6 +79,7 @@ CORE_DLLS = [
     "oleacc.dll",
     "rstrtmgr.dll",
     "uiautomationcore.dll",
+    "compstui.dll",
 ]
 
 

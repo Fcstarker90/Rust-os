@@ -25,6 +25,7 @@ requires --gta3-go (stages the GTA3GO.TXT gate marker).
 """
 import os
 import struct
+import subprocess
 import sys
 
 SECTOR = 512
@@ -531,7 +532,8 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
     wine_83_map = {
         "ucrtbase.dll": ("UCRTBASE", "DLL"),
         "msvcrt.dll": ("MSVCRT", "DLL"),
-        "ntdll.dll": ("NTDLL", "DLL"),
+        # ntdll.dll is built from ntdll_pe/ntdll.c (real native gateway),
+        # NOT a copy of msvcrt.dll — staged below via build_ntdll_dll().
         "kernelbase.dll": ("KERNBASE", "DLL"),
         "kernel32.dll": ("KERNEL32", "DLL"),
         "sechost.dll": ("SECHOST", "DLL"),
@@ -575,6 +577,17 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "wtsapi32.dll": ("WTSAPI32", "DLL"),
         "secur32.dll": ("SECUR32", "DLL"),
     }
+    # Build + stage native ntdll.dll from ntdll_pe/ntdll.c (real gateway,
+    # not the msvcrt.dll forwarder that cf8cc14 mistakenly staged).
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ntdll_sys32_dir = os.path.join(repo_root, "target", "stage3a", "system32")
+    ntdll_dll_built = os.path.join(ntdll_sys32_dir, "ntdll.dll")
+    if not os.path.isfile(ntdll_dll_built):
+        build_py = os.path.join(repo_root, "ntdll_pe", "build.py")
+        subprocess.check_call([sys.executable, build_py])
+    if os.path.isfile(ntdll_dll_built):
+        sys32_entries.append((name83("NTDLL", "DLL"), False, ntdll_dll_built, []))
+
     if os.path.isdir(wine_sys32):
         for fn, (stem, ext) in wine_83_map.items():
             fp = os.path.join(wine_sys32, fn)
