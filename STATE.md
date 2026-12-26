@@ -5,6 +5,11 @@ ABI contracts live in `ABI_MAP.md`; rules/commands in `AGENTS.md`.
 
 ## Phase W2 — `win32u.dll` Expansion & Async Close Fix (2026-12-24, WHPX)
 
+### 2026-12-26 — Commit #1b Recovery Gate (supersedes bba1705)
+- **Root cause of bba1705 failure**: the Wine import-union audit files under `target/wine_audit*/` were missing, so `ntdll_pe/build.py` produced a 229-export `ntdll.dll` instead of 544+; full-CRT Wine binaries then faulted at ring-3 entry and the boot tests were disabled instead of fixing the build.
+- **Fix**: added `tools/gen_wine_audit.py` to regenerate the union files from the 60 staged Wine 10.0 DLLs; rebuilt `ntdll.dll` (**559 exports** = 229 real + 330 traced stubs) and `win32u.dll` (**390 exports**); restored `init_stage3b_wine_test`/`init_stage3b_rust_test`/`init_w1_cli_tests`/`WINNET`/GTA3 calls from `012ee92` in `kernel/src/main.rs`; removed the duplicate explicit NTDLL staging in `tools/make_blk.py` (native DLLs stage via the `target/stage3a/system32` generic loop, as at `012ee92`); dropped `compstui.dll` from `tools/stage_wine_dlls.py` (file does not exist on disk). Kept from `cf8cc14`: `cm/src/hive.rs` `serialize_hive`, `init_cm_persistence`, `init_regpersist` (+ fixed its `is_ok()` logging bug), `/GTA san andreas/` in `.gitignore`.
+- **Verified (3/3 consecutive WHPX boots + 2-boot REG-PERSIST, all `overflow=0`, `BUGCHECK: 0`, `PANIC: 0`)**: `M1-PASS`, `M2-PASS`, `M3-PASS`, `STAGE3A-PASS`, `STAGE3B`/`STAGE3B-RUST` teardown ok, `WIN-HOST`/`WIN-WHO`/`WIN-CMD` ok, **`WINETEST-SUMMARY: total_pass=126 total_fail=0 total_skip=0`**, **`WIN-CLI-PASS`**, **`WIN-NET-PASS`**, `Boot#1 REGPERSIST-WRITE-OK` → `Boot#2 REG-PERSIST-PASS` (`PersistTest = 0x12345678 (OK)`, `PersistStr = "RustOS-OK" (OK)`), `SLINT: first frame presented`; PIL on HMP screendump: **1920×1080, 69.25% non-black pixels** (`target/compat_review/boot1b_desktop.ppm`). CI: host tests exit 0 (52 suites, 0 failed), kernel release exit 0, UEFI exit 0.
+
 ### 2026-12-25 — NOTEPAD-LIVE-PASS + win32u W2 dispatch fixes (this session)
 - **win32u_pe/win32u.c** — Full Wine 10.0 win32u dispatch re-implemented per reference audit:
   - `WIN_PROC_PARAMS` (72-byte struct, `_Static_assert` layout checks) + `resolve_winproc()`/`fill_win_proc_params()` mirroring Wine `get_winproc_params`/`fixup_ansi_dst`
