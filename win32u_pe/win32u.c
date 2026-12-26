@@ -1247,9 +1247,11 @@ HWND NtUserCreateWindowEx(
                 /* Wine WNDCLASS layout: cbWndExtra @wc+20 (u32), hInstance @wc+24 (u64). */
                 cb_extra = mem_read_le32(g_classes[i].wc + 20);
                 cls_hinst = mem_read_le64(g_classes[i].wc + 24);
+                w32_log3("CLM", hwnd, g_classes[i].atom, wndproc);
                 break;
             }
         }
+        w32_log3("CLM", hwnd, class_idx, wndproc);
     }
     /* Clamp cbWndExtra to our fixed extra[] window extra memory. */
     if (cb_extra > MAX_WIN_EXTRA) cb_extra = MAX_WIN_EXTRA;
@@ -1330,7 +1332,8 @@ HWND NtUserCreateWindowEx(
         int64_t ncr = call_wndproc(wndproc, hwnd, 0x0081 /* WM_NCCREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
         w32_log3("NCR", hwnd, (uint64_t)ncr, (uint64_t)is_child);
         if (ncr != 0 || is_child) {
-            call_wndproc(wndproc, hwnd, 0x0001 /* WM_CREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
+            int64_t wcr = call_wndproc(wndproc, hwnd, 0x0001 /* WM_CREATE */, 0, (int64_t)(uintptr_t)&cs, 0);
+            w32_log3("WCR", hwnd, (uint64_t)wcr, 0);
             call_wndproc(wndproc, hwnd, 0x0005 /* WM_SIZE */, 0,
                          (int64_t)(((uint32_t)eh << 16) | ((uint32_t)ew & 0xFFFFu)), 0);
         }
@@ -1567,7 +1570,18 @@ int64_t NtUserSetWindowLongPtr(HWND hwnd, int32_t idx, int64_t val, BOOL ansi) {
     uint64_t old = 0;
     if (!set_window_long_val(w, idx, 8, ansi ? 1 : 0, (uint64_t)val, &old))
         return 0;
+    if (idx == -4) w32_log3("SWL", hwnd, old, val);
     return (int64_t)old;
+}
+
+int64_t NtUserGetWindowLongPtr(HWND hwnd, int32_t idx, BOOL ansi) {
+    WND_ENTRY *w = find_wnd(hwnd);
+    if (!w) return 0;
+    uint64_t out = 0;
+    if (!get_window_long_val(w, idx, 8, ansi ? 1 : 0, &out))
+        return 0;
+    if (idx == -4) w32_log3("GWL", hwnd, out, 0);
+    return (int64_t)out;
 }
 
 /* Caret */

@@ -473,6 +473,8 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m1();
                 init_m8(info.kernel_load_base);
                 init_m9(info.kernel_load_base);
+                // Commit #2: overlay persisted registry hive from C:\RUSTOS.HIVE
+                init_cm_persistence();
                 init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
@@ -2584,6 +2586,27 @@ impl nt::ssdt::SysServices for KernelSysServices {
                     }
                 }
                 Ok(_) => ntabi::NtStatus::NOT_SUPPORTED,
+                Err(s) => s,
+            }
+        }
+    }
+
+    /// Commit #2: `NtFlushKey` (SSDT 114) — serialize the in-memory registry
+    /// tree to a regf hive and persist it to `C:\RUSTOS.HIVE` on the FAT32
+    /// volume. On subsequent boots, `init_cm_persistence` overlays the
+    /// persisted keys/values onto the default registry tree.
+    fn flush_key(&mut self, _handle: u64) -> ntabi::NtStatus {
+        // SAFETY: REGISTRY_TREE static; single-CPU syscall context.
+        unsafe {
+            let tree = &*core::ptr::addr_of!(REGISTRY_TREE);
+            let bytes = match cm::hive::serialize_hive(tree) {
+                Ok(b) => b,
+                Err(s) => return s,
+            };
+            match with_file_volume(&mut |vol, dev| {
+                vol.create_root_file(dev, "RUSTOS.HIVE", &bytes)
+            }) {
+                Ok(()) => ntabi::NtStatus::SUCCESS,
                 Err(s) => s,
             }
         }
@@ -13568,6 +13591,74 @@ struct HiveBuffer([u8; 16 * 1024]);
 
 static mut HIVE_BUF: HiveBuffer = HiveBuffer([0; 16 * 1024]);
 static mut REGISTRY_TREE: cm::RegistryTree = cm::RegistryTree::empty();
+
+/// Commit #2: overlay persisted registry hive from C:\RUSTOS.HIVE onto the
+/// default registry tree on boot. If the hive file does not exist, this is a
+/// no-op (first boot).
+fn init_cm_persistence() {
+    // SAFETY: single-CPU boot context; REGISTRY_TREE static.
+    unsafe {
+        let mut buf = [0u8; 16 * 1024];
+        let exists = with_file_volume(&mut |vol, dev| vol.stat(dev, "RUSTOS.HIVE")).is_ok();
+        if !exists {
+            return;
+        }
+        let n = match with_file_volume(&mut |vol, dev| {
+            vol.read_file(dev, "RUSTOS.HIVE", &mut buf)
+        }) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        if n == 0 {
+            return;
+        }
+        let mut tree = cm::RegistryTree::empty();
+        if cm::hive::parse_hive(&buf[..n], &mut tree).is_err() {
+            serial::write_str("CM: failed to parse persisted hive\n");
+            return;
+        }
+        // Overlay: copy all nodes/values from persisted tree into REGISTRY_TREE.
+        // Simple v1: overlay direct children of root.
+        for i in 1..tree.node_count {
+            let node = match tree.node(i) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let name = node.name.as_str();
+            if name.is_empty() {
+                continue; // skip root (already exists)
+            }
+            let name_buf = match cm::tree::NameBuf::from_str(name) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            // Check if the key exists as a direct child of root.
+            if let Some(child_idx) = REGISTRY_TREE.child_named(0, &name_buf) {
+                // Key exists; overlay its values.
+                if let Ok(target_node) = REGISTRY_TREE.node_mut(child_idx) {
+                    for v in node.values[..node.value_count].iter() {
+                        let vname = v.name.as_str();
+                        if vname.is_empty() {
+                            continue;
+                        }
+                        let vname_buf = match cm::tree::NameBuf::from_str(vname) {
+                            Ok(n) => n,
+                            Err(_) => continue,
+                        };
+                        let _ = target_node.set_value(
+                            vname_buf,
+                            v.ty,
+                            &v.data[..v.data_len],
+                        );
+                    }
+                }
+            }
+            // Keys not present in the default tree are created on demand
+            // by applications; skip in v1.
+        }
+        serial::write_str("CM: persisted hive overlaid from C:\\RUSTOS.HIVE\n");
+    }
+}
 /// NtOpenKey → NtQueryValueKey → NtSetValueKey → NtQueryValueKey →
 /// NtClose through the real SSDT dispatch, plus a missing-key negative.
 /// Identity-form address for a kernel pointer (probe-layer smoke):
@@ -22504,6 +22595,38 @@ fn init_desktop_slint() -> ! {
     // Flip to true only for deliberate present-cost profiling runs.
     const SLINT_CURSOR_TRACE: bool = false;
 
+    // Auto-launch NOTEPAD.EXE and REGEDIT.EXE for live GUI verification.
+    // spawn_wine_pe_async blocks until the app exits (context_switch),
+    // so NOTEPAD runs to completion before REGEDIT launches.
+    {
+        serial::write_str("AUTO: launching NOTEPAD.EXE\n");
+        match spawn_wine_pe_async("WINDOWS/SYSTEM32/NOTEPAD.EXE", "NOTEPAD.EXE C:\\HELLO.TXT") {
+            Ok((_h, pid)) => {
+                serial::write_str("AUTO: NOTEPAD started pid=");
+                serial::write_u64_dec(pid as u64);
+                serial::write_str("\n");
+            }
+            Err(st) => {
+                serial::write_str("AUTO: NOTEPAD launch failed: ");
+                serial::write_u64_hex(st.to_u32() as u64);
+                serial::write_str("\n");
+            }
+        }
+        serial::write_str("AUTO: launching REGEDIT.EXE\n");
+        match spawn_wine_pe_async("WINDOWS/SYSTEM32/REGEDIT.EXE", "REGEDIT.EXE") {
+            Ok((_h, pid)) => {
+                serial::write_str("AUTO: REGEDIT started pid=");
+                serial::write_u64_dec(pid as u64);
+                serial::write_str("\n");
+            }
+            Err(st) => {
+                serial::write_str("AUTO: REGEDIT launch failed: ");
+                serial::write_u64_hex(st.to_u32() as u64);
+                serial::write_str("\n");
+            }
+        }
+    }
+
     loop {
         let tick = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);
         shell_ui::set_time_ms(tick.wrapping_mul(10));
@@ -23325,6 +23448,55 @@ fn init_desktop_slint() -> ! {
             serial::write_str("\n");
             pending_cycles = 0;
             pending_dirty_px = 0;
+        }
+
+        // --- Serial (COM1) command handler: "RUN <path> [args]\n" ---
+        // Non-blocking read; accumulate bytes until '\n', then spawn the
+        // PE via spawn_wine_pe_async (zero shims, real Wine 10.0 DLLs).
+        {
+            let svc = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_SERVICES) };
+            while let Some(b) = hal::serial::try_read_byte() {
+                if b == b'\n' || b == b'\r' {
+                    if unsafe { SERIAL_CMD_LEN } > 0 {
+                        let len = unsafe { SERIAL_CMD_LEN };
+                        let cmd = unsafe {
+                            core::str::from_utf8(&SERIAL_CMD_BUF[..len])
+                                .unwrap_or("")
+                                .trim()
+                                .to_string()
+                        };
+                        unsafe { SERIAL_CMD_LEN = 0 };
+                        if !cmd.is_empty() {
+                            serial::write_str("SERIAL: RUN ");
+                            serial::write_str(&cmd);
+                            serial::write_str("\n");
+                            let parts: Vec<&str> = cmd.splitn(2, char::is_whitespace).collect();
+                            let path = parts[0];
+                            let path_bytes = path.as_bytes();
+                            match spawn_wine_pe_async(
+                                core::str::from_utf8(path_bytes).unwrap_or(""),
+                                &cmd,
+                            ) {
+                                Ok((_h, pid)) => {
+                                    serial::write_str("SERIAL: started pid=");
+                                    serial::write_u64_dec(pid as u64);
+                                    serial::write_str("\n");
+                                }
+                                Err(st) => {
+                                    serial::write_str("SERIAL: launch failed: ");
+                                    serial::write_u64_hex(st.to_u32() as u64);
+                                    serial::write_str("\n");
+                                }
+                            }
+                        }
+                    }
+                } else if unsafe { SERIAL_CMD_LEN < SERIAL_CMD_BUF.len() - 1 } {
+                    unsafe {
+                        SERIAL_CMD_BUF[SERIAL_CMD_LEN] = b;
+                        SERIAL_CMD_LEN += 1;
+                    }
+                }
+            }
         }
 
         // Process one command delivered by the Slint shell during the last
