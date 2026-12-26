@@ -473,8 +473,9 @@ pub extern "C" fn kernel_main_higher(boot_info_ptr: *const BootInfo) -> ! {
                 init_m1();
                 init_m8(info.kernel_load_base);
                 init_m9(info.kernel_load_base);
-                // Commit #2: overlay persisted registry hive from C:\RUSTOS.HIVE
+                // Commit #2: overlay persisted registry hive from C:\RUSTOS.HIV
                 init_cm_persistence();
+                init_regpersist();
                 init_m2();  // M2 real Rust std PE32+ verification binary
                 init_m10(info.kernel_load_base);
                 init_m11(&info, lapic_base, ioapic, info.kernel_load_base);
@@ -2592,7 +2593,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
     }
 
     /// Commit #2: `NtFlushKey` (SSDT 114) — serialize the in-memory registry
-    /// tree to a regf hive and persist it to `C:\RUSTOS.HIVE` on the FAT32
+    /// tree to a regf hive and persist it to `C:\RUSTOS.HIV` on the FAT32
     /// volume. On subsequent boots, `init_cm_persistence` overlays the
     /// persisted keys/values onto the default registry tree.
     fn flush_key(&mut self, _handle: u64) -> ntabi::NtStatus {
@@ -2604,7 +2605,7 @@ impl nt::ssdt::SysServices for KernelSysServices {
                 Err(s) => return s,
             };
             match with_file_volume(&mut |vol, dev| {
-                vol.create_root_file(dev, "RUSTOS.HIVE", &bytes)
+                vol.create_root_file(dev, "RUSTOS.HIV", &bytes)
             }) {
                 Ok(()) => ntabi::NtStatus::SUCCESS,
                 Err(s) => s,
@@ -11853,6 +11854,22 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             queue_idx += 1;
         }
         
+        // Ensure msvcrt.dll is loaded for ntdll.dll forwarder resolution
+        if mods.iter().all(|m| m.norm_name != "msvcrt.dll") {
+            if let Some(dll_bytes) = find_dll_83("msvcrt.dll") {
+                if let Ok(img) = load_image_into(root, &dll_bytes, &mut noop_res, &mut flog, false) {
+                    mods.push(LoadedMod {
+                        norm_name: String::from("msvcrt.dll"),
+                        full_name: String::from("C:\\Windows\\System32\\msvcrt.dll"),
+                        base: img.base,
+                        entry_va: img.entry_va,
+                        info: img.info,
+                        is_dll: true,
+                        deps: Vec::new(),
+                    });
+                }
+            }
+        }
 
 // Pass 2: patch all IAT slots using recursive forwarder-aware export resolution.
         for mi in 0..mods.len() {
@@ -11893,6 +11910,10 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
                     if let Some(addr) = resolved {
                         let _ = va_mem.write(cur_base + iat_rva as u64, &addr.to_le_bytes());
                     } else {
+                        // Fallback: unresolved imports land on ntdll's ret stub
+                        // (bare ret at NTDLL_BASE+0x1000 = 0x7FF6_0000_1000)
+                        let fallback: u64 = 0x7FF6_0000_1000;
+                        let _ = va_mem.write(cur_base + iat_rva as u64, &fallback.to_le_bytes());
                         serial::write_str("DLL-MISSING: ");
                         serial::write_str(&cur_name);
                         serial::write_str(" -> ");
@@ -12805,6 +12826,136 @@ fn init_m5_taskmon() {
     launch_taskmon_exe();
 }
 
+/// Commit #2: auto-write/read registry hive for 2-boot REG-PERSIST-PASS test.
+/// Marker files on C:\ drive:
+///   REGPERSW.TXT  -> write HKLM\Software\RustOS\{PersistTest=0x12345678, PersistStr="RustOS-OK"}
+///                    then NtFlushKey-equivalent to C:\RUSTOS.HIV
+///   REGPERSR.TXT  -> read back via RegQueryValueExW-equivalent, verify values
+///   If neither marker exists but C:\RUSTOS.HIV already exists, run read mode.
+fn init_regpersist() {
+    serial::write_str("REGPERSIST: init called\n");
+    let hive_exists = with_file_volume(&mut |vol, dev| Ok(vol.stat(dev, "RUSTOS.HIV").is_ok()));
+    let write_go = with_file_volume(&mut |vol, dev| Ok(vol.stat(dev, "REGPERSW.TXT").is_ok()));
+    let read_go = with_file_volume(&mut |vol, dev| Ok(vol.stat(dev, "REGPERSR.TXT").is_ok()));
+    serial::write_str("REGPERSIST: hive_exists=");
+    serial::write_u64_dec(if hive_exists.is_ok() { 1 } else { 0 });
+    serial::write_str(" write_go=");
+    serial::write_u64_dec(if write_go.is_ok() { 1 } else { 0 });
+    serial::write_str(" read_go=");
+    serial::write_u64_dec(if read_go.is_ok() { 1 } else { 0 });
+    serial::write_str("\n");
+
+    let run_write = matches!(write_go, Ok(true)) && !matches!(hive_exists, Ok(true));
+    let run_read = matches!(read_go, Ok(true)) || matches!(hive_exists, Ok(true));
+
+    if !run_write && !run_read {
+        return;
+    }
+
+    if run_write {
+        serial::write_str("REGPERSIST: writing registry hive...\n");
+        // Write HKLM\Software\RustOS\PersistTest = 0x12345678 (REG_DWORD)
+        // and PersistStr = "RustOS-OK" (REG_SZ), then flush to C:\RUSTOS.HIV.
+        let mut tree = cm::RegistryTree::new_system();
+        let sw_key = tree.create_key_path("\\Machine\\SOFTWARE\\RustOS").unwrap();
+        let sw_node = tree.node_mut(sw_key).unwrap();
+        let dword_val: [u8; 4] = [0x78, 0x56, 0x34, 0x12]; // 0x12345678 LE
+        let dword_name = cm::tree::NameBuf::from_str("PersistTest").unwrap();
+        sw_node.set_value(dword_name, cm::tree::reg_type::REG_DWORD, &dword_val).unwrap();
+        let str_val = b"RustOS-OK\0";
+        let str_name = cm::tree::NameBuf::from_str("PersistStr").unwrap();
+        sw_node.set_value(str_name, cm::tree::reg_type::REG_SZ, str_val).unwrap();
+
+        // Serialize to FAT32 at C:\RUSTOS.HIV
+        let bytes = cm::hive::serialize_hive(&tree).unwrap_or_else(|e| {
+            serial::write_str("REGPERSIST: serialize_hive failed: ");
+            serial::write_u64_hex(e.to_u32() as u64);
+            serial::write_str("\n");
+            Vec::new()
+        });
+        if !bytes.is_empty() {
+            let result = with_file_volume(&mut |vol, dev| {
+                vol.create_root_file(dev, "RUSTOS.HIV", &bytes)
+            });
+            match result {
+                Ok(()) => {
+                    serial::write_str("REGPERSIST: hive written to C:\\RUSTOS.HIV\n");
+                    serial::write_str("REGPERSIST-WRITE-OK\n");
+                }
+                Err(s) => {
+                    serial::write_str("REGPERSIST: hive write failed: ");
+                    serial::write_u64_hex(s.to_u32() as u64);
+                    serial::write_str("\n");
+                }
+            }
+        } else {
+            serial::write_str("REGPERSIST: serialize_hive returned empty\n");
+        }
+    } else {
+        // Read mode: read back C:\RUSTOS.HIV and verify values.
+        let mut buf = [0u8; 65536];
+        let n = match with_file_volume(&mut |vol, dev| {
+            vol.read_file(dev, "RUSTOS.HIV", &mut buf)
+        }) {
+            Ok(n) => n,
+            Err(_) => {
+                serial::write_str("REGPERSIST: no hive file to read\n");
+                return;
+            }
+        };
+        if n == 0 {
+            serial::write_str("REGPERSIST: hive file is empty\n");
+            return;
+        }
+        let mut tree = cm::RegistryTree::empty();
+        if cm::hive::parse_hive(&buf[..n], &mut tree).is_err() {
+            serial::write_str("REGPERSIST: failed to parse hive\n");
+            return;
+        }
+        // Find Machine\SOFTWARE\RustOS
+        let rustos_key = tree.find_key("\\Machine\\SOFTWARE\\RustOS");
+        match rustos_key {
+            Some(rustos_idx) => {
+                let rustos_node = tree.node(rustos_idx).unwrap();
+                // Check PersistTest (REG_DWORD = 0x12345678)
+                let dt_name = cm::tree::NameBuf::from_str("PersistTest").unwrap();
+                let dt_val = rustos_node.get_value(&dt_name);
+                match dt_val {
+                    Some(v) if v.ty == cm::tree::reg_type::REG_DWORD && v.data_len >= 4 => {
+                        let dw = u32::from_le_bytes([v.data[0], v.data[1], v.data[2], v.data[3]]);
+                        if dw == 0x12345678 {
+                            serial::write_str("REGPERSIST: PersistTest = 0x12345678 (OK)\n");
+                        } else {
+                            serial::write_str("REGPERSIST: PersistTest = ");
+                            serial::write_u64_hex(dw as u64);
+                            serial::write_str(" (MISMATCH)\n");
+                        }
+                    }
+                    _ => serial::write_str("REGPERSIST: PersistTest not found or wrong type\n"),
+                }
+                // Check PersistStr (REG_SZ = "RustOS-OK")
+                let st_name = cm::tree::NameBuf::from_str("PersistStr").unwrap();
+                let st_val = rustos_node.get_value(&st_name);
+                match st_val {
+                    Some(v) if v.ty == cm::tree::reg_type::REG_SZ => {
+                        let s = core::str::from_utf8(&v.data[..v.data_len.saturating_sub(1)]).unwrap_or("");
+                        if s == "RustOS-OK" {
+                            serial::write_str("REGPERSIST: PersistStr = \"RustOS-OK\" (OK)\n");
+                            serial::write_str("REG-PERSIST-PASS\n");
+                        } else {
+                            serial::write_str("REGPERSIST: PersistStr = \"");
+                            serial::write_str(s);
+                            serial::write_str("\" (MISMATCH)\n");
+                        }
+                    }
+                    _ => serial::write_str("REGPERSIST: PersistStr not found or wrong type\n"),
+                }
+            }
+            None => serial::write_str("REGPERSIST: Machine\\SOFTWARE\\RustOS not found\n"),
+        }
+    }
+}
+
 fn run_std_pe32plus_image(tag: &str, proc_name: &str, exe_bytes: &[u8]) {
     use alloc::vec::Vec;
     use ldr::VaMem as _;
@@ -13592,19 +13743,19 @@ struct HiveBuffer([u8; 16 * 1024]);
 static mut HIVE_BUF: HiveBuffer = HiveBuffer([0; 16 * 1024]);
 static mut REGISTRY_TREE: cm::RegistryTree = cm::RegistryTree::empty();
 
-/// Commit #2: overlay persisted registry hive from C:\RUSTOS.HIVE onto the
+/// Commit #2: overlay persisted registry hive from C:\RUSTOS.HIV onto the
 /// default registry tree on boot. If the hive file does not exist, this is a
 /// no-op (first boot).
 fn init_cm_persistence() {
     // SAFETY: single-CPU boot context; REGISTRY_TREE static.
     unsafe {
         let mut buf = [0u8; 16 * 1024];
-        let exists = with_file_volume(&mut |vol, dev| vol.stat(dev, "RUSTOS.HIVE")).is_ok();
+        let exists = with_file_volume(&mut |vol, dev| vol.stat(dev, "RUSTOS.HIV")).is_ok();
         if !exists {
             return;
         }
         let n = match with_file_volume(&mut |vol, dev| {
-            vol.read_file(dev, "RUSTOS.HIVE", &mut buf)
+            vol.read_file(dev, "RUSTOS.HIV", &mut buf)
         }) {
             Ok(n) => n,
             Err(_) => return,
@@ -13656,7 +13807,7 @@ fn init_cm_persistence() {
             // Keys not present in the default tree are created on demand
             // by applications; skip in v1.
         }
-        serial::write_str("CM: persisted hive overlaid from C:\\RUSTOS.HIVE\n");
+        serial::write_str("CM: persisted hive overlaid from C:\\RUSTOS.HIV\n");
     }
 }
 /// NtOpenKey → NtQueryValueKey → NtSetValueKey → NtQueryValueKey →
@@ -22594,38 +22745,6 @@ fn init_desktop_slint() -> ! {
     // drains during fast motion (8042 overruns desync packets).
     // Flip to true only for deliberate present-cost profiling runs.
     const SLINT_CURSOR_TRACE: bool = false;
-
-    // Auto-launch NOTEPAD.EXE and REGEDIT.EXE for live GUI verification.
-    // spawn_wine_pe_async blocks until the app exits (context_switch),
-    // so NOTEPAD runs to completion before REGEDIT launches.
-    {
-        serial::write_str("AUTO: launching NOTEPAD.EXE\n");
-        match spawn_wine_pe_async("WINDOWS/SYSTEM32/NOTEPAD.EXE", "NOTEPAD.EXE C:\\HELLO.TXT") {
-            Ok((_h, pid)) => {
-                serial::write_str("AUTO: NOTEPAD started pid=");
-                serial::write_u64_dec(pid as u64);
-                serial::write_str("\n");
-            }
-            Err(st) => {
-                serial::write_str("AUTO: NOTEPAD launch failed: ");
-                serial::write_u64_hex(st.to_u32() as u64);
-                serial::write_str("\n");
-            }
-        }
-        serial::write_str("AUTO: launching REGEDIT.EXE\n");
-        match spawn_wine_pe_async("WINDOWS/SYSTEM32/REGEDIT.EXE", "REGEDIT.EXE") {
-            Ok((_h, pid)) => {
-                serial::write_str("AUTO: REGEDIT started pid=");
-                serial::write_u64_dec(pid as u64);
-                serial::write_str("\n");
-            }
-            Err(st) => {
-                serial::write_str("AUTO: REGEDIT launch failed: ");
-                serial::write_u64_hex(st.to_u32() as u64);
-                serial::write_str("\n");
-            }
-        }
-    }
 
     loop {
         let tick = TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed);

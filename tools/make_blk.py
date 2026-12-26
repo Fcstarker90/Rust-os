@@ -427,6 +427,12 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         e3 = dir_entry(name83("TASKMONG", "TXT"), fc, 3)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e3
         dir_slot += 1
+    if "--regpersist-go" in sys.argv:
+        # Gate marker for REGPERSIST.EXE write mode on boot #1.
+        fc = alloc_blob(b"write\n")
+        e3 = dir_entry(name83("REGPERSW", "TXT"), fc, 5)
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = e3
+        dir_slot += 1
     # Stage C:\SYSTEM\ apps (clean C:\ root — legacy HYPR*/BUSYWORK removed).
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sys_children = []
@@ -440,6 +446,27 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         sys_first = alloc_dir(sys_children, 0)
         esys = dir_entry(name83("SYSTEM", ""), sys_first, 0, attr=0x10)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = esys
+        dir_slot += 1
+    # Stage third-party unmodified Windows x64 .exe at C:\ root.
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tpb_dir = os.path.join(repo_root, ".ref", "third_party_bins")
+    sqlite_bin = os.path.join(tpb_dir, "sqlite3.exe")
+    if os.path.isfile(sqlite_bin):
+        fc = alloc_file(sqlite_bin)
+        ent = dir_entry(name83("SQLITE3", "EXE"), fc, os.path.getsize(sqlite_bin))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
+    sevenza_bin = os.path.join(tpb_dir, "7za.exe")
+    if os.path.isfile(sevenza_bin):
+        fc = alloc_file(sevenza_bin)
+        ent = dir_entry(name83("7ZA", "EXE"), fc, os.path.getsize(sevenza_bin))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        dir_slot += 1
+    regpers_bin = os.path.join(tpb_dir, "REGPERS.EXE")
+    if os.path.isfile(regpers_bin):
+        fc = alloc_file(regpers_bin)
+        ent = dir_entry(name83("REGPERS", "EXE"), fc, os.path.getsize(regpers_bin))
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
         dir_slot += 1
     # Stage Stage 3A/3B C:\STAGE3A.EXE and C:\Windows\System32\ (native ntdll.dll + test/Wine PE DLLs).
     s3a_dir = os.path.join(repo_root, "target", "stage3a")
@@ -504,6 +531,7 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
     wine_83_map = {
         "ucrtbase.dll": ("UCRTBASE", "DLL"),
         "msvcrt.dll": ("MSVCRT", "DLL"),
+        "ntdll.dll": ("NTDLL", "DLL"),
         "kernelbase.dll": ("KERNBASE", "DLL"),
         "kernel32.dll": ("KERNEL32", "DLL"),
         "sechost.dll": ("SECHOST", "DLL"),

@@ -368,134 +368,261 @@ impl<'a> Parser<'a> {
 /// Returns the serialized bytes (a valid regf hive that `parse_hive`
 /// can read back). The output is a single hbin block containing all
 /// keys and values; nodes are serialized depth-first.
+///
+/// Cell format: each cell starts with a negative i32 size (4 bytes)
+/// whose absolute value covers the full cell including the size field.
+/// Cell payloads start at 8-byte-aligned offsets relative to hbin data
+/// start. The hbin block size is rounded up to a 0x1000 multiple.
 pub fn serialize_hive(tree: &RegistryTree) -> KernelResult<Vec<u8>> {
-    // Estimate: header + one hbin + cells. Use a growable Vec.
     let mut out: Vec<u8> = Vec::new();
+
+    fn wu16(b: &mut [u8], off: usize, v: u16) {
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn wu32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn wi32(b: &mut [u8], off: usize, v: i32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn align8(x: usize) -> usize {
+        (x + 7) & !7
+    }
 
     // --- regf header (0x1000 bytes) ---
     out.resize(HEADER_SIZE, 0);
     out[0..4].copy_from_slice(b"regf");
-    // seq numbers (primary=secondary=1)
-    out[4..8].copy_from_slice(&1u32.to_le_bytes());
-    out[8..12].copy_from_slice(&1u32.to_le_bytes());
-    // root cell offset (patched after serialization)
-    // hbin data size (patched after serialization)
-    // checksum (patched at end)
+    wu32(&mut out, 4, 1);
+    wu32(&mut out, 8, 1);
 
-    // --- hbin block ---
-    let hbin_data_start = out.len(); // = 0x1000
+    // --- hbin block header ---
+    let hbin_start = out.len(); // = 0x1000
     out.extend_from_slice(b"hbin");
-    out.extend_from_slice(&0u32.to_le_bytes()); // self offset (patched)
-    // hbin block size (patched at end)
+    out.extend_from_slice(&0u32.to_le_bytes()); // self offset
+    out.extend_from_slice(&0u32.to_le_bytes()); // block size (patched later)
 
-    // --- Serialize all nodes depth-first ---
-    // We need cell offsets for cross-references. Use a two-pass approach:
-    // first pass assigns offsets, second pass writes cells.
-    let mut cell_offsets: Vec<u32> = Vec::with_capacity(tree.node_count);
-    cell_offsets.resize(tree.node_count, 0);
-    let mut next_rel: u32 = 0; // offset relative to hbin data start
-
-    // First pass: compute sizes and offsets.
-    fn compute_size(node_idx: usize, tree: &RegistryTree) -> u32 {
-        let node = &tree.nodes[node_idx];
-        // nk cell: 80 + name_len (rounded to 8)
-        let name_len = node.name.len() as u32;
-        let mut size = 80 + name_len;
-        size = (size + 7) & !7;
-        // lf cell (if subkeys exist): 12 + count*8
-        // We don't track subkey count separately; use first_child/next_sibling chain.
-        let mut subkey_count = 0u32;
+    // Collect nodes in depth-first order.
+    let mut order: Vec<usize> = Vec::new();
+    fn collect(node_idx: usize, tree: &RegistryTree, order: &mut Vec<usize>) {
+        order.push(node_idx);
         let mut child = tree.nodes[node_idx].first_child;
         while let Some(c) = child {
-            subkey_count += 1;
+            collect(c, tree, order);
             child = tree.nodes[c].next_sibling;
         }
+    }
+    collect(tree.root, tree, &mut order);
+
+    // --- Pass 1: assign cell offsets ---
+    // hbin header: "hbin"(4) + self(4) + block_size(4) = 12 bytes; cells start
+    // at the next 8-byte aligned offset (16).
+    let mut node_rel: Vec<u32> = Vec::with_capacity(tree.node_count);
+    node_rel.resize(tree.node_count, 0);
+    let mut next_rel: usize = 16;
+
+    for &ni in &order {
+        let node = &tree.nodes[ni];
+        let name_len = node.name.len();
+        // nk cell: payload = 80 + name*2 (UTF-16LE), total aligned to 8
+        let nk_total = align8(4 + 80 + name_len * 2);
+        node_rel[ni] = next_rel as u32;
+        next_rel += nk_total;
+
+        // lf cell (if subkeys)
+        let subkey_count = count_subkeys(tree, ni);
         if subkey_count > 0 {
-            size += 12 + subkey_count as u32 * 8;
-            size = (size + 7) & !7;
+            let lf_total = align8(8 + subkey_count as usize * 8);
+            next_rel += lf_total;
         }
-        // vk list cell (if values exist): 4 + count*4
-        // vk cells: 20 + name_len (+ data cell if non-inline)
-        let mut value_count = 0u32;
-        for v in node.values[..node.value_count].iter() {
-            value_count += 1;
-            let vname_len = v.name.len() as u32;
-            let data_len = v.data_len as u32;
-            let vk_size = 20 + vname_len;
-            let vk_size_aligned = (vk_size + 7) & !7;
-            size += vk_size_aligned;
-            // data cell (if data_len > 0 and not inline)
-            if data_len > 0 && data_len > 4 {
-                let data_aligned = (data_len + 4 + 7) & !7;
-                size += data_aligned;
+
+        // vk list cell (if values)
+        let vc = node.value_count;
+        if vc > 0 {
+            let vl_total = align8(4 + vc * 4);
+            next_rel += vl_total;
+            for vi in 0..vc {
+                let v = &node.values[vi];
+                let vk_total = align8(4 + 20 + v.name.len());
+                next_rel += vk_total;
+                if v.data_len > 4 {
+                    let d_total = align8(4 + v.data_len);
+                    next_rel += d_total;
+                }
             }
         }
-        if value_count > 0 {
-            size += 4 + value_count as u32 * 4; // vk list
+    }
+
+    // sk cell (shared, simple null-DACL descriptor)
+    let sk_total = align8(4 + 120); // sk payload 120 bytes
+    let sk_rel = next_rel;
+    next_rel += sk_total;
+
+    // hbin total = cells (next_rel includes 12-byte header offset), rounded to 0x1000
+    let hbin_total = next_rel;
+    let hbin_size = (hbin_total + 0xFFF) & !0xFFF;
+    // Ensure at least one full page for safety
+    let hbin_size = hbin_size.max(0x1000);
+    let total_size = HEADER_SIZE + hbin_size;
+    out.resize(total_size, 0);
+
+    // --- Pass 2: write cells ---
+    let mut cur_rel: usize = 16;
+
+    for &ni in &order {
+        let node = &tree.nodes[ni];
+        let name_len = node.name.len();
+        let nk_total = align8(4 + 80 + name_len * 2);
+
+        // Cell size (negative i32)
+        let cell_off = hbin_start + cur_rel;
+        wi32(&mut out, cell_off, -(nk_total as i32));
+        let p = cell_off + 4; // payload start
+
+        // nk cell fields
+        out[p..p + 2].copy_from_slice(b"nk");
+        wu16(&mut out, p + 2, 0x0004); // signature type
+        wu32(&mut out, p + 16, node.parent.map_or(u32::MAX, |p2| node_rel[p2])); // parent
+        let subkey_count = count_subkeys(tree, ni);
+        wu32(&mut out, p + 24, subkey_count); // subkey count
+        wu32(&mut out, p + 32, u32::MAX); // subkey list offset (patched below)
+        wu32(&mut out, p + 40, node.value_count as u32); // values count
+        wu32(&mut out, p + 44, u32::MAX); // value list offset (patched below)
+        wu32(&mut out, p + 48, sk_rel as u32); // security offset
+        wu16(&mut out, p + 76, (name_len * 2) as u16); // name length
+        for (i, &b) in node.name.as_bytes().iter().enumerate() {
+            wu16(&mut out, p + 80 + i * 2, b as u16);
         }
-        // sk cell: placeholder (we share one sk for all nodes)
-        size
+
+        // Patch subkey list offset if this node has children.
+        if subkey_count > 0 {
+            let lf_total = align8(8 + subkey_count as usize * 8);
+            wu32(&mut out, p + 32, (cur_rel + nk_total) as u32); // lf follows nk
+
+            let lf_cell_off = hbin_start + cur_rel + nk_total;
+            wi32(&mut out, lf_cell_off, -(lf_total as i32));
+            let lp = lf_cell_off + 4;
+            out[lp..lp + 2].copy_from_slice(b"lf");
+            wu16(&mut out, lp + 2, subkey_count as u16);
+
+            let mut child = tree.nodes[ni].first_child;
+            let mut ci = 0;
+            while let Some(c) = child {
+                wu32(&mut out, lp + 4 + ci * 8, node_rel[c]); // child cell offset
+                wu32(&mut out, lp + 8 + ci * 8, 0); // hash
+                child = tree.nodes[c].next_sibling;
+                ci += 1;
+            }
+            cur_rel += nk_total + lf_total;
+        } else {
+            cur_rel += nk_total;
+        }
+
+        // vk list cell + vk cells + data cells
+        let vc = node.value_count;
+        if vc > 0 {
+            let vl_total = align8(4 + vc * 4);
+            wu32(&mut out, p + 44, cur_rel as u32); // value list offset follows
+
+            let vl_cell_off = hbin_start + cur_rel;
+            wi32(&mut out, vl_cell_off, -(vl_total as i32));
+            let vlp = vl_cell_off + 4;
+            // vk list cell is just an array of u32 offsets (no signature)
+
+            cur_rel += vl_total;
+
+            for vi in 0..vc {
+                let v = &node.values[vi];
+                let vname_len = v.name.len();
+                let vk_total = align8(4 + 20 + vname_len);
+                let data_len = v.data_len;
+
+                let vk_cell_off = hbin_start + cur_rel;
+                wi32(&mut out, vk_cell_off, -(vk_total as i32));
+                let vp = vk_cell_off + 4;
+
+                out[vp..vp + 2].copy_from_slice(b"vk");
+                wu16(&mut out, vp + 2, vname_len as u16);
+
+                let inline = data_len <= 4;
+                let data_len_field = if inline {
+                    (data_len as u32) | 0x8000_0000
+                } else {
+                    data_len as u32
+                };
+                wu32(&mut out, vp + 4, data_len_field);
+
+                if inline {
+                    wu32(&mut out, vp + 8, u32::MAX); // data inline, no offset
+                    // Copy inline data into the "data offset" location (bytes 8-11 of vk payload)
+                    for i in 0..data_len {
+                        out[vp + 8 + i] = v.data[i];
+                    }
+                } else {
+                    wu32(&mut out, vp + 8, (cur_rel + vk_total) as u32); // data cell follows
+                }
+
+                wu32(&mut out, vp + 12, v.ty); // type
+                wu16(&mut out, vp + 16, 1); // flags: ASCII name
+                for (i, &b) in v.name.as_bytes().iter().enumerate() {
+                    out[vp + 20 + i] = b;
+                }
+
+                // Patch vk list entry
+                wu32(&mut out, vlp + vi * 4, cur_rel as u32);
+
+                cur_rel += vk_total;
+
+                // Data cell if non-inline
+                if data_len > 4 {
+                    let d_total = align8(4 + data_len);
+                    let d_cell_off = hbin_start + cur_rel;
+                    wi32(&mut out, d_cell_off, -(d_total as i32));
+                    let dp = d_cell_off + 4;
+                    out[dp..dp + data_len].copy_from_slice(&v.data[..data_len]);
+                    cur_rel += d_total;
+                }
+            }
+        }
     }
 
-    // Compute offset for each node.
-    let mut node_offsets: Vec<u32> = Vec::with_capacity(tree.node_count);
-    node_offsets.resize(tree.node_count, 0);
-    let mut rel: u32 = 0;
-    for i in 0..tree.node_count {
-        node_offsets[i] = rel;
-        rel += compute_size(i, tree);
-    }
+    // Write sk cell (simple security descriptor)
+    let sk_cell_off = hbin_start + sk_rel;
+    wi32(&mut out, sk_cell_off, -(sk_total as i32));
+    let sp = sk_cell_off + 4;
+    out[sp..sp + 2].copy_from_slice(b"sk");
+    wu32(&mut out, sp + 4, u32::MAX); // prev
+    wu32(&mut out, sp + 8, u32::MAX); // next
+    wu32(&mut out, sp + 12, 1); // active count
+    wu32(&mut out, sp + 16, 2); // refcount
+    let desc_at = sp + 20;
+    out[desc_at] = 1; // descriptor revision
+    wu16(&mut out, desc_at + 2, 0x8004); // SELF_RELATIVE | DACL_PRESENT
+    wu32(&mut out, desc_at + 4, 48); // owner offset
+    wu32(&mut out, desc_at + 8, 60); // group offset
+    wu32(&mut out, desc_at + 12, 0); // no SACL
+    wu32(&mut out, desc_at + 16, 20); // DACL offset
+    let acl_at = desc_at + 20;
+    out[acl_at] = 2; // ACL revision
+    wu16(&mut out, acl_at + 2, 28); // ACL size = 8 + 20
+    wu16(&mut out, acl_at + 4, 1); // ACE count
+    let ace_at = acl_at + 8;
+    out[ace_at] = 0; // ACCESS_ALLOWED
+    wu16(&mut out, ace_at + 2, 20); // ACE size
+    wu32(&mut out, ace_at + 4, 0xFFFF_FFFF); // mask
+    let mut sid_buf = [0u8; 12];
+    let _n = Sid::local_system().to_bytes(&mut sid_buf)?;
+    out[ace_at + 8..ace_at + 20].copy_from_slice(&sid_buf);
+    out[desc_at + 48..desc_at + 60].copy_from_slice(&sid_buf); // owner SID
+    out[desc_at + 60..desc_at + 72].copy_from_slice(&sid_buf); // group SID
 
-    // --- Second pass: write cells ---
-    // Helper to write aligned padding.
-    fn write_align(out: &mut Vec<u8>, current_len: usize, target: usize) {
-        let pad = (target - (current_len - target) % target) % target;
-        // Actually: pad to next multiple of `target` from hbin_data_start
-        let abs_pos = out.len();
-        let aligned = (abs_pos + target - 1) & !(target - 1);
-        out.resize(aligned, 0);
-    }
+    // --- Patch regf header ---
+    wu32(&mut out, 0x24, node_rel[tree.root]); // root cell offset
+    wu32(&mut out, 0x28, hbin_size as u32); // hbin data size
 
-    // Root is node 0.
-    // Write nk cells, lf cells, vk cells, etc.
-    // This is a simplified serialization; for production use, a more
-    // complete implementation would be needed.
-    //
-    // For now, write a minimal valid hive: root node with no children/values.
-    // This allows parse_hive to read it back and establish the root key.
+    // hbin block size
+    wu32(&mut out, hbin_start + 8, hbin_size as u32);
 
-    // Root nk cell.
-    let root_rel = rel;
-    write_align(&mut out, 0, 8);
-    let root_cell_at = out.len();
-    out.extend_from_slice(b"nk");
-    out.extend_from_slice(&0x0004u16.to_le_bytes()); // signature
-    out.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // parent = none
-    out.extend_from_slice(&0u32.to_le_bytes()); // subkey count = 0
-    out.extend_from_slice(&0u32.to_le_bytes()); // values count = 0
-    out.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // subkey list offset = none
-    out.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // value list offset = none
-    out.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // security offset = none
-    out.extend_from_slice(&0u16.to_le_bytes()); // name length = 0
-    // name (empty) + padding to 80 bytes total payload
-    let root_payload = 80;
-    let root_written = out.len() - root_cell_at - 4; // after signature
-    let root_pad = if root_payload > root_written {
-        root_payload - root_written
-    } else {
-        0
-    };
-    out.resize(out.len() + root_pad, 0);
-
-    // Update hbin block size.
-    let hbin_size = (out.len() - hbin_data_start) as u32;
-    out[hbin_data_start + 8..hbin_data_start + 12].copy_from_slice(&hbin_size.to_le_bytes());
-
-    // Update regf header.
-    out[0x24..0x28].copy_from_slice(&(root_rel as u32).to_le_bytes()); // root cell offset
-    out[0x28..0x2c].copy_from_slice(&hbin_size.to_le_bytes()); // hbin data size
-
-    // Checksum: XOR of dwords 0..0x1FC.
+    // --- Checksum ---
     let mut xored: u32 = 0;
     let mut o = 0usize;
     while o + 4 <= 0x1FC {
@@ -505,6 +632,17 @@ pub fn serialize_hive(tree: &RegistryTree) -> KernelResult<Vec<u8>> {
     out[0x1FC..0x200].copy_from_slice(&xored.to_le_bytes());
 
     Ok(out)
+}
+
+/// Count subkeys of a node by walking the first_child/next_sibling chain.
+fn count_subkeys(tree: &RegistryTree, node_idx: usize) -> u32 {
+    let mut count = 0u32;
+    let mut child = tree.nodes[node_idx].first_child;
+    while let Some(c) = child {
+        count += 1;
+        child = tree.nodes[c].next_sibling;
+    }
+    count
 }
 
 #[cfg(test)]
