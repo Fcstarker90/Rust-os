@@ -447,20 +447,22 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         esys = dir_entry(name83("SYSTEM", ""), sys_first, 0, attr=0x10)
         img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = esys
         dir_slot += 1
-    # Stage third-party unmodified Windows x64 .exe at C:\ root.
+    # Stage third-party unmodified Windows x64 .exe under C:\TOOLS\
+    # (optional: only when .ref/third_party_bins/ exists, so clean CI
+    # checkouts without .ref/ still build the standard image).
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     tpb_dir = os.path.join(repo_root, ".ref", "third_party_bins")
+    tools_children = []
     sqlite_bin = os.path.join(tpb_dir, "sqlite3.exe")
     if os.path.isfile(sqlite_bin):
-        fc = alloc_file(sqlite_bin)
-        ent = dir_entry(name83("SQLITE3", "EXE"), fc, os.path.getsize(sqlite_bin))
-        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
-        dir_slot += 1
+        tools_children.append((name83("SQLITE3", "EXE"), False, sqlite_bin, []))
     sevenza_bin = os.path.join(tpb_dir, "7za.exe")
     if os.path.isfile(sevenza_bin):
-        fc = alloc_file(sevenza_bin)
-        ent = dir_entry(name83("7ZA", "EXE"), fc, os.path.getsize(sevenza_bin))
-        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = ent
+        tools_children.append((name83("7ZA", "EXE"), False, sevenza_bin, []))
+    if tools_children:
+        tools_first = alloc_dir(tools_children, 0)
+        etools = dir_entry(name83("TOOLS", ""), tools_first, 0, attr=0x10)
+        img[root_off + dir_slot * 32:root_off + (dir_slot + 1) * 32] = etools
         dir_slot += 1
     regpers_bin = os.path.join(tpb_dir, "REGPERS.EXE")
     if os.path.isfile(regpers_bin):
@@ -540,6 +542,8 @@ def write_image(path, gta3_dir=None, go_marker=False, size_mib=None, spc=None):
         "crypt32.dll": ("CRYPT32", "DLL"),
         "rpcrt4.dll": ("RPCRT4", "DLL"),
         "combase.dll": ("COMBASE", "DLL"),
+        "coml2.dll": ("COML2", "DLL"),
+        "compstui.dll": ("COMPSTUI", "DLL"),
         "comctl32.dll": ("COMCTL32", "DLL"),
         "ole32.dll": ("OLE32", "DLL"),
         "oleaut32.dll": ("OLEAUT32", "DLL"),

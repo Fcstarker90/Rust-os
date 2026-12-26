@@ -11648,6 +11648,12 @@ fn init_w1_cli_tests() {
     serial::write_str("WIN-CLI-PASS: unmodified Wine 10.0 hostname/whoami/cmd verified (0 shims)\n");
 }
 
+// Commit #2 (deferred): third-party `C:\TOOLS\SQLITE3.EXE` / `7ZA.EXE`
+// are staged by tools/make_blk.py but not yet launched at boot. Both load
+// fully on the 559-export ntdll.dll (0 missing DLLs); remaining runtime
+// blockers are documented in STATE.md (sqlite MSVC-CRT argv assertion,
+// 7za Error #57 + RtlRaiseException). Re-enable here once those land.
+
 fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -11779,8 +11785,12 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             }
         };
         drop(exe_bytes);
+        // Module name for the PEB Ldr list must be the bare exe name
+        // (first token of the command line), not the full command line:
+        // runtime LdrGetDllHandle/LdrLoadDll seeding matches on it.
+        let exe_mod_name: &str = proc_norm.split_whitespace().next().unwrap_or(proc_norm);
         mods.push(LoadedMod {
-            norm_name: String::from(proc_norm),
+            norm_name: String::from(exe_mod_name),
             full_name: {
                 let mut s = String::from("C:\\");
                 s.push_str(fat_path);
@@ -11970,7 +11980,7 @@ fn run_real_pe_dll_process(tag: &str, fat_path: &str, proc_norm: &str) {
             blen
         };
         let cwd_len = put_w(0x00, "C:\\", &mut va_mem);
-        let img_len = put_w(0x40, proc_norm, &mut va_mem);
+        let img_len = put_w(0x40, exe_mod_name, &mut va_mem);
         let cmd_len = put_w(0x100, proc_norm, &mut va_mem);
         let _ = va_mem.write(params_va + 0x38, &cwd_len.to_le_bytes());
         let _ = va_mem.write(params_va + 0x3A, &(cwd_len + 2).to_le_bytes());

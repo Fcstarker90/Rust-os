@@ -1518,6 +1518,45 @@ void RtlReleaseSRWLockShared(RTL_SRWLOCK *lock) {
     RtlReleaseSRWLockExclusive(lock);
 }
 
+/* Wine kernel32 forwards TryAcquireSRWLockExclusive to this export. */
+BOOLEAN RtlTryAcquireSRWLockExclusive(RTL_SRWLOCK *lock) {
+    if (!lock) return 0;
+    return __sync_bool_compare_and_swap(&lock->Ptr, 0, 1) ? 1 : 0;
+}
+
+BOOLEAN RtlTryAcquireSRWLockShared(RTL_SRWLOCK *lock) {
+    if (!lock) return 0;
+    return __sync_bool_compare_and_swap(&lock->Ptr, 0, 1) ? 1 : 0;
+}
+
+/* Pointer encoding: identity round-trip (no per-process cookie needed
+ * for correctness of encode/decode pairs within this process). */
+void *RtlEncodePointer(void *ptr) { return ptr; }
+void *RtlDecodePointer(void *ptr) { return ptr; }
+
+/* File locking/flush for the single-process boot-test environment:
+ * FAT32 writes are synchronous (virtio-blk flush in the kernel write
+ * path), so there is nothing buffered to flush, and no second opener
+ * can contend locks. Report success honestly for this environment. */
+NTSTATUS NtFlushBuffersFile(HANDLE h, IO_STATUS_BLOCK *iosb) {
+    (void)h;
+    if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtLockFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
+                    IO_STATUS_BLOCK *iosb, uint64_t offset, uint64_t len, uint32_t key) {
+    (void)h; (void)ev; (void)apc; (void)apc_ctx; (void)offset; (void)len; (void)key;
+    if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NtUnlockFile(HANDLE h, IO_STATUS_BLOCK *iosb, uint64_t offset, uint64_t len, uint32_t key) {
+    (void)h; (void)offset; (void)len; (void)key;
+    if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 0; }
+    return STATUS_SUCCESS;
+}
+
 void RtlInitializeConditionVariable(RTL_CONDITION_VARIABLE *cv) {
     if (cv) cv->Ptr = 0;
 }
@@ -1545,7 +1584,7 @@ NTSTATUS RtlSleepConditionVariableSRW(RTL_CONDITION_VARIABLE *cv, RTL_SRWLOCK *l
 }
 
 BOOLEAN RtlDosPathNameToNtPathName_U(const WCHAR *dos_path, UNICODE_STRING *nt_path, const WCHAR **file_part, void *rel_name) {
-    (void)file_part; (void)rel_name;
+    (void)rel_name;
     if (!dos_path || !nt_path) return FALSE;
     uint32_t n = 0;
     while (dos_path[n] && n < 512) n++;
@@ -1553,11 +1592,16 @@ BOOLEAN RtlDosPathNameToNtPathName_U(const WCHAR *dos_path, UNICODE_STRING *nt_p
     WCHAR *buf = (WCHAR *)RtlAllocateHeap(NULL, 0, (total + 1) * 2);
     if (!buf) return FALSE;
     buf[0] = L'\\'; buf[1] = L'?'; buf[2] = L'?'; buf[3] = L'\\';
-    for (uint32_t i = 0; i < n; i++) buf[4 + i] = dos_path[i];
+    uint32_t last_sep = 3; /* index of last separator in buf; file_part follows it */
+    for (uint32_t i = 0; i < n; i++) {
+        buf[4 + i] = dos_path[i];
+        if (dos_path[i] == L'\\' || dos_path[i] == L'/') last_sep = 4 + i;
+    }
     buf[total] = 0;
     nt_path->Buffer = buf;
     nt_path->Length = (uint16_t)(total * 2);
     nt_path->MaximumLength = (uint16_t)((total + 1) * 2);
+    if (file_part) *file_part = buf + last_sep + 1;
     return TRUE;
 }
 
@@ -1975,6 +2019,38 @@ uint32_t RtlIsDosDeviceName_U(const WCHAR *name) {
     }
     return 0;
 }
+/* FILE_NETWORK_OPEN_INFORMATION (56 bytes): CreationTime@0, LastAccessTime@8,
+ * LastWriteTime@16, ChangeTime@24, AllocationSize@32, EndOfFile@40,
+ * FileAttributes@48. Synthesized from Basic(4)/Standard(5) queries. */
+NTSTATUS NtQueryFullAttributesFile(void *oa, void *info) {
+    if (!oa || !info) return STATUS_INVALID_PARAMETER;
+    uint8_t *out = (uint8_t *)info;
+    for (int i = 0; i < 56; i++) out[i] = 0;
+    HANDLE h = 0;
+    IO_STATUS_BLOCK iosb;
+    iosb.Status = 0; iosb.Information = 0;
+    NTSTATUS st = NtOpenFile(&h, 0x0080 /* FILE_READ_ATTRIBUTES */, oa, &iosb, 7, 0);
+    if (st != STATUS_SUCCESS) return st;
+    uint8_t basic[40];
+    uint8_t standard[24];
+    st = NtQueryInformationFile(h, &iosb, basic, 40, 4 /* FileBasicInformation */);
+    if (st == STATUS_SUCCESS) {
+        for (int i = 0; i < 40 && i < 32; i++) out[i] = basic[i];
+        uint32_t attrs = *(uint32_t *)(basic + 32);
+        *(uint32_t *)(out + 48) = attrs;
+    }
+    st = NtQueryInformationFile(h, &iosb, standard, 24, 5 /* FileStandardInformation */);
+    if (st == STATUS_SUCCESS) {
+        uint64_t alloc_sz = *(uint64_t *)(standard + 0);
+        uint64_t eof = *(uint64_t *)(standard + 8);
+        *(uint64_t *)(out + 32) = alloc_sz;
+        *(uint64_t *)(out + 40) = eof;
+        if (standard[21]) *(uint32_t *)(out + 48) |= 0x10 /* FILE_ATTRIBUTE_DIRECTORY */;
+    }
+    NtClose(h);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NtQueryAttributesFile(void *oa, void *info) {
     if (!oa || !info) return STATUS_INVALID_PARAMETER;
     HANDLE h = 0;

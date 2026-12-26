@@ -79,6 +79,10 @@ CORE_DLLS = [
     "oleacc.dll",
     "rstrtmgr.dll",
     "uiautomationcore.dll",
+    # Commit #2: ole32.dll (7za.exe chain) imports coml2.dll;
+    # winspool.drv (NOTEPAD.EXE) imports compstui.dll.
+    "coml2.dll",
+    "compstui.dll",
 ]
 
 
